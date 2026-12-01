@@ -1,7 +1,9 @@
 #ifndef SOFTLINE_QUEUE_DEMO_CLIENT_H
 #define SOFTLINE_QUEUE_DEMO_CLIENT_H
+#include "softline/form.h"
 #include "softline/softline.h"
 typedef struct demo_client demo_client_t;
+struct demo_packet;
 /* Adapter-local notifications on the same owner-thread event callback as
  * content. Image notifications are deferred until the acquisition callback
  * returns. Only the host chooses status presentation. These are not wire
@@ -22,6 +24,9 @@ typedef void (*demo_result_fn)(void *, const sl_queue_result_t *);
 void demo_client_results(demo_client_t *, demo_result_fn, void *);
 void demo_client_events(demo_client_t *client, demo_event_fn handler,
                         void *context);
+void demo_client_form_events(demo_client_t *,
+                             int (*)(void *, int, struct demo_packet *));
+int demo_client_form_result(demo_client_t *, const sl_form_result_t *);
 void demo_client_options(demo_client_t *client, unsigned int delay_us,
                          int approvals, unsigned int interval_ms,
                          unsigned int seed);

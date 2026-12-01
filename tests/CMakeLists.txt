@@ -5,6 +5,15 @@ foreach(terminal_root "${SOFTLINE_TERMINAL_TEST_ROOT}" "$ENV{SOFTLINE_TERMINAL_T
 endforeach()
 find_package(Threads REQUIRED)
 if(UNIX)
+  add_executable(test_forms test_forms.c)
+  target_link_libraries(test_forms PRIVATE softline)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(test_forms PRIVATE util)
+  endif()
+  softline_apply_warnings(test_forms)
+  softline_local_runtime(test_forms)
+  add_test(NAME softline_forms COMMAND test_forms)
+  set_tests_properties(softline_forms PROPERTIES LABELS "integration;terminal;web;memcheck" TIMEOUT 10)
   add_executable(test_transcript test_transcript.c)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET softline_static)
     target_link_libraries(test_transcript PRIVATE softline_static Threads::Threads)
@@ -172,6 +181,8 @@ if(UNIX)
   softline_local_runtime(test_www_mock)
   add_test(NAME softline_www_mock COMMAND test_www_mock "${PROJECT_BINARY_DIR}")
   set_tests_properties(softline_www_mock PROPERTIES LABELS "integration;web;clipboard;memcheck" TIMEOUT 30)
+  add_test(NAME softline_www_forms_dual COMMAND test_www_mock "${PROJECT_BINARY_DIR}" forms)
+  set_tests_properties(softline_www_forms_dual PROPERTIES LABELS "integration;web;terminal;memcheck" TIMEOUT 15)
   if(TARGET example_queue_owner)
     add_test(NAME softline_www_prompt_simulation COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
       "$<TARGET_FILE:example_queue_owner>" simulation-owner)
@@ -213,6 +224,9 @@ if(UNIX)
       set_tests_properties(softline_www_charts_${mode} PROPERTIES LABELS "integration;web;libmdf" TIMEOUT 30)
     endforeach()
     if(TARGET example_chat_remote)
+      add_test(NAME softline_www_forms_remote COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+        "$<TARGET_FILE:example_chat_remote>" forms-remote "$<TARGET_FILE:example_queue_owner>")
+      set_tests_properties(softline_www_forms_remote PROPERTIES LABELS "integration;web;terminal" TIMEOUT 20)
       add_test(NAME softline_www_approvals_remote COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
         "$<TARGET_FILE:example_chat_remote>" approvals-remote "$<TARGET_FILE:example_queue_owner>")
       set_tests_properties(softline_www_approvals_remote PROPERTIES LABELS "integration;web;editing" TIMEOUT 15)
@@ -945,6 +959,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET example_chat)
     set_tests_properties(softline_chat_line_keys PROPERTIES
       ENVIRONMENT "${terminal_test_environment}"
       LABELS "integration;example-smoke" TIMEOUT 15)
+    add_test(NAME softline_chat_dialog COMMAND "${SOFTLINE_TEST_XVFB_RUN}" -a
+      "$<TARGET_FILE:test_vte_chat>" dialog "$<TARGET_FILE:example_chat>")
+    set_tests_properties(softline_chat_dialog PROPERTIES
+      ENVIRONMENT "${terminal_test_environment}"
+      LABELS "integration;example-smoke;streaming" TIMEOUT 25)
     add_test(NAME softline_chat_completion COMMAND bash "${PROJECT_SOURCE_DIR}/tests/check_completion_files.sh"
       "${PROJECT_SOURCE_DIR}" interactive "${SOFTLINE_TEST_XVFB_RUN}" -a
       "$<TARGET_FILE:test_vte_chat>" completion "$<TARGET_FILE:example_chat>")

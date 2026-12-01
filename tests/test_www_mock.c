@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #define _POSIX_C_SOURCE 200809L
+#include "chat_forms.h"
 #include "queue_demo_wire.h"
 #include "web_chat.h"
 #include <arpa/inet.h>
@@ -204,12 +205,32 @@ static int edit(void *context, const char *id, const char *revision,
   }
   return SL_ERROR_CONFLICT;
 }
-static void child_server(int output, const char *directory) {
+static int form_reply(void *context, const char *answer, const char *choice) {
+  app_t *app = context;
+  const char *expected =
+      app->submissions++ ? "\nweb branch" : "\nnative branch";
+  if (!answer || strcmp(choice, "answer") || !strstr(answer, expected))
+    return SL_ERROR_INVALID;
+  return SL_OK;
+}
+static int form_render(void *context, const char *markdown, int width,
+                       sl_form_question_sink_t write, void *target) {
+  (void)context;
+  (void)width;
+  return write(target, markdown, strlen(markdown));
+}
+static int form_notice(void *context, const char *text) {
+  (void)context;
+  fprintf(stderr, "%s\n", text);
+  return SL_ERROR;
+}
+static void child_server(int output, const char *directory, int slave) {
   app_t app;
   demo_web_ops_t ops;
   sl_config_t config;
   unsigned short port;
-  int enabled, fd;
+  int enabled, fd, failed = 0;
+  demo_forms_t *forms = NULL;
   memset(&app, 0, sizeof(app));
   memset(&ops, 0, sizeof(ops));
   ops.submit = submit;
@@ -225,30 +246,54 @@ static void child_server(int output, const char *directory) {
     _exit(2);
   unsetenv("SOFTLINE_CHAT_IMAGE_DIR");
   unsetenv("SOFTLINE_CHAT_IMAGE_MAX_BYTES");
-  fd = open("/dev/null", O_RDWR);
+  fd = slave >= 0 ? slave : open("/dev/null", O_RDWR);
   sl_config_init(&config);
   config.input_fd = config.output_fd = fd;
   config.prompt_queue = 1;
   app.sl = sl_create_with_config(&config);
-  if (!app.sl || sl_set_buffer(app.sl, "independent ANSI draft") != SL_OK)
+  if (!app.sl ||
+      (slave < 0 && sl_set_buffer(app.sl, "independent ANSI draft") != SL_OK))
     _exit(2);
   app.web = demo_web_open(app.sl, &ops, &app, 0, &enabled);
   if (!app.web || !enabled)
     _exit(2);
+  if (slave >= 0) {
+    unsetenv("SOFTLINE_CHAT_FORM_DEMO");
+    forms = demo_forms_open(app.sl, app.web, 0, form_render, form_reply, &app);
+    if (!forms ||
+        demo_www_attach(demo_web_listener(app.web), app.sl) != SL_OK ||
+        demo_forms_command(forms, "/form question", form_notice) != SL_OK ||
+        demo_forms_command(forms, "/form question", form_notice) != SL_OK)
+      _exit(2);
+  }
   port = demo_web_port(app.web);
   if (write(output, &port, sizeof(port)) != (ssize_t)sizeof(port))
     _exit(2);
-  close(output);
-  signal(SIGTERM, stop);
+  if (!forms)
+    close(output);
   signal(SIGPIPE, SIG_IGN);
-  while (!done)
-    if (demo_www_poll(demo_web_listener(app.web), 10) || demo_web_tick(app.web))
-      break;
+  if (forms) {
+    /* Drive keys and sockets without calling the host's idle tick. */
+    char *line = sl_next_prompt(app.sl, "> ", NULL);
+    failed =
+        !line || strcmp(line, "independent ANSI draft") || app.submissions != 2;
+    if (failed)
+      fprintf(stderr, "forms fixture: draft='%s', responses=%d\n",
+              line ? line : "", app.submissions);
+    sl_free_string(app.sl, line);
+    demo_forms_close(forms);
+  } else {
+    signal(SIGTERM, stop);
+    while (!done)
+      if (demo_www_poll(demo_web_listener(app.web), 10) ||
+          demo_web_tick(app.web))
+        break;
+  }
   demo_web_close(app.web);
   free(app.large);
   sl_destroy(app.sl);
   close(fd);
-  _exit(0);
+  _exit(failed);
 }
 static int connect_to(unsigned short port) {
   struct sockaddr_in address;
@@ -469,6 +514,31 @@ static int until(int fd, char *data, size_t cap, const char *needle) {
   }
   return -1;
 }
+static int terminal_until(const char *needle) {
+  char data[4096];
+  double deadline = read_clock_ms() + read_timeout_ms;
+  size_t kept = 0, length = strlen(needle);
+  struct pollfd input;
+  input.fd = terminal_fd;
+  input.events = POLLIN;
+  for (;;) {
+    double left = deadline - read_clock_ms();
+    ssize_t n;
+    if (left <= 0 || poll(&input, 1, (int)left + 1) <= 0)
+      return -1;
+    n = read(terminal_fd, data + kept, sizeof(data) - kept - 1);
+    if (n <= 0)
+      return -1;
+    kept += (size_t)n;
+    data[kept] = 0;
+    if (strstr(data, needle))
+      return 0;
+    if (kept >= length) {
+      memmove(data, data + kept - length, length);
+      kept = length;
+    }
+  }
+}
 static int json_field(const char *data, const char *name, char *out,
                       size_t cap) {
   char key[64];
@@ -485,6 +555,35 @@ static int json_field(const char *data, const char *name, char *out,
   memcpy(out, start, n);
   out[n] = 0;
   return 0;
+}
+static int until_form(int fd, char *data, size_t cap, const char *type,
+                      const char *id) {
+  char event[128];
+  if (id)
+    (void)snprintf(event, sizeof(event), "\"type\":\"%s\",\"id\":\"%s\"", type,
+                   id);
+  else
+    (void)snprintf(event, sizeof(event), "\"type\":\"%s\"", type);
+  return until(fd, data, cap, event);
+}
+static int until_form_answer(int fd, char *data, size_t cap, const char *id) {
+  char dismissal[128];
+  int opcode, dismissed = 0, delivered = 0, i;
+  (void)snprintf(dismissal, sizeof(dismissal),
+                 "\"type\":\"form_dismiss\",\"id\":\"%s\"", id);
+  for (i = 0; i < 100; ++i) {
+    if (ws_read(fd, data, cap, &opcode) < 0)
+      break;
+    if (opcode != 1)
+      continue;
+    dismissed |= strstr(data, dismissal) != NULL;
+    delivered |= strstr(data, "\"role\":\"user\",\"data\":") != NULL;
+    if (dismissed && delivered)
+      return 0;
+  }
+  fprintf(stderr, "missing form delivery: dismissed=%d delivered=%d\n",
+          dismissed, delivered);
+  return -1;
 }
 #include "web_terminal_fixture.h"
 static int sample_entry(int fd, char *data, size_t cap, const char *label,
@@ -881,14 +980,16 @@ int main(int argc, char **argv) {
   int pipes[2] = {-1, -1}, fd = -1, one = -1, two = -1, status, opcode,
       failed = 1;
   pid_t child = -1, owner = -1;
-  int slave = -1, dual, charts, edits, approvals, simulation, terminal,
+  int slave = -1, dual = 0, charts, edits, approvals, simulation, terminal,
       terminal_lock, handoff, failed_handoff, gate[2] = {-1, -1};
+  int forms = argc == 3 && !strcmp(argv[2], "forms");
+  int forms_remote = argc == 5 && !strcmp(argv[3], "forms-remote");
 #ifdef SOFTLINE_CBOR_TCP
   demo_link_t approval_link;
 #endif
   char epoch[96];
   const char *mode = argc >= 4 ? argv[3] : "";
-  unsigned short queue_port = 0;
+  unsigned short queue_port = 0, owner_web_port = 0;
   unsigned short port;
   static const unsigned char png[16] = {137, 80,  78, 71, 13, 10, 26, 10,
                                         0,   255, 1,  2,  3,  4,  5,  6};
@@ -896,7 +997,7 @@ int main(int argc, char **argv) {
 #ifdef SOFTLINE_CBOR_TCP
   demo_link_init(&approval_link, -1);
 #endif
-  CHECK((argc == 2 || argc == 4 || argc == 5) && data && http);
+  CHECK((argc == 2 || argc == 4 || argc == 5 || forms) && data && http);
   if (argc == 2) {
     int enabled;
     unsetenv("SOFTLINE_WEB_DISABLE_PROMPT_DURING_TERMINAL");
@@ -929,7 +1030,8 @@ int main(int argc, char **argv) {
     mode += terminal_lock ? 14 : 9;
   if (handoff)
     mode += failed_handoff ? 15 : 8;
-  dual = !strcmp(mode, "dual") || !strcmp(mode, "remote");
+  dual =
+      forms || forms_remote || !strcmp(mode, "dual") || !strcmp(mode, "remote");
   CHECK(snprintf(root, sizeof(root), "%s/www-mock-XXXXXX", argv[1]) <
             (int)sizeof(root) &&
         mkdtemp(root));
@@ -956,7 +1058,7 @@ int main(int argc, char **argv) {
     CHECK(pipe(gate) == 0);
   if (argc == 5) {
     char line[1024];
-    unsigned int parsed = 0;
+    unsigned int parsed = 0, web = 0;
     size_t at = 0;
     owner = fork();
     CHECK(owner >= 0);
@@ -964,7 +1066,11 @@ int main(int argc, char **argv) {
       if (chdir(root) || dup2(pipes[1], STDOUT_FILENO) < 0)
         _exit(2);
       close(pipes[0]);
-      setenv("SOFTLINE_WEB", "0", 1);
+      setenv("SOFTLINE_WEB", forms_remote ? "1" : "0", 1);
+      setenv("SOFTLINE_WEB_PORT", "0", 1);
+      setenv("SOFTLINE_CHAT_FORM_DEMO", "0", 1);
+      if (forms_remote && setenv("SOFTLINE_CHAT_CHAR_MS", "0", 1))
+        _exit(2);
       setenv("SOFTLINE_WEB_DISABLE_PROMPT_DURING_TERMINAL", handoff ? "1" : "0",
              1);
       if (edits)
@@ -974,18 +1080,20 @@ int main(int argc, char **argv) {
     }
     close(pipes[1]);
     pipes[1] = -1;
-    while (!parsed) {
+    while (!parsed || (forms_remote && !web)) {
       char c;
       CHECK(read_all(pipes[0], &c, 1) == 0);
       if (c == '\n') {
         line[at] = 0;
         (void)sscanf(line, "LISTEN 127.0.0.1 %u", &parsed);
+        (void)sscanf(line, "WEB http://127.0.0.1:%u", &web);
         at = 0;
       } else if (at + 1 < sizeof(line))
         line[at++] = c;
     }
-    CHECK(parsed <= 65535);
+    CHECK(parsed <= 65535 && web <= 65535);
     queue_port = (unsigned short)parsed;
+    owner_web_port = (unsigned short)web;
     close(pipes[0]);
     pipes[0] = -1;
     CHECK(pipe(pipes) == 0);
@@ -994,7 +1102,7 @@ int main(int argc, char **argv) {
     struct winsize size = {24, 80, 0, 0};
     CHECK(openpty(&terminal_fd, &slave, NULL, NULL, &size) == 0);
   }
-  if (dual) {
+  if (dual && !forms) {
     sl_config_t config;
     sl_t *seed;
     int null_fd = open("/dev/null", O_RDWR);
@@ -1032,6 +1140,8 @@ int main(int argc, char **argv) {
       if (approvals && (setenv("SOFTLINE_CHAT_APPROVAL_MS", "50", 1) ||
                         setenv("SOFTLINE_CHAT_APPROVAL_SEED", "1", 1)))
         _exit(2);
+      if (forms_remote && setenv("SOFTLINE_CHAT_FORM_DEMO", "0", 1))
+        _exit(2);
       if (dual) {
         close(terminal_fd);
         if (dup2(slave, STDIN_FILENO) < 0 || dup2(slave, STDOUT_FILENO) < 0)
@@ -1054,7 +1164,9 @@ int main(int argc, char **argv) {
               (char *)NULL);
       _exit(2);
     }
-    child_server(pipes[1], root);
+    if (forms)
+      close(terminal_fd);
+    child_server(pipes[1], root, slave);
   }
   close(pipes[1]);
   pipes[1] = -1;
@@ -1086,8 +1198,109 @@ int main(int argc, char **argv) {
     port = (unsigned short)parsed;
   } else
     CHECK(read_all(pipes[0], &port, sizeof(port)) == 0);
+  if (forms) {
+    static const char first[] = "\"type\":\"form_end\",\"id\":\"chat-form-1\"";
+    static const char second[] = "\"type\":\"form_end\",\"id\":\"chat-form-2\"";
+    static const char first_dismiss[] =
+        "\"type\":\"form_dismiss\",\"id\":\"chat-form-1\"";
+    static const char second_dismiss[] =
+        "\"type\":\"form_dismiss\",\"id\":\"chat-form-2\"";
+    static const char native_answer[] =
+        "independent ANSI draft\033anative branch\r";
+    static const char native_draft[] = "\033aunsent answer";
+    size_t cap = SL_WWW_FRAME_MAX + 1;
+    one = ws_open(port);
+    two = ws_open(port);
+    CHECK(one >= 0 && two >= 0);
+    CHECK(!until(one, data, cap, first) && !until(two, data, cap, first));
+    CHECK(!until(one, data, cap, second) && !until(two, data, cap, second));
+    CHECK(!write_all(terminal_fd, native_answer, sizeof(native_answer) - 1));
+    CHECK(!until(one, data, cap, first_dismiss));
+    CHECK(!until(two, data, cap, first_dismiss));
+    CHECK(!ws_text(one, "action=form_result&id=chat-form-1&choice=answer&"
+                        "f_answer=duplicate"));
+    CHECK(!until(one, data, cap, first_dismiss));
+    fd = ws_open(port);
+    CHECK(fd >= 0);
+    do {
+      CHECK(ws_read(fd, data, cap, &opcode) >= 0);
+      CHECK(!strstr(data, "\"id\":\"chat-form-1\""));
+    } while (!strstr(data, second));
+    CHECK(!write_all(terminal_fd, native_draft, sizeof(native_draft) - 1));
+    CHECK(!terminal_until("unsent answer"));
+    CHECK(!ws_text(two, "action=form_result&id=chat-form-2&choice=answer&"
+                        "f_answer=web+branch"));
+    CHECK(!until(one, data, cap, second_dismiss));
+    CHECK(!until(two, data, cap, second_dismiss));
+    CHECK(!until(fd, data, cap, second_dismiss));
+    CHECK(!write_all(terminal_fd, "\r", 1));
+    CHECK(read_with_pty(pipes[0], data, 1, read_clock_ms() + read_timeout_ms) ==
+          0);
+    CHECK(waitpid(child, &status, 0) == child);
+    child = -1;
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    failed = 0;
+    goto cleanup;
+  }
   close(pipes[0]);
   pipes[0] = -1;
+  if (forms_remote) {
+    static const char form_command[] = "/form fields\r";
+    static const char question_draft[] = "\033aunsent answer";
+    char approval[64], question[64], form[64], request[256];
+    size_t cap = SL_WWW_FRAME_MAX + 1;
+    one = ws_open(port);
+    two = ws_open(owner_web_port);
+    CHECK(one >= 0 && two >= 0);
+    CHECK(!ws_text(two, "action=send&view=forms-owner&request=approval&"
+                        "request_seq=1&text=%2Fform+approval"));
+    CHECK(!until_form(one, data, cap, "form_end", NULL));
+    CHECK(!json_field(data, "id", approval, sizeof(approval)));
+    CHECK(!ws_text(two, "action=send&view=forms-owner&request=question&"
+                        "request_seq=2&text=%2Fform+question"));
+    CHECK(!until_form(one, data, cap, "form_end", NULL));
+    CHECK(!json_field(data, "id", question, sizeof(question)) &&
+          strcmp(approval, question));
+    CHECK(!until_form(two, data, cap, "form_end", approval));
+    CHECK(!until_form(two, data, cap, "form_end", question));
+    CHECK(!write_all(terminal_fd, "\033r", 2));
+    CHECK(!until_form(one, data, cap, "form_dismiss", approval));
+    CHECK(!until_form(one, data, cap, "form_end", question));
+    CHECK(!write_all(terminal_fd, "\033a \rx", 5));
+    CHECK(!until_form(one, data, cap, "form_dismiss", approval));
+    CHECK(!until_form(two, data, cap, "form_dismiss", approval));
+    CHECK(!write_all(terminal_fd, form_command, sizeof(form_command) - 1));
+    CHECK(!until_form(one, data, cap, "form_end", NULL));
+    CHECK(!json_field(data, "id", form, sizeof(form)) &&
+          strcmp(question, form));
+    CHECK(!until_form(two, data, cap, "form_end", form));
+    (void)snprintf(request, sizeof(request),
+                   "action=form_result&id=%s&choice=accept&f_name=verify&"
+                   "f_workers=oops",
+                   form);
+    CHECK(!ws_text(one, request));
+    CHECK(!until_form(one, data, cap, "form_error", form));
+    (void)snprintf(request, sizeof(request),
+                   "action=form_result&id=%s&choice=accept&f_name=verify&"
+                   "f_workers=2&f_verbose=false&f_primary=linux",
+                   form);
+    CHECK(!ws_text(one, request));
+    CHECK(!until_form(one, data, cap, "form_dismiss", form));
+    CHECK(!until_form(two, data, cap, "form_dismiss", form));
+    CHECK(!write_all(terminal_fd, question_draft, sizeof(question_draft) - 1));
+    CHECK(!terminal_until("unsent answer"));
+    (void)snprintf(
+        request, sizeof(request),
+        "action=form_result&id=%s&choice=answer&f_answer=owner+browser",
+        question);
+    CHECK(!ws_text(two, request));
+    CHECK(!until_form_answer(one, data, cap, question));
+    CHECK(!until_form_answer(two, data, cap, question));
+    CHECK(!ws_text(one, request));
+    CHECK(!until_form(one, data, cap, "form_dismiss", question));
+    failed = 0;
+    goto cleanup;
+  }
 #ifdef SOFTLINE_CBOR_TCP
   if ((approvals || simulation) && !strcmp(mode, "owner")) {
     demo_packet_t hello = {0};

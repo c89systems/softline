@@ -299,6 +299,11 @@ int demo_www_simulate_prompt(demo_www_peer_t *p, const char *text,
                                       options)
              : SL_ERROR_NOT_READY;
 }
+int demo_www_form(demo_www_peer_t *p, const sl_form_request_t *form) {
+  return p && p->fd >= 0 && p->websocket && !p->terminal_route && !p->dead
+             ? sl_www_show_form(peer_write, p, form)
+             : SL_ERROR_NOT_READY;
+}
 size_t demo_www_base64(const unsigned char *in, size_t n, char *out) {
   static const char alphabet[] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

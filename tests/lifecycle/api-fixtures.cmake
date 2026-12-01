@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 set(work "${ROOT}/build/host-tests/api-fixture")
 file(REMOVE_RECURSE "${work}")
 set(inputs include/softline/softline.h include/softline/www.h include/softline/terminal.h include/softline/transcript.h
-  include/softline/cbor.h cmake/softline_version.h.in
+  include/softline/cbor.h include/softline/form.h cmake/softline_version.h.in
   cmake/softline.exports lua/softline_lua.c lua/README.md README.md CMakeLists.txt)
 foreach(relative IN LISTS inputs)
   get_filename_component(directory "${work}/${relative}" DIRECTORY)

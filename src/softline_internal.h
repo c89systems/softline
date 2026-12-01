@@ -4,6 +4,7 @@
 #include "softline/softline.h"
 #include "softline_completion.h"
 #include "softline_edit.h"
+#include "softline_form.h"
 #include "softline_history.h"
 #include "softline_surface.h"
 #include "softline_tty_guard.h"
@@ -64,7 +65,11 @@ typedef struct sl_prompt_queue {
   sl_prompt_queue_mode_t last_mode;
   int auto_approval;
   sl_prompt_id_t approval_id;
+  sl_prompt_id_t approval_preview_id;
+  int approval_overflow;
   int approval_focused;
+  int approval_review;
+  int approval_reject;
   /* Own the original while its text is edited; its queue slot stays reserved.
    */
   sl_prompt_queue_entry_t editing;
@@ -130,6 +135,10 @@ typedef struct sl_history_search {
 } sl_history_search_t;
 
 typedef struct sl_impl {
+  sl_form_live_t *forms, *form;
+  unsigned long form_epoch;
+  int64_t form_preview_deadline;
+  int form_paste;
   sl_image_t *image;
   sl_image_paste_callback_t image_callback;
   void *image_context;
@@ -327,6 +336,8 @@ int sl_prompt_simulation_options_valid(const sl_prompt_simulation_options_t *);
 int sl_quoted_prompt_text_valid(const char *);
 size_t sl_utf8_cluster_len_width(const char *, size_t, size_t, int *);
 size_t sl_utf8_prev_cluster_len(const char *, size_t);
+size_t sl_utf8_next_cluster_len(const char *, size_t, size_t);
+size_t sl_utf8_clamp_cluster_boundary(const char *, size_t, size_t);
 int64_t sl_queue_display_start(const sl_impl_t *impl);
 int sl_queue_display_ready(const sl_impl_t *impl, int64_t started, int64_t now,
                            int64_t *deadline);

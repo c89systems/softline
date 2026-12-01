@@ -271,6 +271,38 @@ Browser text frames are URL-encoded actions:
   exact `size`; wait for credit, send bounded binary chunks, then `image_end`.
   `image_cancel` carries the same `id` and is valid before BEGIN is delivered.
 
+### Host forms
+
+`sl_www_show_form()` sends a transient request to one host-selected browser
+connection. It emits `form_begin`, bounded `form_text` events carrying the
+review message, `form_field` and `form_option` definitions, explicit
+`form_action` choices, and `form_end`. The operator can act only after
+`form_end`. If the writer rejects a frame, the host can resend the full
+request. Send form events separately from conversation history and replay
+current pending requests only after authenticating the connection again.
+
+The browser labels pending approvals, questions, and forms above the prompt
+queue. Open a review with its button or use Alt+A to cycle and Escape to
+return to chat. Each question keeps its draft and selection while cycling.
+The conversation and editor continue while forms are pending. Confirmation
+previews are literal. A request with an `answer` action renders the question
+as Markdown and shows a themed answer editor. Enter sends from that editor.
+Click an approval action, or use h/l or the arrow keys to reach it and `x`
+to choose. The browser sends one `form_result` action
+with `id` and `choice`. Collecting actions
+also send each supplied value in an `f_<field-id>` field. Text and numbers
+use their UTF-8 representations, booleans use `true` or `false`, and
+multi-select values contain LF-separated option IDs. Empty fields are omitted.
+
+Match the authorized peer and pending request ID before calling
+`sl_www_form_result()` with the exact request descriptor. Apply schema or
+business validation in the host. On acceptance, retire the pending request
+and call `sl_www_dismiss_form()` for its viewers. On rejection,
+`sl_www_form_error()` restores the controls and preserves entered values.
+Pass a field ID to focus its error. Check for stale, expired or duplicate
+responses before performing a side effect. A disconnect clears the browser's
+local form without submitting an action.
+
 ### Completion and prompt actions
 
 Hosts register all completion triggers and candidates. The C examples share

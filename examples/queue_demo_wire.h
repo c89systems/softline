@@ -39,7 +39,10 @@ enum demo_message {
   DEMO_IMAGE_DONE,
   DEMO_IMAGE_READY,
   DEMO_IMAGE_RESULT,
-  DEMO_TERMINAL_STATE /* Text: conversation handoff count and prompt policy. */
+  DEMO_TERMINAL_STATE, /* Text: conversation handoff count and prompt policy. */
+  DEMO_FORM_RESULT,
+  DEMO_FORM_SNAPSHOT,
+  DEMO_FORM_ERROR
 };
 #ifdef SOFTLINE_CBOR_TCP
 #include <softline/cbor.h>

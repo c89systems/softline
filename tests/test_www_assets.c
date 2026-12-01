@@ -135,6 +135,7 @@ int main(int argc, char **argv) {
                                 "/softline.js",
                                 "/completion.js",
                                 "/prompt.js",
+                                "/forms.js",
                                 "/transcripts.js",
                                 "/images.js",
                                 "/image-viewer.js",
@@ -157,6 +158,7 @@ int main(int argc, char **argv) {
       "web/softline.js",
       "web/completion.js",
       "web/prompt.js",
+      "web/forms.js",
       "web/transcripts.js",
       "web/images.js",
       "web/image-viewer.js",
@@ -175,7 +177,7 @@ int main(int argc, char **argv) {
       "vendor/xterm/LICENSE.addon-fit"};
   sl_www_config_t cfg;
   sl_www_t *w;
-  char *html, *css, *js, *md, *prompt, *at, *rule_end, *modules[4];
+  char *html, *css, *js, *md, *prompt, *at, *rule_end, *modules[5];
   size_t i;
   int depth = 0;
   CHECK(argc == 2);
@@ -194,8 +196,9 @@ int main(int argc, char **argv) {
   modules[1] = asset(w, "/image-viewer.js");
   modules[2] = asset(w, "/terminal-panel.js");
   modules[3] = asset(w, "/transcripts.js");
+  modules[4] = asset(w, "/forms.js");
   CHECK(html && css && js && md && prompt && modules[0] && modules[1] &&
-        modules[2] && modules[3]);
+        modules[2] && modules[3] && modules[4]);
   CHECK(!motion_assets(w, &cfg, argv[1], html));
   CHECK(!strstr(html, "/terminal-lock") && !strstr(js, "/terminal-lock") &&
         !strstr(prompt, "/terminal-lock"));

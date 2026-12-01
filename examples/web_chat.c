@@ -26,6 +26,7 @@ typedef struct web_view {
   sl_image_paste_event_t storage_pending;
   unsigned char storage_bytes[SL_WWW_CHUNK_MAX];
   int storage_ready, storage_paused;
+  unsigned int forms_shown;
 } web_view_t;
 typedef struct web_queue_item {
   char id[128], revision[128];
@@ -84,6 +85,12 @@ struct demo_web_chat {
   size_t queue_count, queue_build;
   int queue_changed, queue_failed;
   unsigned long queue_serial;
+  struct {
+    const sl_form_request_t *request;
+    sl_form_callback_t result;
+    void *context;
+  } forms[DEMO_FORM_COUNT];
+  size_t form_order[DEMO_FORM_COUNT], form_count;
 };
 static const char *field(const sl_www_request_t *r, const char *name) {
   const char *value = sl_www_field(r, name);
@@ -303,6 +310,51 @@ int demo_web_simulate_prompt(demo_web_chat_t *w, const char *text,
     w->simulation_target = w->views;
   return demo_www_simulate_prompt(w->simulation_target->peer, text, options);
 }
+
+void demo_web_form(demo_web_chat_t *w, size_t slot,
+                   const sl_form_request_t *form, sl_form_callback_t result,
+                   void *context) {
+  web_view_t *v;
+  if (!w)
+    return;
+  w->forms[slot].request = form;
+  w->forms[slot].result = result;
+  w->forms[slot].context = context;
+  w->form_order[w->form_count++] = slot;
+  for (v = w->views; v; v = v->next)
+    if (demo_www_form(v->peer, form) == SL_OK)
+      v->forms_shown |= 1u << slot;
+}
+
+void demo_web_dismiss_form(demo_web_chat_t *w, size_t slot) {
+  web_view_t *v;
+  size_t i;
+  sl_www_field_t id = {"id", NULL, 0};
+  if (!w || !w->forms[slot].request)
+    return;
+  id.value = w->forms[slot].request->id;
+  for (v = w->views; v; v = v->next) {
+    (void)demo_www_reply(v->peer, "form_dismiss", &id, 1);
+    v->forms_shown &= ~(1u << slot);
+  }
+  w->forms[slot].request = NULL;
+  for (i = 0; i < w->form_count && w->form_order[i] != slot; ++i)
+    ;
+  --w->form_count;
+  memmove(w->form_order + i, w->form_order + i + 1,
+          (w->form_count - i) * sizeof(*w->form_order));
+}
+void demo_web_form_error(demo_web_chat_t *w, size_t slot, const char *message) {
+  web_view_t *v;
+  sl_www_field_t fields[] = {{"id", NULL, 0}, {"text", NULL, 0}};
+  if (!w || !w->forms[slot].request)
+    return;
+  fields[0].value = w->forms[slot].request->id;
+  fields[1].value = message;
+  for (v = w->views; v; v = v->next)
+    if (v->forms_shown & (1u << slot))
+      (void)demo_www_reply(v->peer, "form_error", fields, 2);
+}
 static int replay(void *context, void *peer, const char *after) {
   demo_web_chat_t *w = context;
   web_view_t *v = calloc(1, sizeof(*v));
@@ -373,6 +425,14 @@ static int replay(void *context, void *peer, const char *after) {
       policy[2].value = rule->strip ? "1" : "0";
       policy[3].value = rule->expand ? "1" : "0";
       (void)demo_www_reply(peer, "completion_provider", policy, 4);
+    }
+  }
+  {
+    size_t i;
+    for (i = 0; i < w->form_count; ++i) {
+      size_t slot = w->form_order[i];
+      if (demo_www_form(v->peer, w->forms[slot].request) == SL_OK)
+        v->forms_shown |= 1u << slot;
     }
   }
   return SL_OK;
@@ -568,6 +628,21 @@ static int action(void *context, const sl_www_request_t *r) {
   int result = SL_ERROR_INVALID, deferred = 0;
   if (!v)
     return SL_ERROR_INVALID;
+  if (!strcmp(a, "form_result")) {
+    sl_form_result_t response;
+    size_t slot;
+    for (slot = 0; slot < DEMO_FORM_COUNT; ++slot)
+      if ((v->forms_shown & (1u << slot)) && w->forms[slot].request &&
+          !strcmp(id, w->forms[slot].request->id))
+        break;
+    if (slot == DEMO_FORM_COUNT)
+      return sl_www_dismiss_form(r->reply, r->reply_context, id);
+    if (sl_www_form_result(r, w->forms[slot].request, &response) == SL_OK &&
+        w->forms[slot].result(w->forms[slot].context, &response) == SL_OK)
+      return SL_OK;
+    return sl_www_form_error(r->reply, r->reply_context, id, NULL,
+                             "The demo did not accept this response.");
+  }
   if (!strcmp(a, "complete"))
     return complete(w, r);
   if (!strcmp(a, "image_begin")) {

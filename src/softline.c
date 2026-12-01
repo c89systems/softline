@@ -216,11 +216,8 @@ static const sl_theme_palette_t sl_theme_palettes[] = {{{{0, 0, 0},
                                                         {0, 0, 0},
                                                         0}};
 
-static size_t sl_utf8_clamp_cluster_boundary(const char *buf, size_t len,
-                                             size_t pos);
 static size_t sl_utf8_decode(const char *buf, size_t len, size_t pos,
                              unsigned long *codepoint);
-static size_t sl_utf8_next_cluster_len(const char *buf, size_t len, size_t pos);
 static int sl_render_clear_active(sl_t *self);
 static int sl_render_apply(sl_t *self, const char *prompt);
 static void sl_output_track_tail(sl_impl_t *impl, const char *bytes,
@@ -472,6 +469,9 @@ static int sl_prompt_queue_replace_raw(sl_impl_t *impl, int index,
   copy = sl_strdup(text);
   if (!copy)
     return -1;
+  if (queue->approval_preview_id == queue->items[index].info.id &&
+      strcmp(queue->items[index].text, text))
+    queue->approval_preview_id = 0;
   free(queue->items[index].text);
   queue->items[index].text = copy;
   return 0;
@@ -606,10 +606,12 @@ static int sl_prompt_held_index(const sl_impl_t *impl, sl_prompt_id_t id) {
   return -1;
 }
 
-/* A question may acquire input only at an empty, ordinary editing boundary.
- * Selection happens in the input loop after checking terminal readiness. */
+/* Legacy approvals normally focus at an empty editing boundary. The explicit
+ * review cycle can also focus its oldest item while a draft is present. */
 static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
-  if (!impl || !impl->active_readline || impl->len ||
+  if (!impl || !impl->active_readline ||
+      (impl->len && !(impl->prompt_queue.approval_review &&
+                      impl->prompt_queue.approval_focused)) ||
       impl->prompt_queue.editing.info.id || impl->history_search_active ||
       impl->bracketed_paste)
     return -1;
@@ -2120,8 +2122,7 @@ size_t sl_utf8_cluster_len_width(const char *buf, size_t len, size_t pos,
   return n;
 }
 
-static size_t sl_utf8_next_cluster_len(const char *buf, size_t len,
-                                       size_t pos) {
+size_t sl_utf8_next_cluster_len(const char *buf, size_t len, size_t pos) {
   return sl_utf8_cluster_len_width(buf, len, pos, NULL);
 }
 
@@ -2145,8 +2146,7 @@ size_t sl_utf8_prev_cluster_len(const char *buf, size_t pos) {
   return sl_utf8_prev_len(buf, pos);
 }
 
-static size_t sl_utf8_clamp_cluster_boundary(const char *buf, size_t len,
-                                             size_t pos) {
+size_t sl_utf8_clamp_cluster_boundary(const char *buf, size_t len, size_t pos) {
   size_t scan;
   size_t n;
   if (!buf || pos == 0)
@@ -3098,7 +3098,7 @@ static int sl_word_width(const char *buf, size_t len, size_t pos,
 
 static int sl_queue_row_append_span(sl_row_t *row, const char *text, size_t len,
                                     int available, const char *style,
-                                    size_t *consumed) {
+                                    size_t *consumed, int wrap_words) {
   size_t pos;
   int cols;
   int screen_cols;
@@ -3128,7 +3128,7 @@ static int sl_queue_row_append_span(sl_row_t *row, const char *text, size_t len,
      * Keep the rendered boundary too: tabs and escaped controls use cells
      * differently from their source bytes. Single-line previews stay clipped.
      */
-    if (consumed && cols > 0 && (ch == ' ' || ch == '\t') &&
+    if (wrap_words && consumed && cols > 0 && (ch == ' ' || ch == '\t') &&
         (pos == 0 || (text[pos - 1] != ' ' && text[pos - 1] != '\t'))) {
       break_pos = pos;
       while (break_pos < len &&
@@ -3206,7 +3206,7 @@ static int sl_queue_row_append_span(sl_row_t *row, const char *text, size_t len,
 static int sl_queue_row_append_preview(sl_row_t *row, const char *text,
                                        int available, const char *style) {
   return sl_queue_row_append_span(row, text, strlen(text), available, style,
-                                  NULL);
+                                  NULL, 0);
 }
 
 static int sl_render_queue_text(sl_render_t *render, const char *text,
@@ -3224,8 +3224,8 @@ static int sl_render_queue_text(sl_render_t *render, const char *text,
         sl_row_append_cells(&render->rows[render->count - 1], prefix,
                             (size_t)indent, indent) != 0 ||
         sl_queue_row_append_span(&render->rows[render->count - 1], text,
-                                 remaining, width - indent, style,
-                                 &consumed) != 0)
+                                 remaining, width - indent, style, &consumed,
+                                 1) != 0)
       return -1;
     next = text + consumed;
     if (*next == '\n')
@@ -3238,9 +3238,9 @@ static int sl_render_queue_text(sl_render_t *render, const char *text,
       if (sl_row_append(row, style, strlen(style)) != 0 ||
           sl_row_append_cells(row, prefix, (size_t)indent, indent) != 0 ||
           sl_queue_row_append_span(row, text, remaining, width - indent - dots,
-                                   style, &consumed) != 0 ||
-          sl_queue_row_append_span(row, "...", (size_t)dots, dots, style,
-                                   NULL) != 0)
+                                   style, &consumed, 1) != 0 ||
+          sl_queue_row_append_span(row, "...", (size_t)dots, dots, style, NULL,
+                                   0) != 0)
         return -1;
       return 0;
     }
@@ -3252,6 +3252,403 @@ static int sl_render_queue_text(sl_render_t *render, const char *text,
       --remaining;
     }
   } while (*text);
+  return 0;
+}
+
+static const char sl_dialog_background[] = "\033[48;2;30;30;30m";
+static const char sl_dialog_selection[] = "\033[48;2;60;60;60m";
+
+static int sl_dialog_fill(sl_row_t *row, int width, int scrollback) {
+  static const char spaces[] =
+      "                                                                ";
+  if (sl_row_append(row, sl_dialog_background,
+                    sizeof(sl_dialog_background) - 1) != 0)
+    return -1;
+  if (!scrollback)
+    return sl_row_append(row, "\033[K\033[0m", 7);
+  while (row->cols < width) {
+    int cells = width - row->cols;
+    if (cells > (int)sizeof(spaces) - 1)
+      cells = (int)sizeof(spaces) - 1;
+    if (sl_row_append_cells(row, spaces, (size_t)cells, cells) != 0)
+      return -1;
+  }
+  return sl_row_append(row, "\033[0m", 4);
+}
+
+static int sl_queue_reviewing(const sl_impl_t *impl) {
+  return impl->prompt_queue.approval_review &&
+         impl->prompt_queue.approval_focused &&
+         sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0;
+}
+
+static const sl_form_field_t *sl_dialog_field(const sl_form_live_t *form) {
+  return form && form->focus && form->focus <= form->request->field_count
+             ? &form->request->fields[form->field]
+             : NULL;
+}
+
+static const char *sl_review_editor_prompt(sl_impl_t *impl,
+                                           const char *prompt) {
+  return impl->form || sl_queue_reviewing(impl) ? "? " : prompt;
+}
+
+static int sl_dialog_body_style(const sl_impl_t *impl, char *style,
+                                size_t size) {
+  static const sl_rgb_t gruvbox_text = {235, 219, 178};
+  if (impl->prompt_theme == SL_PROMPT_THEME_GRUVBOX)
+    return sl_rgb_style(style, size, gruvbox_text, 0);
+  if (impl->prompt_theme == SL_PROMPT_THEME_PLAIN ||
+      impl->prompt_theme == SL_PROMPT_THEME_DEFAULT) {
+    style[0] = '\0';
+    return 0;
+  }
+  return sl_theme_color_style(impl->prompt_theme, SL_THEME_COLOR_SECONDARY, 0,
+                              style, size);
+}
+
+static int sl_dialog_accent(const sl_impl_t *impl, sl_theme_color_t color,
+                            char *style, size_t size) {
+  if (impl->prompt_theme == SL_PROMPT_THEME_PLAIN) {
+    style[0] = '\0';
+    return 0;
+  }
+  return sl_theme_color_style(impl->prompt_theme, color, 0, style, size);
+}
+
+typedef struct {
+  const char *title, *text;
+  size_t remaining;
+  int question;
+  char heading_style[48], text_style[48];
+} sl_dialog_text_t;
+
+static int sl_dialog_text_init(sl_impl_t *impl, sl_dialog_text_t *body,
+                               int width) {
+  sl_form_live_t *form = impl->form;
+  memset(body, 0, sizeof(*body));
+  if (form) {
+    body->question = sl_form_answer_action(form->request) != NULL;
+    if (body->question)
+      sl_form_prepare_question(form, width > 4 ? width - 4 : width);
+    body->title = body->question ? NULL : form->request->source;
+    body->text =
+        form->question_text ? form->question_text : form->request->message;
+  } else {
+    const sl_prompt_queue_entry_t *entry =
+        &impl->prompt_queue
+             .items[sl_prompt_held_index(impl, impl->prompt_queue.approval_id)];
+    body->title = entry->info.mode == SL_PROMPT_QUEUE_MODE_STEER
+                      ? "Steering prompt"
+                      : "Queued prompt";
+    body->text = entry->text;
+  }
+  body->remaining = strlen(body->text);
+  while (body->remaining && body->text[body->remaining - 1] == '\n')
+    --body->remaining;
+  return sl_dialog_accent(impl, SL_THEME_COLOR_ELEMENT_0, body->heading_style,
+                          sizeof(body->heading_style)) ||
+         sl_dialog_body_style(impl, body->text_style, sizeof(body->text_style));
+}
+
+static int sl_dialog_row_style(sl_row_t *row, const char *style, int indent) {
+  return sl_row_append(row, sl_dialog_background,
+                       sizeof(sl_dialog_background) - 1) ||
+         sl_row_append(row, style, strlen(style)) ||
+         sl_row_append_cells(row, "  ", (size_t)indent, indent);
+}
+
+static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row, int width,
+                              int scrollback) {
+  int indent = width > 4 ? 2 : 0;
+  if (body->title) {
+    if (sl_dialog_row_style(row, body->heading_style, indent) != 0 ||
+        sl_row_append(row, "\033[1m", 4) != 0 ||
+        sl_queue_row_append_preview(row, body->title, width - indent, "") != 0)
+      return -1;
+    body->title = NULL;
+  } else {
+    size_t used = 0;
+    const char *style = body->question ? body->heading_style : body->text_style;
+    if (sl_dialog_row_style(row, style, indent) != 0 ||
+        (body->question && sl_row_append(row, "\033[1m", 4) != 0) ||
+        sl_queue_row_append_span(row, body->text, body->remaining,
+                                 width - 2 * indent, "", &used, 1) != 0)
+      return -1;
+    if (used < body->remaining && body->text[used] == '\n')
+      ++used;
+    body->text += used;
+    body->remaining -= used;
+    body->question = 0;
+  }
+  return sl_dialog_fill(row, width, scrollback);
+}
+
+static int sl_dialog_line(sl_render_t *render, const char *text,
+                          const char *style, int indent) {
+  sl_row_t *row;
+  if (sl_render_new_row_at(render, 0, 0) != 0)
+    return -1;
+  row = &render->rows[render->count - 1];
+  return sl_dialog_row_style(row, style, indent) ||
+         sl_queue_row_append_preview(row, text, render->width - indent, "") ||
+         sl_dialog_fill(row, render->width, 0);
+}
+
+static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *keys,
+                          int width, int overflow) {
+  static const char above[] = "  Full text above";
+  int key_width = sl_text_width(keys, strlen(keys));
+  int left;
+  char style[48];
+  if (key_width > width - 2) {
+    keys = "Alt+A next · Esc chat";
+    key_width = sl_text_width(keys, strlen(keys));
+  }
+  left = width - key_width - 2;
+  if (sl_dialog_accent(impl, SL_THEME_COLOR_ELEMENT_2, style, sizeof(style)) ||
+      sl_dialog_row_style(row, style, 0))
+    return -1;
+  if (overflow && left > (int)sizeof(above) + 1 &&
+      sl_row_append_cells(row, above, sizeof(above) - 1,
+                          (int)sizeof(above) - 1))
+    return -1;
+  while (row->cols < left)
+    if (sl_row_append_cells(row, " ", 1, 1) != 0)
+      return -1;
+  return sl_queue_row_append_preview(row, keys, width - row->cols, "") ||
+         sl_dialog_fill(row, width, 0);
+}
+
+static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
+  sl_form_live_t *form = impl->form;
+  const sl_form_field_t *field = sl_dialog_field(form);
+  sl_dialog_text_t body;
+  const char *keys, *detail = form ? form->error : NULL;
+  int width = render->width;
+  int available = sl_terminal_height(impl) - 2;
+  int overflow, header = available > 1;
+  char label[300];
+  if (sl_dialog_text_init(impl, &body, width) != 0)
+    return -1;
+  if (field && form->errors[form->field])
+    detail = form->errors[form->field];
+  if (field && !body.question && !detail) {
+    (void)snprintf(label, sizeof(label), "%s%s", field->label,
+                   field->required ? " *" : "");
+    detail = label;
+  }
+  if (field && sl_form_editing(form))
+    keys = body.question ? "Alt+A next · Enter send · Esc chat"
+                         : "Alt+A next · Enter/Tab next · Esc chat";
+  else if (field)
+    keys = "Alt+A next · h/l move · Space select · Tab next · Esc chat";
+  else if (form && form->request->field_count)
+    keys = "Alt+A next · h/l move · x choose · Tab next · Esc chat";
+  else
+    keys = "Alt+A next · h/l move · x choose · Esc chat";
+  if (header && sl_render_new_row_at(render, 0, 0) != 0)
+    return -1;
+  available -= render->count + 1 + (detail != NULL);
+  if (available > 3 && body.title) {
+    if (sl_render_new_row_at(render, 0, 0) != 0 ||
+        sl_dialog_body_row(&body, &render->rows[render->count - 1], width, 0) !=
+            0 ||
+        sl_dialog_line(render, "", "", 0) != 0)
+      return -1;
+    available -= 2;
+  }
+  while (available > 0 && (body.title || body.remaining)) {
+    if (sl_render_new_row_at(render, 0, 0) != 0 ||
+        sl_dialog_body_row(&body, &render->rows[render->count - 1], width, 0) !=
+            0)
+      return -1;
+    --available;
+  }
+  overflow = body.title != NULL || body.remaining != 0;
+  if (form)
+    form->overflow = overflow;
+  else
+    impl->prompt_queue.approval_overflow = overflow;
+  if (available > 0 && sl_dialog_line(render, "", "", 0) != 0)
+    return -1;
+  if (detail && render->count + 1 < sl_terminal_height(impl) - 2 &&
+      sl_dialog_line(render, detail, body.heading_style, width > 2 ? 2 : 0) !=
+          0)
+    return -1;
+  return header ? sl_dialog_keys(impl, &render->rows[0], keys, width, overflow)
+                : 0;
+}
+
+typedef struct {
+  sl_dialog_text_t body;
+  sl_row_t row;
+  int width, started;
+} sl_dialog_export_t;
+
+static int sl_dialog_export_row(sl_t *self, void *context, const char **bytes,
+                                size_t *length) {
+  sl_dialog_export_t *preview = context;
+  (void)self;
+  if (!preview->started) {
+    preview->started = 1;
+    *bytes = "\n";
+    *length = 1;
+    return SL_OK;
+  }
+  free(preview->row.text);
+  memset(&preview->row, 0, sizeof(preview->row));
+  *length = 0;
+  if (!preview->body.title && !preview->body.remaining)
+    return SL_OK;
+  if (sl_dialog_body_row(&preview->body, &preview->row, preview->width, 1) !=
+          0 ||
+      sl_row_append(&preview->row, "\n", 1) != 0)
+    return SL_ERROR_NOMEM;
+  *bytes = preview->row.text;
+  *length = preview->row.len;
+  return SL_OK;
+}
+
+static int sl_show_review_overflow(sl_t *self) {
+  enum { line_wait_ms = 500 };
+  sl_impl_t *impl = sl_impl(self);
+  sl_prompt_queue_t *queue = &impl->prompt_queue;
+  sl_dialog_export_t preview;
+  char *question = NULL;
+  int status;
+  if (impl->form ? !impl->form->overflow || impl->form->overflow_written
+                 : !sl_queue_reviewing(impl) || !queue->approval_overflow ||
+                       queue->approval_preview_id == queue->approval_id)
+    return SL_OK;
+  if (sl_transcript_visible(self) || impl->output_pending_len ||
+      (impl->output_surface && !sl_surface_complete(impl->output_surface)))
+    return SL_OK;
+  if (sl_surface_is_native(impl->output_surface) &&
+      sl_surface_native_line_open(impl->output_surface)) {
+    int64_t now = sl_queue_display_now();
+    if (now >= 0) {
+      if (!impl->form_preview_deadline)
+        impl->form_preview_deadline = now + line_wait_ms;
+      if (now < impl->form_preview_deadline)
+        return SL_OK;
+    }
+  }
+  impl->form_preview_deadline = 0;
+  memset(&preview, 0, sizeof(preview));
+  preview.width = sl_terminal_width(impl);
+  if (sl_dialog_text_init(impl, &preview.body, preview.width) != 0)
+    return SL_ERROR_NOMEM;
+  /* The output writer may repaint after a resize. Keep the question's
+   * current rendering alive while a repaint replaces its width cache. */
+  if (impl->form && impl->form->question_text) {
+    question = sl_strdup(preview.body.text);
+    if (!question)
+      return SL_ERROR_NOMEM;
+    preview.body.text = question;
+  }
+  if (impl->output_stream_active) {
+    for (;;) {
+      const char *bytes;
+      size_t length;
+      status = sl_dialog_export_row(self, &preview, &bytes, &length);
+      if (status != SL_OK || !length)
+        break;
+      status = sl_output_stream_write(self, bytes, length);
+      if (status != SL_OK)
+        break;
+    }
+  } else
+    status = sl_print_above(self, sl_dialog_export_row, &preview);
+  free(preview.row.text);
+  free(question);
+  if (status == SL_OK) {
+    if (impl->form)
+      impl->form->overflow_written = 1;
+    else
+      queue->approval_preview_id = queue->approval_id;
+  }
+  return status;
+}
+
+static const char *sl_dialog_option(const sl_form_field_t *field, size_t index,
+                                    const char **value) {
+  if (!index) {
+    *value = "";
+    return "Unset";
+  }
+  if (field->type == SL_FORM_BOOLEAN) {
+    *value = index == 1 ? "true" : "false";
+    return index == 1 ? "True" : "False";
+  }
+  *value = field->options[index - 1].id;
+  return field->options[index - 1].label;
+}
+
+static int sl_render_dialog_buttons(sl_impl_t *impl, sl_row_t *row, int width) {
+  static const sl_form_action_t queue_actions[] = {
+      {"approve", "Approve", SL_FORM_COLLECT},
+      {"reject", "Reject", SL_FORM_DECLINE}};
+  sl_form_live_t *form = impl->form;
+  const sl_form_field_t *field = sl_dialog_field(form);
+  const sl_form_action_t *actions = queue_actions;
+  size_t count = 2, i, active = (size_t)impl->prompt_queue.approval_reject;
+  int total = 0;
+  char body_style[48], focus_style[48];
+  if (sl_dialog_body_style(impl, body_style, sizeof(body_style)) != 0 ||
+      sl_dialog_accent(impl, SL_THEME_COLOR_PROMPT, focus_style,
+                       sizeof(focus_style)) != 0)
+    return -1;
+  if (field) {
+    count = field->type == SL_FORM_BOOLEAN ? 3 : field->option_count + 1;
+    active = form->option;
+  } else if (form) {
+    actions = sl_form_actions(form->request, &count);
+    active = form->focus - form->request->field_count - 1;
+  }
+  for (i = 0; i < count; ++i) {
+    const char *value;
+    const char *label =
+        field ? sl_dialog_option(field, i, &value) : actions[i].label;
+    total += sl_text_width(label, strlen(label)) + (field ? 8 : 6);
+  }
+  for (i = total - 2 > width - row->cols ? active : 0;
+       i < count && row->cols < width; ++i) {
+    const char *value, *label, *opening = "[ ";
+    int available, cells;
+    label = field ? sl_dialog_option(field, i, &value) : actions[i].label;
+    if (field &&
+        (*value ? sl_form_contains_option(form->values[form->field], value)
+                : !*form->values[form->field]))
+      opening = "[x ";
+    available = width - row->cols;
+    cells = sl_text_width(label, strlen(label)) + (int)strlen(opening) + 2;
+    if (i > active && cells > available)
+      break;
+    if (available < (int)strlen(opening) + 3) {
+      if (i == active)
+        return sl_queue_row_append_preview(row, label, available, focus_style);
+      break;
+    }
+    if (i == active &&
+        (sl_row_append(row, sl_dialog_selection,
+                       sizeof(sl_dialog_selection) - 1) != 0 ||
+         sl_row_append(row, focus_style, strlen(focus_style)) != 0 ||
+         sl_row_append(row, "\033[1m", 4) != 0))
+      return -1;
+    if (sl_row_append_cells(row, opening, strlen(opening),
+                            (int)strlen(opening)) != 0 ||
+        sl_queue_row_append_preview(
+            row, label, available - (int)strlen(opening) - 2, "") != 0 ||
+        sl_row_append_cells(row, " ]", 2, 2) != 0 ||
+        sl_row_append(row, "\033[22m", 5) != 0 ||
+        sl_dialog_row_style(row, body_style, 0) != 0)
+      return -1;
+    if (width - row->cols < 3)
+      break;
+    if (i + 1 < count && sl_row_append_cells(row, "  ", 2, 2) != 0)
+      return -1;
+  }
   return 0;
 }
 
@@ -3663,9 +4060,23 @@ static int sl_render_append_status_message(sl_t *self, sl_render_t *render,
   char prefix_style[48];
   char text_style[48];
   const char *prefix;
+  const char *controls = NULL;
+  char pending[96];
+  int status_width = width;
   int indent;
   impl = sl_impl(self);
-  if (!impl || !impl->status_message || !impl->status_message[0])
+  if (!impl)
+    return 0;
+  if (impl->forms) {
+    const sl_form_live_t *form;
+    unsigned long count = 0;
+    for (form = impl->forms; form; form = form->next)
+      ++count;
+    (void)snprintf(pending, sizeof(pending), "%lu pending · Alt+A review",
+                   count);
+    controls = pending;
+  }
+  if ((!impl->status_message || !*impl->status_message) && !controls)
     return 0;
   if (sl_render_new_row_at(render, 0, 0) != 0)
     return -1;
@@ -3677,6 +4088,23 @@ static int sl_render_append_status_message(sl_t *self, sl_render_t *render,
     return -1;
   row = &render->rows[render->count - 1];
   prefix = impl->status_message_prefix ? impl->status_message_prefix : "! ";
+  if (controls) {
+    int hint_width = sl_text_width(controls, strlen(controls));
+    if (hint_width >= width)
+      controls = "Alt+A review";
+    status_width = width - sl_text_width(controls, strlen(controls)) - 2;
+    if (impl->status_message && *impl->status_message && status_width > 8) {
+      if (sl_status_message_append_part(row, prefix, status_width,
+                                        prefix_style) != 0 ||
+          sl_queue_row_append_preview(row, impl->status_message,
+                                      status_width - row->cols,
+                                      text_style) != 0 ||
+          sl_row_append_cells(row, "  ", 2, 2) != 0)
+        return -1;
+    }
+    return sl_queue_row_append_preview(row, controls, width - row->cols,
+                                       text_style);
+  }
   if (sl_status_message_append_part(row, prefix, width, prefix_style) != 0)
     return -1;
   indent = sl_text_width(prefix, strlen(prefix));
@@ -3793,7 +4221,7 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
                                     width, style) != 0)
       return -1;
   }
-  if (approval >= 0) {
+  if (approval >= 0 && !sl_queue_reviewing(impl)) {
     char heading[192];
     (void)snprintf(
         heading, sizeof(heading), "%s / %s / Alt-E edit / %s:", summary,
@@ -3832,6 +4260,17 @@ static int sl_render_project_input(sl_t *self, sl_render_t *render) {
   sl_completion_match_t match;
   const sl_completion_item_t *item;
   size_t prefix, overlap = 0, length, at;
+  if (sl_form_editing(impl->form)) {
+    sl_form_live_t *form = impl->form;
+    render->input = form->values[form->field];
+    render->input_len = strlen(render->input);
+    render->input_cursor = form->cursor;
+    return 0;
+  }
+  if (impl->form || sl_queue_reviewing(impl)) {
+    render->input = "";
+    return 0;
+  }
   render->input = impl->buf;
   render->input_len = impl->len;
   render->input_cursor = impl->cursor;
@@ -3931,15 +4370,17 @@ static int sl_render_layout(sl_t *self, const char *prompt,
   if (width < 1)
     width = 1;
   render->width = width;
-  if (sl_render_append_queue_panel(self, render, width) != 0)
+  if (impl->form || sl_queue_reviewing(impl)) {
+    if (sl_render_dialog(impl, render) != 0)
+      return -1;
+  } else if (sl_render_append_queue_panel(self, render, width) != 0 ||
+             sl_render_append_status_message(self, render, width) != 0 ||
+             sl_render_append_statusline(self, render, width) != 0)
     return -1;
-  if (sl_render_append_status_message(self, render, width) != 0)
-    return -1;
-  if (sl_render_append_statusline(self, render, width) != 0)
-    return -1;
+  prompt = sl_review_editor_prompt(impl, prompt);
   /* A search query is persistent chrome, not part of the scrollable result.
    * Keeping it on one bounded row also handles a query as wide as the PTY. */
-  if (impl->history_search_active && prompt) {
+  if (!impl->form && impl->history_search_active && prompt) {
     if (sl_render_new_row_at(render, 0, 0) != 0 ||
         sl_queue_row_append_preview(
             &render->rows[render->count - 1], prompt, width,
@@ -4197,12 +4638,27 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
                                   sl_render_t *render) {
   sl_impl_t *impl = sl_impl(self);
   char input_style[32];
+  char dialog_input[48], question_prompt[48];
   const char *prompt_style = sl_prompt_theme_style(impl->prompt_theme);
+  int modal = impl->form || sl_queue_reviewing(impl);
+  const char *background = modal ? sl_dialog_background : "";
+  int buttons =
+      (impl->form && !sl_form_editing(impl->form)) || sl_queue_reviewing(impl);
   int i;
-  if (impl->history_search_active)
+  prompt = sl_review_editor_prompt(impl, prompt);
+  if (!impl->form && impl->history_search_active)
     prompt = "";
   if (sl_prompt_input_style(impl, input_style, sizeof(input_style)) != 0)
     return -1;
+  if (modal &&
+      sl_dialog_body_style(impl, dialog_input, sizeof(dialog_input)) != 0)
+    return -1;
+  if (modal && prompt && !strcmp(prompt, "? ")) {
+    if (sl_dialog_accent(impl, SL_THEME_COLOR_ELEMENT_0, question_prompt,
+                         sizeof(question_prompt)) != 0)
+      return -1;
+    prompt_style = question_prompt;
+  }
   for (i = render->editor_first; i < render->count; ++i) {
     sl_row_t *row = &render->rows[i];
     int indent = row->cols;
@@ -4216,6 +4672,8 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
     if (!initial && base >= render->width)
       base = render->width > 1 ? render->width - 1 : 0;
     row->cols = 0;
+    if (sl_row_append(row, background, strlen(background)) != 0)
+      return -1;
     if (initial) {
       if (sl_row_append_styled(row, prompt ? prompt : "", prompt_style) != 0)
         return -1;
@@ -4224,6 +4682,13 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
         if (sl_row_append_cells(row, " ", 1, 1) != 0)
           return -1;
     }
+    if (sl_row_append(row, background, strlen(background)) != 0)
+      return -1;
+    if (modal && sl_row_append(row, dialog_input, strlen(dialog_input)) != 0)
+      return -1;
+    if (buttons)
+      return sl_render_dialog_buttons(impl, row, render->width) ||
+             sl_dialog_fill(row, render->width, 0);
     if (sl_row_append(row, input_style, strlen(input_style)) != 0)
       return -1;
     while (pos < row->text_end) {
@@ -4259,6 +4724,8 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
     if ((dim || input_style[0]) && sl_row_append(row, "\033[0m", 4) != 0)
       return -1;
     if (row->cols != indent)
+      return -1;
+    if (modal && sl_dialog_fill(row, render->width, 0))
       return -1;
   }
   return 0;
@@ -4426,14 +4893,15 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
   int width;
   int transcript_top;
   char input_style[32];
-  int input_styled;
+  int input_styled, dialog;
   struct winsize size;
   impl = sl_impl(self);
   if (!impl)
     return -1;
   if (sl_prompt_input_style(impl, input_style, sizeof(input_style)) != 0)
     return -1;
-  input_styled = input_style[0] != '\0';
+  dialog = impl->form || sl_queue_reviewing(impl);
+  input_styled = input_style[0] != '\0' || dialog;
   if (ioctl(impl->output_fd, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 &&
       size.ws_row > 0) {
     height = size.ws_row;
@@ -4457,6 +4925,8 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     int result = sl_native_reconcile_rendered_frame(self, width, height, 1);
     if (result != 0)
       return result;
+    if (dialog)
+      impl->render_reset = 1;
   }
   if (impl->auto_scroll_pinned && !impl->output_stream_active &&
       !impl->output_surface && impl->rendered_rows > 0 &&
@@ -4602,7 +5072,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
         current_row = i;
         current_col = render->rows[render_row].cols;
       }
-      if (rc == 0 &&
+      if (rc == 0 && !dialog &&
           (impl->render_reset || old_row < 0 || old_row >= old_rows ||
            impl->rendered_cols[old_row] > render->rows[render_row].cols) &&
           sl_clear_prompt_tail(impl) != 0)
@@ -4679,7 +5149,14 @@ retry:
   if (impl->preferred_column_valid &&
       impl->preferred_column_width != render.width)
     impl->preferred_column_valid = 0;
-  sl_render_page_editor(impl, &render);
+  if (sl_form_editing(impl->form)) {
+    int saved = impl->editor_view_first;
+    impl->editor_view_first = impl->form->editor_view_first;
+    sl_render_page_editor(impl, &render);
+    impl->form->editor_view_first = impl->editor_view_first;
+    impl->editor_view_first = saved;
+  } else
+    sl_render_page_editor(impl, &render);
   if (sl_render_paint_editor(self, prompt, &render) != 0) {
     sl_render_free(&render);
     sl_set_error(self, "failed to format prompt viewport");
@@ -4757,6 +5234,7 @@ retry:
           sl_write_all(fd, render.rows[i].text, render.rows[i].len) != 0)
         rc = -1;
       if (rc == 0 &&
+          (!(impl->form || sl_queue_reviewing(impl)) || i >= render.count) &&
           (impl->render_reset || i >= render.count ||
            (resizing_width && i < render.count &&
             render.rows[i].cols < width) ||
@@ -6692,6 +7170,8 @@ static int sl_read_key(sl_t *self) {
   if (n <= 0)
     return SL_KEY_UNKNOWN;
   switch (ch) {
+  case 'Z':
+    return SL_KEY_BACKTAB;
   case 'A':
     return SL_KEY_UP;
   case 'B':
@@ -7740,6 +8220,79 @@ static void sl_commit_completion(sl_t *self) {
   }
 }
 
+static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
+                               int replayed) {
+  sl_impl_t *impl = sl_impl(self);
+  int result = SL_OK;
+  if (*key == SL_KEY_NONE || replayed)
+    return SL_OK;
+  if (impl->form_paste) {
+    if (impl->form)
+      result = sl_form_key(self, *key, bytes, length);
+    else if (*key == SL_KEY_PASTE_END)
+      impl->form_paste = 0;
+  } else if (impl->bracketed_paste || sl_backend_reading_paste(impl) ||
+             sl_transcript_visible(self))
+    return SL_OK;
+  else if (*key == SL_KEY_ALT_A && (impl->forms || sl_queue_reviewing(impl))) {
+    int after_last = impl->form && !impl->form->next;
+    int queue_index = after_last && !impl->prompt_queue.editing.info.id &&
+                              !impl->history_search_active
+                          ? sl_prompt_held_index(impl, 0)
+                          : -1;
+    impl->prompt_queue.approval_focused = 0;
+    impl->prompt_queue.approval_review = 0;
+    impl->form_preview_deadline = 0;
+    sl_form_cycle(self);
+    if (!impl->form && queue_index >= 0) {
+      impl->prompt_queue.approval_id =
+          impl->prompt_queue.items[queue_index].info.id;
+      impl->prompt_queue.approval_focused = 1;
+      impl->prompt_queue.approval_review = 1;
+      impl->prompt_queue.approval_reject = 0;
+    } else if (!impl->form)
+      sl_form_cycle(self);
+  } else if (sl_queue_reviewing(impl)) {
+    if (*key == 'x' || *key == SL_KEY_ALT_Y || *key == SL_KEY_ALT_BASE + 'Y' ||
+        *key == SL_KEY_ALT_BASE + 'n' || *key == SL_KEY_ALT_BASE + 'N') {
+      sl_prompt_id_t id = impl->prompt_queue.approval_id;
+      int reject = *key == 'x' ? impl->prompt_queue.approval_reject
+                               : *key == SL_KEY_ALT_BASE + 'n' ||
+                                     *key == SL_KEY_ALT_BASE + 'N';
+      if (!impl->prompt_queue.approval_overflow ||
+          impl->prompt_queue.approval_preview_id == id) {
+        impl->prompt_queue.approval_id = 0;
+        impl->prompt_queue.approval_focused = 0;
+        result = reject ? sl_prompt_queue_reject(self, id)
+                        : sl_prompt_queue_approve(self, id);
+        if (impl->backend && result != SL_OK) {
+          sl_prompt_queue_bell(impl);
+          result = SL_OK;
+        }
+      }
+    } else if (*key == 'h' || *key == 'l' || *key == SL_KEY_LEFT ||
+               *key == SL_KEY_RIGHT)
+      impl->prompt_queue.approval_reject = !impl->prompt_queue.approval_reject;
+    else if (*key == SL_KEY_ESCAPE)
+      impl->prompt_queue.approval_focused = 0;
+    else if (*key == SL_KEY_PASTE_BEGIN)
+      impl->form_paste = 1;
+    else if (*key == SL_KEY_CTRL_C || *key == SL_KEY_CTRL_T ||
+             *key == SL_KEY_ALT_E)
+      return SL_OK;
+  } else if (impl->form && *key != SL_KEY_CTRL_C && *key != SL_KEY_CTRL_T) {
+    unsigned long epoch = impl->form_epoch;
+    if (*key >= 128 && *key < 256)
+      (void)sl_read_utf8_input(self, (char)*key, bytes, &length);
+    if (impl->form_epoch == epoch)
+      result = sl_form_key(self, *key, bytes, length);
+  } else
+    return SL_OK;
+  *key = SL_KEY_NONE;
+  errno = 0;
+  return result;
+}
+
 static char *sl_readline_impl(sl_t *self, const char *prompt,
                               int queue_dispatch, sl_prompt_source_t *source) {
   sl_impl_t *impl;
@@ -7756,7 +8309,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   size_t pasted_since_render = 0;
   unsigned int deferred_since_render = 0;
   impl = sl_impl(self);
-  if (!impl)
+  if (!impl || (impl->form && impl->form->callback_active))
     return NULL;
   impl->prompt_queue.last_id = 0;
   if (!impl->readline_suspended)
@@ -7848,6 +8401,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int deferred_input = 0;
     int binding_done = 0;
     int completion_committed = 0;
+    int review_key;
     sl_completion_match_t completion;
     sl_key_action_t action;
     sl_backend_pump(self);
@@ -7866,14 +8420,22 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
-    if (!waiting_edit &&
+    if (!impl->form_paste && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done))
       replayed = 1;
-    else if (impl->bracketed_paste ||
+    else if (impl->form_paste || impl->bracketed_paste ||
              (waiting_edit && sl_backend_reading_paste(impl)))
       key = sl_read_paste_input(self, paste_bytes, &paste_len);
     else
       key = sl_read_key(self);
+    review_key = key != SL_KEY_NONE;
+    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed) !=
+        SL_OK) {
+      sl_set_error(self, "failed to handle interactive form");
+      failed = 1;
+      break;
+    }
+    review_key = review_key && key == SL_KEY_NONE;
     if (waiting_edit && impl->prompt_simulation.text)
       (void)sl_cancel_prompt_simulation_method(self);
     else
@@ -8052,7 +8614,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         failed = 1;
         done = 1;
       } else {
-        if (impl->idle_callback)
+        if (!review_key && impl->idle_callback)
           impl->idle_callback(self, impl->idle_userdata);
         if (impl->request_submit) {
           sl_history_search_accept(self, &search);
@@ -8094,7 +8656,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           queue->approval_focused = 0;
           break;
         }
-        if (key == SL_KEY_ALT_E ||
+        if ((key == SL_KEY_ALT_E && !impl->len) ||
             (queue->approval_focused &&
              (key == SL_KEY_ALT_BASE + 'y' || key == SL_KEY_ALT_BASE + 'Y' ||
               key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N'))) {
@@ -8271,6 +8833,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         impl->prompt_queue.approval_id =
             impl->prompt_queue.items[index].info.id;
         impl->prompt_queue.approval_focused = 1;
+        impl->prompt_queue.approval_review = 0;
         break;
       }
       impl->prompt_queue.approval_focused = 0;
@@ -8651,7 +9214,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * idle tick still redraws even below this bounded batch. */
     if (!done && (!deferred_input || deferred_since_render >= 4096)) {
       sl_completion_prepare(self);
-      if (sl_render_apply(self, render_prompt) != 0) {
+      if (sl_render_apply(self, render_prompt) != 0 ||
+          sl_show_review_overflow(self) != SL_OK) {
         failed = 1;
         done = 1;
       }
@@ -8901,17 +9465,22 @@ static void sl_destroy_method(sl_t *self) {
                  "cannot destroy softline handle from a backend callback");
     return;
   }
-  if (impl && (impl->terminal_active || impl->watch_callback_depth != 0 ||
-               impl->history_busy)) {
+  if (impl &&
+      (impl->terminal_active || impl->watch_callback_depth != 0 ||
+       impl->history_busy || (impl->form && impl->form->callback_active))) {
     sl_set_error(self,
                  impl->terminal_active
                      ? "cannot destroy softline handle from a terminal callback"
                  : impl->history_busy
                      ? "cannot destroy softline handle from a history callback"
+                 : impl->form && impl->form->callback_active
+                     ? "cannot destroy softline handle from a form callback"
                      : "cannot destroy softline handle from a watch callback");
     return;
   }
   if (impl) {
+    while (impl->forms)
+      sl_form_detach(impl->forms);
     (void)sl_cancel_prompt_simulation_method(self);
     sl_output_discard_backlog(impl);
     sl_transcript_destroy(self);
@@ -9425,6 +9994,10 @@ static int sl_prompt_queue_set_mode_method(sl_t *self, size_t index,
     sl_set_error(self, "invalid prompt queue mode update");
     return SL_ERROR_INVALID;
   }
+  if (impl->prompt_queue.items[index].info.mode != mode &&
+      impl->prompt_queue.approval_preview_id ==
+          impl->prompt_queue.items[index].info.id)
+    impl->prompt_queue.approval_preview_id = 0;
   impl->prompt_queue.items[index].info.mode = mode;
   sl_prompt_queue_schedule(impl);
   return SL_OK;

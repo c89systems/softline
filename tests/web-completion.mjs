@@ -1,6 +1,6 @@
 // Logical client tests: execute the shipped module with DOM/transport doubles.
 // Actual browser layout and selection integration remain in web-browser.html.
-export async function runWebCompletionTests(source, completionSource, promptSource, fixture, imagesSource, viewerSource, panelSource, transcriptsSource, dividerSource, motionSource) {
+export async function runWebCompletionTests(source, completionSource, promptSource, fixture, imagesSource, viewerSource, panelSource, transcriptsSource, dividerSource, motionSource, formsSource) {
   const checks = [];
   function assert(value, message) { if (!value) throw new Error(message); }
   class Target {
@@ -22,7 +22,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         setProperty(name, value) { this[name] = value; }
       };
       this.scrollHeight = this.clientHeight = 36; this.scrollTop = 0;
-      this.classList = { add() {}, remove() {}, contains() { return false; } };
+      this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
     }
     setAttribute(name, value) { this[name] = value; }
     removeAttribute(name) { delete this[name]; }
@@ -151,6 +151,11 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
     });
     const get = document.getElementById;
+    get('requests').append(get('request-list'), get('request-form'));
+    const requestFooter = document.createElement('div');
+    requestFooter.append(get('request-back'), get('request-actions'));
+    get('request-form').append(get('request-message'), get('request-fields'), get('request-error'), requestFooter);
+    get('requests').hidden = get('request-form').hidden = true;
     get('transcripts').hidden = get('transcript-toggle').hidden = true;
     get('transcript-divider').hidden = get('terminal-divider').hidden = true;
     get('workspace').rect = { width: 1024, height: 704 };
@@ -230,7 +235,10 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       performance: { now: () => now },
       MarkdownStream: class {
         constructor(root) { this.root = root; }
-        write(text) { if (this.root === get('welcome-text')) this.root.append(text); }
+        write(text) {
+          if (this.root === get('welcome-text') || this.root === get('request-message'))
+            this.root.append(text);
+        }
         end() {}
       },
       fetch: async () => { options.beforeConfig?.(document); return { ok: true, json: async () => ({ images: options.images ? '1' : '0', ...options.config }) }; },
@@ -264,6 +272,8 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     if (options.noImageClipboard) delete window.navigator.clipboard.write;
     const names = Object.keys(env), values = Object.values(env);
     env.Prompt = new Function('Completion', ...names, stripImports(promptSource) + '\nreturn Prompt;')(Completion, ...values);
+    env.FormPanel = new Function('TextEncoder', 'MarkdownStream',
+      stripImports(formsSource) + '\nreturn FormPanel;')(Encoder, env.MarkdownStream);
     if (options.motion) new Function('document', 'window', 'performance', motionSource)(document, window, env.performance);
     const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
     await new AsyncFunction(...Object.keys(env), stripImports(source))(...Object.values(env));
@@ -358,6 +368,127 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     catch (error) { throw new Error(name + ': ' + error.message); }
     checks.push(name);
   }
+  await check('form waits for full preview and explicit decision', async ui => {
+    await ui.type('unsent');
+    ui.prompt.setSelectionRange(1, 3);
+    const id = 'send-1';
+    ui.event({ type: 'form_begin', id, source: 'Nordhamn' });
+    ui.event({ type: 'form_text', id, text: 'Subject: <b>literal</b>\n' });
+    ui.event({ type: 'form_text', id, text: 'Attachment: agenda.pdf' });
+    ui.event({ type: 'form_action', id, choice: 'yes', label: 'Approve send', kind: 'collect' });
+    ui.event({ type: 'form_action', id, choice: 'no', label: 'Decline', kind: 'decline' });
+    ui.event({ type: 'form_action', id, choice: 'stop', label: 'Cancel', kind: 'cancel' });
+    const panel = ui.get('request-form');
+    assert(ui.get('requests').hidden, 'an incomplete preview became actionable');
+    ui.event({ type: 'form_end', id });
+    assert(panel.hidden && ui.document.activeElement === ui.prompt, 'request stole chat focus');
+    const request = ui.get('request-list').children[0];
+    assert(request.textContent === 'Approval · Nordhamn', 'approval did not identify itself');
+    request.click();
+    assert(!panel.hidden && panel['aria-labelledby'] === request.id &&
+      !panel.textContent.includes(request.textContent) &&
+      ui.get('request-message').textContent === 'Subject: <b>literal</b>\nAttachment: agenda.pdf', 'review preview changed');
+    const [approve, decline] = ui.get('request-actions').children;
+    assert(approve.textContent === 'Approve send' &&
+      panel.fire('keydown', { key: 'Enter', target: approve }).defaultPrevented &&
+      panel.fire('keydown', { key: ' ', target: approve }).defaultPrevented,
+      'Enter or Space could approve a focused button');
+    panel.fire('keydown', { key: 'l', target: approve });
+    assert(ui.document.activeElement === decline, 'l did not move to the next decision');
+    panel.fire('keydown', { key: 'h', target: decline });
+    assert(ui.document.activeElement === approve, 'h did not move to the previous decision');
+    panel.fire('keydown', { key: 'x', repeat: true, target: decline });
+    panel.fire('keydown', { key: 'x', altKey: true, target: decline });
+    assert(!ui.socket.sent.some(frame => frame.get('action') === 'form_result'), 'repeat or Alt+X activated a decision');
+    assert(panel.fire('keydown', { key: 'x', target: decline }).defaultPrevented,
+      'x did not activate a focused button');
+    approve.click();
+    const replies = ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
+    assert(replies.length === 1 && replies[0].get('id') === id && replies[0].get('choice') === 'no', 'decision was duplicated or misrouted');
+    ui.event({ type: 'form_dismiss', id: 'other' });
+    assert(!panel.hidden, 'stale dismissal closed the review');
+    ui.event({ type: 'form_dismiss', id });
+    assert(panel.hidden && ui.prompt.value === 'unsent' &&
+      ui.prompt.selectionStart === 1 && ui.prompt.selectionEnd === 3, 'draft or selection changed');
+  });
+  await check('form sends typed values and preserves input on field rejection', ui => {
+    const id = 'question-1';
+    ui.event({ type: 'form_begin', id, source: 'Test host' });
+    for (const [field, kind, initial] of [
+      ['answer', 'text', 'trunk'], ['amount', 'number', '1.5'], ['count', 'integer', '2'],
+      ['flag', 'boolean', 'false'], ['target', 'select', 'b'], ['tags', 'multi', 'a\nb'],
+    ]) {
+      ui.event({ type: 'form_field', id, field, label: field, kind, initial, required: '1' });
+      if (kind === 'select' || kind === 'multi') for (const option of ['a', 'b'])
+        ui.event({ type: 'form_option', id, field, option, label: option.toUpperCase() });
+    }
+    ui.event({ type: 'form_action', id, choice: 'submit', label: 'Submit', kind: 'collect' });
+    ui.event({ type: 'form_action', id, choice: 'exit', label: 'Cancel', kind: 'cancel' });
+    ui.event({ type: 'form_end', id });
+    ui.get('request-list').children[0].click();
+    const [submit] = ui.get('request-actions').children;
+    const [answer, amount] = ui.get('request-fields').children;
+    const value = amount.children[1], error = amount.children[2];
+    const results = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
+    value.value = 'wrong';
+    submit.click();
+    assert(!results().length && error.textContent === 'Enter a number.', 'invalid number escaped form validation');
+    value.value = '-3.5e1';
+    submit.click();
+    const received = results()[0];
+    assert(received?.get('f_answer') === 'trunk' && received.get('f_amount') === '-3.5e1' &&
+      received.get('f_count') === '2' && received.get('f_flag') === 'false' &&
+      received.get('f_target') === 'b' && received.get('f_tags') === 'a\nb', 'typed values changed');
+    ui.event({ type: 'form_error', id, field: 'amount', text: 'Use a positive amount.' });
+    assert(!submit.disabled && error.textContent === 'Use a positive amount.' &&
+      answer.children[1].value === 'trunk' && value.value === '-3.5e1', 'host error lost field contents');
+    ui.get('request-actions').children[1].click();
+    assert(results()[1]?.get('choice') === 'exit' && results()[1].get('f_answer') === undefined, 'cancel sent field values');
+  });
+  await check('requests queue without stealing focus and Enter sends an answer', ui => {
+    function show(id, answer = false) {
+      ui.event({ type: 'form_begin', id, source: id });
+      if (answer) ui.event({ type: 'form_text', id, text: 'Which branch?\n\nUse `trunk` if ready.' });
+      if (answer) ui.event({ type: 'form_field', id, field: 'branch', label: 'Branch', initial: '', required: '1', kind: 'text' });
+      ui.event({ type: 'form_action', id, choice: 'accept', label: answer ? 'Answer' : 'Approve', kind: answer ? 'answer' : 'collect' });
+      ui.event({ type: 'form_end', id });
+    }
+    show('first');
+    const panel = ui.get('request-form'), list = ui.get('request-list');
+    const first = list.children[0];
+    first.focus();
+    show('second', true);
+    assert(ui.document.activeElement === first && list.children[0] === first, 'arrival replaced the focused request');
+    assert(panel.hidden && list.children.length === 2, 'forms did not queue');
+    ui.document.fire('keydown', { key: 'a', altKey: true });
+    assert(panel['aria-labelledby'] === first.id, 'Alt-A skipped the first request');
+    ui.document.fire('keydown', { key: 'a', altKey: true });
+    assert(panel['aria-labelledby'] === list.children[1].id, 'Alt-A did not select the second request');
+    assert(ui.get('request-message').textContent === 'Which branch?\n\nUse `trunk` if ready.', 'the Markdown renderer missed the question');
+    const input = ui.get('request-fields').children[0].children[1];
+    assert(!panel.fire('keydown', { key: 'x', target: input }).defaultPrevented,
+      'button shortcut intercepted a typed x');
+    input.value = 'trunk';
+    input.setSelectionRange(1, 3);
+    ui.document.fire('keydown', { key: 'a', altKey: true });
+    ui.document.fire('keydown', { key: 'a', altKey: true });
+    const cycled = ui.get('request-fields').children[0].children[1];
+    assert(cycled.value === 'trunk' && cycled.selectionStart === 1 && cycled.selectionEnd === 3, 'cycling lost the answer or selection');
+    panel.fire('keydown', { key: 'Escape', target: cycled });
+    assert(panel.hidden && ui.document.activeElement === ui.prompt, 'Escape did not return to chat');
+    list.children[1].click();
+    const resumed = ui.get('request-fields').children[0].children[1];
+    assert(resumed.value === 'trunk', 'unfocused answer was lost');
+    ui.event({ type: 'form_dismiss', id: 'first' });
+    ui.document.fire('keydown', { key: 'a', altKey: true });
+    assert(ui.document.activeElement === resumed && resumed.selectionStart === 1,
+      'cycling the only question moved focus or its caret');
+    panel.fire('keydown', { key: 'Enter', target: resumed });
+    const sent = ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
+    assert(sent.length === 1 && sent[0].get('id') === 'second' && sent[0].get('f_branch') === 'trunk', 'Enter did not send the exact answer');
+    ui.socket.fire('close');
+    assert(panel.hidden && ui.get('requests').hidden, 'disconnected requests stayed actionable');
+  });
   function queueState(ui, entries) {
     ui.event({ type: 'queue_begin' });
     for (const item of entries) ui.event({ type: 'queue_item', mode: 'queued', held: '1', text: 'Approval text', ...item });

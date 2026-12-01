@@ -5,7 +5,7 @@ set(metadata "${work}/share/softline/package-metadata.json")
 set(header "${work}/include/softline/softline_version.h")
 function(prepare target libdir)
   file(REMOVE_RECURSE "${work}")
-  set(files include/softline/softline.h include/softline/softline_version.h
+  set(files include/softline/softline.h include/softline/softline_version.h include/softline/form.h
     include/softline/cbor.h include/softline/terminal.h include/softline/transcript.h include/softline/www.h
     ${libdir}/libsoftline.a ${libdir}/pkgconfig/softline.pc
     ${libdir}/cmake/softline/softlineConfig.cmake
@@ -99,7 +99,7 @@ foreach(target arm64-apple-darwin x86_64-linux-gnu)
     file(MAKE_DIRECTORY "${work}/build")
     check("SDK payload inventory")
     file(REMOVE_RECURSE "${work}/build")
-    foreach(missing share/doc/softline/README.md ${libdir}/libsoftline.a
+    foreach(missing include/softline/form.h share/doc/softline/README.md ${libdir}/libsoftline.a
         ${libdir}/cmake/softline/softlineTargets-release.cmake)
       file(REMOVE "${work}/${missing}")
       check("SDK payload inventory")

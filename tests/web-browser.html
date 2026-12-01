@@ -510,6 +510,124 @@ await uiCheck('local image path hover uses the retained upload without changing 
   doc.querySelector('#image-viewer').dispatchEvent(new w.Event('cancel',{cancelable:true}));
   assert(!doc.querySelector('#image-viewer').open&&doc.activeElement===reference,'Escape did not close the modal or restore focus');
 });
+await uiCheck('approval and long Markdown question keep chat and the question draft active', () => {
+  const w = frame.contentWindow, doc = frame.contentDocument;
+  const prompt = doc.querySelector('#prompt'), panel = doc.querySelector('#request-form');
+  const message = doc.querySelector('#request-message'), list = doc.querySelector('#request-list');
+  const decision = 'mail-review', question = 'branch-question';
+  const key = (target, key, options) => target.dispatchEvent(
+    new w.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }));
+  const cycle = () => key(doc.activeElement, 'a', { altKey: true });
+  const results = () => w.softlineTestSocket.sent.map(text => new URLSearchParams(text))
+    .filter(query => query.get('action') === 'form_result');
+  const oldDraft = prompt.value;
+  try {
+    prompt.value = 'unsent chat'; prompt.focus(); prompt.setSelectionRange(2, 4);
+    event({ type: 'form_begin', id: decision, source: 'Nordhamn' });
+    event({ type: 'form_text', id: decision, text: 'Subject: **literal**\nAttachment: agenda.pdf' });
+    for (const [choice, label, kind] of [['approve', 'Approve send', 'collect'], ['decline', 'Decline', 'decline']])
+      event({ type: 'form_action', id: decision, choice, label, kind });
+    event({ type: 'form_end', id: decision });
+    event({ type: 'form_begin', id: question, source: 'Chat' });
+    event({ type: 'form_text', id: question, text: 'Which **branch**?\n\n' +
+      'Details about the release.\n\n'.repeat(28) + 'Consider `trunk`.' });
+    event({ type: 'form_field', id: question, field: 'branch', kind: 'text', label: 'Branch', required: '1' });
+    event({ type: 'form_action', id: question, choice: 'answer', label: 'Send answer', kind: 'answer' });
+    event({ type: 'form_end', id: question });
+    assert(list.children.length === 2 && panel.hidden && doc.activeElement === prompt,
+      'pending requests were missing or took focus');
+    cycle();
+    const label = doc.getElementById(panel.getAttribute('aria-labelledby'));
+    assert(label === list.firstElementChild && label.textContent === 'Approval · Nordhamn' &&
+      !panel.textContent.includes(label.textContent) && panel.firstElementChild === message,
+      'approval title was repeated or lost its accessible label');
+    assert(message.textContent.includes('**literal**') && !message.querySelector('strong'),
+      'approval preview changed the host text');
+    const approve = doc.querySelector('#request-actions button');
+    approve.focus();
+    assert(!key(approve, 'Enter') && !key(approve, ' ') && results().length === 0,
+      'Enter or Space could approve');
+    cycle();
+    const input = doc.querySelector('#request-fields textarea');
+    assert(input === doc.activeElement && message.querySelector('strong')?.textContent === 'branch' &&
+      message.querySelector('code')?.textContent === 'trunk' && message.scrollHeight > message.clientHeight &&
+      input.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom, 'Markdown or the visible answer editor was missing');
+    const style = w.getComputedStyle(input);
+    assert(w.getComputedStyle(input.parentElement, '::before').content === 'none' &&
+      style.paddingLeft === style.paddingRight, 'answer editor adds a prompt marker or an inset for it');
+    input.value = 'truk'; input.setSelectionRange(3, 3);
+    cycle(); cycle();
+    const resumed = doc.querySelector('#request-fields textarea');
+    assert(resumed.value === 'truk' && resumed.selectionStart === 3 && doc.activeElement === resumed,
+      'cycling changed the question draft or caret');
+    event({ type: 'delta', id: 'continued-output', role: 'assistant', text: 'Still working.\n\n' });
+    assert(doc.querySelector('[data-message="continued-output"]').textContent.includes('Still working.') &&
+      doc.activeElement === resumed, 'output did not continue while answering');
+    event({ type: 'form_dismiss', id: decision });
+    cycle();
+    assert(doc.activeElement === resumed && resumed.selectionStart === 3,
+      'cycling the only question moved focus or its caret');
+    resumed.setRangeText('n', 3, 3, 'end');
+    key(resumed, 'Enter');
+    assert(results().length === 1 && results()[0].get('id') === question &&
+      results()[0].get('f_branch') === 'trunk', 'Enter did not send the answer');
+    assert(doc.activeElement === message, 'waiting for the host dropped focus out of the review');
+    event({ type: 'form_dismiss', id: question });
+    assert(panel.hidden && doc.activeElement === prompt && prompt.value === 'unsent chat' &&
+      prompt.selectionStart === 2 && prompt.selectionEnd === 4, 'removing the question changed the chat draft');
+  } finally {
+    event({ type: 'form_dismiss', id: decision });
+    event({ type: 'form_dismiss', id: question });
+    event({ type: 'reset' });
+    prompt.value = oldDraft;
+  }
+});
+await uiCheck('plus menu stays above the composer as pending requests change', async () => {
+  const w = frame.contentWindow, doc = frame.contentDocument;
+  const composer = doc.querySelector('#composer'), plus = doc.querySelector('#plus');
+  const menu = doc.querySelector('#completions'), prompt = doc.querySelector('#prompt');
+  const oldWidth = frame.style.width, oldDraft = prompt.value;
+  const id = 'menu-position-approval';
+  const queue = count => {
+    event({ type: 'queue_begin' });
+    for (let i = 0; i < count; ++i)
+      event({ type: 'queue_item', id: `menu-queue-${i}`, revision: '1', mode: 'queued', held: '1', text: `Queued request ${i + 1}` });
+    event({ type: 'queue_end' });
+  };
+  const checkPlacement = () => {
+    const bounds = menu.getBoundingClientRect(), input = composer.getBoundingClientRect();
+    const gap = input.top - bounds.bottom;
+    assert(!menu.hidden && gap >= 4 && gap <= 8 && plus.getBoundingClientRect().top - bounds.bottom <= 18,
+      `menu is ${gap}px above the composer`);
+    assert(Math.abs(bounds.left - input.left) <= 1 && Math.abs(bounds.right - input.right) <= 1,
+      'menu edges are misaligned with the composer');
+  };
+  try {
+    prompt.value = '';
+    prompt.dispatchEvent(new w.Event('input', { bubbles: true }));
+    frame.style.width = '820px';
+    await waitFor(() => w.innerWidth >= 816 && w.innerWidth <= 820);
+    queue(1);
+    plus.click();
+    checkPlacement();
+    event({ type: 'form_begin', id, source: 'Chat' });
+    event({ type: 'form_text', id, text: 'Continue?' });
+    event({ type: 'form_action', id, choice: 'yes', label: 'Yes', kind: 'collect' });
+    event({ type: 'form_end', id });
+    queue(5);
+    checkPlacement();
+    frame.style.width = '360px';
+    await waitFor(() => w.innerWidth >= 356 && w.innerWidth <= 360);
+    checkPlacement();
+  } finally {
+    prompt.click();
+    event({ type: 'form_dismiss', id });
+    queue(0);
+    prompt.value = oldDraft;
+    prompt.dispatchEvent(new w.Event('input', { bubbles: true }));
+    frame.style.width = oldWidth;
+  }
+});
 document.title=failures?`FAIL (${failures}) softline browser checks`:'PASS softline browser checks';
 document.documentElement.dataset.checks=failures?'failed':'passed';
 </script></html>

@@ -3,6 +3,7 @@ import { Prompt } from './prompt.js';
 import { ImagePreviews } from './images.js';
 import { TerminalPanel } from './terminal-panel.js';
 import { Transcripts } from './transcripts.js';
+import { FormPanel } from './forms.js';
 
 function randomId() {
   return Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16).padStart(8, '0')).join('');
@@ -56,6 +57,7 @@ function send(action, fields = {}) {
   }
   toast('Disconnected. Your draft is kept.'); return false;
 }
+const formPanel = new FormPanel(document, send, () => prompt.focus({ preventScroll: true }));
 function resizePrompt() {
   // Simulated input only appends, so it can measure growth at the current height.
   if (!simulation) prompt.style.height = 'auto';
@@ -619,6 +621,7 @@ $('composer').addEventListener('dragleave', event => { if (!$('composer').contai
 $('composer').addEventListener('drop', event => { event.preventDefault(); $('composer').classList.remove('dragging'); addImages(event.dataTransfer.files); });
 prompt.addEventListener('paste', event => { const files = [...(event.clipboardData?.files || [])]; if (files.length) { event.preventDefault(); addImages(files); } });
 function clearConversation() {
+  formPanel.reset();
   transcripts.clear();
   previews.hide(); previews.viewer.close();
   for (const m of state.messages.values()) m.stream?.end();
@@ -679,6 +682,10 @@ function receive(event) {
     case 'prompt_state': promptState(e.disabled === '1', e.text); break;
     case 'simulate_begin': case 'simulate_text': case 'simulate_end': case 'simulate_cancel':
       simulationEvent(e); break;
+    case 'form_begin': case 'form_text': case 'form_field': case 'form_option':
+    case 'form_action': case 'form_end': case 'form_error': case 'form_dismiss':
+      if (formPanel.receive(e)) leaveWelcome();
+      break;
     case 'terminal_state': {
       if (typeof e.active !== 'string' || !/^(0|[1-9]\d*)$/u.test(e.active) || !Number.isSafeInteger(Number(e.active)) || !['0', '1'].includes(e.disable_prompt)) break;
       state.terminalHandoffs = Number(e.active); state.terminalPromptLock = e.disable_prompt === '1';
@@ -755,6 +762,7 @@ function connect() {
   socket.addEventListener('close', () => {
     if (generation !== state.generation) return;
     state.online = false; $('connection').textContent = 'Reconnecting'; resizePrompt(); queue();
+    formPanel.reset();
     stopSimulation();
     editor.disconnected();
     if (state.attachments.length) cancelUploads('Disconnected. Image uploads cancelled; draft kept.');

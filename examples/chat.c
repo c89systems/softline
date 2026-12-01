@@ -18,6 +18,7 @@
 
 #include "chat_charts.h"
 #include "chat_demo_data.h"
+#include "chat_forms.h"
 #include "completion.h"
 #include "queue_demo_client.h"
 #include "queue_demo_timer.h"
@@ -62,6 +63,7 @@ struct chat_state {
   unsigned int reconnect_ms;
   double connecting_since;
   demo_web_chat_t *web;
+  demo_forms_t *forms;
   size_t terminal_upstream;
   int web_only, null_fd;
   char web_bytes[64];
@@ -84,6 +86,8 @@ static int dispatch_next_turn(struct chat_state *state);
 static int sync_geometry(struct chat_state *state);
 static int handle_command(struct chat_state *state, const char *line,
                           int *handled);
+static int web_submit(void *context, const char *text, int steer,
+                      sl_queue_request_id_t *request_id);
 static void web_flush(struct chat_state *state) {
   demo_web_response(state->web, state->web_bytes, state->web_length);
   state->web_length = 0;
@@ -103,9 +107,13 @@ static int set_chat_message(sl_t *sl, const char *message) {
   return rc == SL_OK ? sl_set_status_message(sl, message ? message : " ") : rc;
 }
 
+static int chat_local_command(const char *line) {
+  return is_local_command(line) || command_named(line, "/form");
+}
+
 static int command_ready(const struct chat_state *state, const char *line,
                          sl_prompt_queue_mode_t mode, int at_seam) {
-  return is_local_command(line) || !state->busy ||
+  return chat_local_command(line) || !state->busy ||
          (at_seam && mode == SL_PROMPT_QUEUE_MODE_STEER &&
           !is_shell_command(line));
 }
@@ -116,7 +124,7 @@ static int classify_prompt(sl_t *sl, const char *text,
   struct chat_state *state = userdata;
   (void)sl;
   policy->enqueue = text[0] == '/' || text[0] == '!';
-  policy->independent = is_local_command(text);
+  policy->independent = chat_local_command(text);
   policy->executable = command_ready(state, text, mode, 0);
   return SL_OK;
 }
@@ -293,9 +301,7 @@ static int finish_note_document(struct chat_state *state) {
   return 0;
 }
 
-static int render_note(struct chat_state *state, const char *note) {
-  web_flush(state);
-  demo_web_message(state->web, "note", note);
+static int render_terminal_note(struct chat_state *state, const char *note) {
   if (begin_note_document(state) != 0 ||
       state->note_renderer->feed(state->note_renderer, "\n", 1) != MDF_OK ||
       state->note_renderer->feed(state->note_renderer, note, strlen(note)) !=
@@ -303,6 +309,34 @@ static int render_note(struct chat_state *state, const char *note) {
       state->note_renderer->feed(state->note_renderer, "\n\n", 2) != MDF_OK)
     return -1;
   return finish_note_document(state);
+}
+
+static int render_note(struct chat_state *state, const char *note) {
+  web_flush(state);
+  demo_web_message(state->web, "note", note);
+  return render_terminal_note(state, note);
+}
+
+static int render_question(void *context, const char *markdown, int width,
+                           sl_form_question_sink_t write, void *sink_context) {
+  mdf_options options;
+  mdf_sink sink;
+  mdf *renderer;
+  int result;
+  (void)context;
+  mdf_options_init(&options);
+  options.width = width < 3 ? 3 : width;
+  options.ansi_mode = MDF_ANSI_OFF;
+  sink.userdata = sink_context;
+  sink.write = write;
+  if (mdf_create(MDF_FORMAT_ANSI, &options, &renderer) != MDF_OK)
+    return SL_ERROR_IO;
+  result = mdf_feed(renderer, markdown, strlen(markdown), &sink) == MDF_OK &&
+                   mdf_finish_document(renderer, &sink) == MDF_OK
+               ? SL_OK
+               : SL_ERROR_IO;
+  renderer->destroy(renderer);
+  return result;
 }
 
 static int render_user_prompt(struct chat_state *state, const char *line) {
@@ -361,7 +395,8 @@ static int finish_response_document(struct chat_state *state) {
   return write_transcripts(state, line, 0);
 }
 
-static int command_message(struct chat_state *state, const char *message) {
+static int command_message(void *context, const char *message) {
+  struct chat_state *state = context;
   demo_web_status(state->web, message, state->busy);
   return set_chat_message(state->sl, message) == SL_OK &&
                  sl_output_stream_reconcile(state->sl) == SL_OK
@@ -369,10 +404,27 @@ static int command_message(struct chat_state *state, const char *message) {
              : -1;
 }
 
+static int form_reply(void *context, const char *answer, const char *choice) {
+  struct chat_state *state = context;
+  char feedback[96];
+  if (answer) {
+    sl_queue_request_id_t ignored = 0;
+    if (state->remote || state->busy)
+      return web_submit(state, answer, 0, &ignored);
+    return render_user_prompt(state, answer) == 0 && start_operation(state) == 0
+               ? SL_OK
+               : SL_ERROR_IO;
+  }
+  (void)snprintf(feedback, sizeof(feedback), "Demo form decision: %s.", choice);
+  return command_message(state, feedback) == 0 ? SL_OK : SL_ERROR_IO;
+}
+
 static int handle_command(struct chat_state *state, const char *line,
                           int *handled) {
   int enabled, stopped;
   *handled = 1;
+  if (!state->remote && command_named(line, "/form"))
+    return demo_forms_command(state->forms, line, command_message);
   if (command_named(line, "/stream")) {
     enum demo_stream_mode mode = demo_stream_setting(
         line,
@@ -760,6 +812,8 @@ static void chat_idle(sl_t *sl, void *userdata) {
   int result = SL_OK;
   if (demo_web_tick(state->web))
     state->demo_failed = 1;
+  if (demo_forms_tick(state->forms, now) != SL_OK)
+    state->demo_failed = 1;
   if (state->transcripts[0] &&
       demo_transcript_due(now, &state->next_transcript_step)) {
     char line[DEMO_TRANSCRIPT_LINE];
@@ -1006,6 +1060,38 @@ static void report_failure(struct chat_state *state, const char *operation) {
 }
 
 #ifdef SOFTLINE_CBOR_TCP
+static int remote_form_reply(void *context, const sl_form_result_t *result) {
+  struct chat_state *state = context;
+  return demo_client_form_result(state->remote, result);
+}
+
+static int remote_form_event(void *context, int kind, demo_packet_t *packet) {
+  struct chat_state *state = context;
+  if (kind == DEMO_FORM_ERROR) {
+    const char *id = demo_string(packet);
+    if (!id || !demo_packet_done(packet))
+      return SL_ERROR_INVALID;
+    demo_forms_retry(state->forms, id,
+                     "The queue owner did not accept this response.");
+    return SL_OK;
+  }
+  {
+    demo_form_ref_t forms[DEMO_FORM_COUNT];
+    const char *scope = demo_string(packet);
+    unsigned long count = demo_number(packet);
+    size_t i;
+    if (!scope || count > DEMO_FORM_COUNT)
+      return SL_ERROR_INVALID;
+    for (i = 0; i < count; ++i) {
+      forms[i].serial = demo_number(packet);
+      forms[i].sample = (size_t)demo_number(packet);
+    }
+    return demo_packet_done(packet)
+               ? demo_forms_sync(state->forms, scope, forms, (size_t)count)
+               : SL_ERROR_INVALID;
+  }
+}
+
 static int remote_event(void *context, int kind, const char *text) {
   struct chat_state *state = context;
   size_t i;
@@ -1050,6 +1136,8 @@ static int remote_event(void *context, int kind, const char *text) {
                   state->remote_state == DEMO_CONNECTING ||
                   state->remote_state == DEMO_SYNCHRONIZING;
     state->remote_state = kind;
+    if (kind != DEMO_SYNCHRONIZING)
+      (void)demo_forms_sync(state->forms, NULL, NULL, 0);
     if (kind == DEMO_CONNECTING)
       state->connecting_since = demo_monotonic_seconds();
     else if (kind == DEMO_DISCONNECTED)
@@ -1075,6 +1163,7 @@ static int remote_event(void *context, int kind, const char *text) {
     return set_busy(state, 0) == 0 ? SL_OK : SL_ERROR_IO;
   case DEMO_PAUSED:
     state->remote_state = kind;
+    (void)demo_forms_sync(state->forms, NULL, NULL, 0);
     return SL_OK;
   case DEMO_PROMPT:
     return render_user_prompt(state, text) == 0 ? SL_OK : SL_ERROR_IO;
@@ -1203,7 +1292,7 @@ static int web_submit(void *context, const char *text, int steer,
         steer ? SL_PROMPT_QUEUE_MODE_STEER : SL_PROMPT_QUEUE_MODE_QUEUED;
     return sl_queue_backend_request(state->sl, &request, request_id);
   }
-  if (is_local_command(text)) {
+  if (chat_local_command(text)) {
     int handled;
     return handle_command(state, text, &handled) == 0 ? SL_OK : SL_ERROR;
   }
@@ -1583,12 +1672,21 @@ int main(int argc, char **argv) {
       exit_code = 1;
       goto cleanup;
     }
+    state.forms = demo_forms_open(state.sl, state.web, demo_monotonic_seconds(),
+                                  state.web_only ? NULL : render_question,
+                                  form_reply, &state);
+    if (!state.forms) {
+      exit_code = 1;
+      goto cleanup;
+    }
     if (sl_set_idle_callback(state.sl, chat_idle, &state) != SL_OK) {
       exit_code = 1;
       goto cleanup;
     }
 #ifdef SOFTLINE_CBOR_TCP
     if (state.remote) {
+      demo_forms_remote(state.forms, remote_form_reply);
+      demo_client_form_events(state.remote, remote_form_event);
       demo_client_events(state.remote, remote_event, &state);
       demo_client_options(state.remote, state.stream_initial_delay,
                           state.approval_demo, state.approval_interval_ms,
@@ -1639,6 +1737,14 @@ int main(int argc, char **argv) {
             "Alt-N rejects while focused, Alt-E edits, Esc returns. "
             "`/approve` toggles auto-approval; `/approve on|off` sets it.") !=
             0) {
+      exit_code = 1;
+      goto cleanup;
+    }
+    if (demo_forms_enabled(state.forms) &&
+        render_note(&state,
+                    "Form demo: sample approvals and questions appear "
+                    "during chat. Use Alt-A to review them or run `/form` "
+                    "to queue one now.") != 0) {
       exit_code = 1;
       goto cleanup;
     }
@@ -1781,6 +1887,7 @@ int main(int argc, char **argv) {
   }
 
 cleanup:
+  demo_forms_close(state.forms);
 #ifdef SOFTLINE_CBOR_TCP
   demo_client_results(state.remote, NULL, NULL);
 #endif

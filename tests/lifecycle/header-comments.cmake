@@ -10,7 +10,8 @@ set(declaration_patterns
   "^(char[ \t]*\\*|const char[ \t]*\\*|void|int|size_t|sl_[a-z0-9_]*_t[ \t]*\\*|sl_t[ \t]*\\*|sl_readline_status_t)[ \t]*sl_[a-z0-9_]+\\("
   "^#define (SOFTLINE_VERSION(_[A-Z]+)?|SL_[A-Z0-9_]+)([ \t]|$)")
 foreach(relative include/softline/softline.h include/softline/www.h
-    include/softline/terminal.h include/softline/transcript.h cmake/softline_version.h.in)
+    include/softline/terminal.h include/softline/transcript.h include/softline/form.h
+    cmake/softline_version.h.in)
   file(STRINGS "${ROOT}/${relative}" lines ENCODING UTF-8)
   set(in_comment FALSE)
   set(documented FALSE)

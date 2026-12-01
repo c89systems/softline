@@ -12,7 +12,8 @@ softline_apply_warnings(www_mock)
 add_library(demo_image_store STATIC "${PROJECT_SOURCE_DIR}/examples/queue_demo_image.c")
 target_link_libraries(demo_image_store PUBLIC softline)
 softline_apply_warnings(demo_image_store)
-add_library(web_chat STATIC "${PROJECT_SOURCE_DIR}/examples/web_chat.c")
+add_library(web_chat STATIC "${PROJECT_SOURCE_DIR}/examples/web_chat.c"
+  "${PROJECT_SOURCE_DIR}/examples/chat_forms.c")
 set(demo_assets "${PROJECT_BINARY_DIR}/softline_demo_assets.h")
 add_custom_command(OUTPUT "${demo_assets}"
   COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/embed-web-assets.py"

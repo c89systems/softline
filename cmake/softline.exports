@@ -19,6 +19,14 @@ sl_www_simulate_prompt_tracked
 sl_www_cancel_prompt_simulation
 sl_www_field
 sl_www_message
+sl_www_show_form
+sl_www_dismiss_form
+sl_www_form_error
+sl_www_form_result
+sl_form_open
+sl_form_close
+sl_form_set_error
+sl_format_answer_prompt
 sl_buffer
 sl_cancel
 sl_config_init

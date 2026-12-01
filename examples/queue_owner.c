@@ -7,10 +7,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chat_charts.h"
 #include "chat_demo_data.h"
+#include "chat_forms.h"
 #include "queue_demo_image.h"
 #include "queue_demo_terminal.h"
 #include "queue_demo_wire.h"
-#include "web_chat.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
@@ -48,6 +48,7 @@ typedef struct item {
 } item_t;
 typedef struct owner {
   demo_web_chat_t *web;
+  demo_forms_t *forms;
   client_t web_client, *request_client;
   sl_queue_result_status_t web_status;
   int web_reasoning;
@@ -82,7 +83,8 @@ static void terminal_lock_command(owner_t *, const char *);
 static int web_control(void *, const char *, const char *, const char *);
 static void web_snapshot(void *, demo_web_chat_t *);
 static int owner_command(const char *text) {
-  return is_local_command(text) || command_named(text, "/type");
+  return is_local_command(text) || command_named(text, "/type") ||
+         command_named(text, "/form");
 }
 static volatile sig_atomic_t quitting;
 static volatile sig_atomic_t producer_paused;
@@ -593,6 +595,12 @@ static int web_request(owner_t *o, sl_queue_request_t *r) {
   o->request_client = NULL;
   return o->web_status == SL_QUEUE_ACCEPTED ? SL_OK : SL_ERROR_CONFLICT;
 }
+static int form_notice(void *context, const char *message) {
+  owner_t *o = context;
+  text_event(o, DEMO_MESSAGE, message);
+  return SL_OK;
+}
+
 static int web_submit(void *context, const char *text, int steer,
                       sl_queue_request_id_t *request_id) {
   owner_t *o = context;
@@ -602,6 +610,8 @@ static int web_submit(void *context, const char *text, int steer,
     terminal_lock_command(o, text);
     return SL_OK;
   }
+  if (command_named(text, "/form"))
+    return demo_forms_command(o->forms, text, form_notice);
   if (is_shell_command(text) || !strcmp(text, "/quit") ||
       command_named(text, "/type"))
     return SL_ERROR_INVALID;
@@ -611,6 +621,67 @@ static int web_submit(void *context, const char *text, int steer,
   r.text = text;
   return web_request(o, &r);
 }
+
+static int form_reply(void *context, const char *answer, const char *choice) {
+  char feedback[96];
+  sl_queue_request_id_t ignored = 0;
+  if (answer)
+    return web_submit(context, answer, 0, &ignored);
+  (void)snprintf(feedback, sizeof(feedback), "Demo form decision: %s.", choice);
+  return form_notice(context, feedback);
+}
+
+static void form_snapshot(owner_t *o, int connecting) {
+  demo_form_ref_t forms[DEMO_FORM_COUNT];
+  demo_packet_t packet = {0};
+  size_t count, i;
+  if (!o->client || o->shell_pending)
+    return;
+  count = demo_forms_snapshot(o->forms, forms);
+  if (connecting && !count)
+    return;
+  demo_put_number(&packet, DEMO_FORM_SNAPSHOT);
+  demo_put_string(&packet, demo_forms_scope(o->forms));
+  demo_put_number(&packet, (unsigned long)count);
+  for (i = 0; i < count; ++i) {
+    demo_put_number(&packet, forms[i].serial);
+    demo_put_number(&packet, (unsigned long)forms[i].sample);
+  }
+  send_packet(o, &packet);
+}
+
+static void forms_changed(void *context) { form_snapshot(context, 0); }
+
+static int form_result(owner_t *o, demo_packet_t *packet) {
+  sl_form_result_t decision;
+  unsigned long count;
+  size_t i;
+  memset(&decision, 0, sizeof(decision));
+  decision.id = demo_string(packet);
+  decision.action = demo_string(packet);
+  count = demo_number(packet);
+  if (!decision.id || strlen(decision.id) > 62 || !decision.action ||
+      strlen(decision.action) > 62 || count > SL_FORM_FIELDS_MAX)
+    return -1;
+  decision.count = (size_t)count;
+  for (i = 0; i < decision.count; ++i) {
+    decision.values[i].field = demo_string(packet);
+    decision.values[i].text = demo_string(packet);
+    if (!decision.values[i].field || !decision.values[i].text)
+      return -1;
+  }
+  if (!demo_packet_done(packet))
+    return -1;
+  if (demo_forms_respond(o->forms, &decision) != SL_OK) {
+    demo_packet_t reply = {0};
+    form_snapshot(o, 0);
+    demo_put_number(&reply, DEMO_FORM_ERROR);
+    demo_put_string(&reply, decision.id);
+    send_packet(o, &reply);
+  }
+  return 0;
+}
+
 static int web_control(void *context, const char *action, const char *id,
                        const char *revision) {
   owner_t *o = context;
@@ -732,6 +803,7 @@ static void hello(owner_t *o, const char *name, unsigned long delay_us,
   o->gated = 1;
   o->attach_wait_seam = o->active;
   change(o, SL_QUEUE_SNAPSHOT, 0, NULL, 0);
+  form_snapshot(o, 1);
   if (o->active)
     text_event(o, DEMO_RESPONSE_BEGIN, NULL);
   else
@@ -782,6 +854,9 @@ static void input(owner_t *o) {
       if (demo_packet_done(&p))
         handle_request(o, &r);
       else
+        disconnect(o);
+    } else if (kind == DEMO_FORM_RESULT && o->client) {
+      if (form_result(o, &p))
         disconnect(o);
     } else if (kind >= DEMO_IMAGE_BEGIN && kind <= DEMO_IMAGE_DONE &&
                o->client && !o->shell_pending) {
@@ -893,6 +968,8 @@ static void host_action(owner_t *o, const char *text, int at_seam, double now) {
     terminal_lock_command(o, text);
   } else if (command_named(text, "/type")) {
     type_command(o, text);
+  } else if (command_named(text, "/form")) {
+    (void)demo_forms_command(o->forms, text, form_notice);
   } else if (command_named(text, "/stream")) {
     unsigned int delay =
         demo_stream_delay(o->stream_mode, o->stream_initial_delay);
@@ -946,7 +1023,8 @@ static int ready(owner_t *o, item_t *item, int at_seam) {
   /* Conversation settings can change even while prompt dispatch is gated. */
   if (command_named(item->value.text, "/terminal-lock") ||
       command_named(item->value.text, "/stream") ||
-      command_named(item->value.text, "/type"))
+      command_named(item->value.text, "/type") ||
+      command_named(item->value.text, "/form"))
     return 1;
   if (o->gated)
     return 0;
@@ -1198,6 +1276,16 @@ int main(int argc, char **argv) {
       free(o);
       return 1;
     }
+    o->forms = demo_forms_open(prompt_editor, o->web, milliseconds() / 1000.0,
+                               NULL, form_reply, o);
+    if (!o->forms) {
+      demo_web_close(o->web);
+      sl_destroy(prompt_editor);
+      close(listener);
+      free(o);
+      return 1;
+    }
+    demo_forms_owner(o->forms, forms_changed);
     if (o->web) {
       printf("WEB http://127.0.0.1:%u\n", (unsigned)demo_web_port(o->web));
       fflush(stdout);
@@ -1207,9 +1295,12 @@ int main(int argc, char **argv) {
     struct pollfd fds[4 + DEMO_WWW_FDS];
     double now = milliseconds(), due = now + 60000;
     double image_due = demo_image_store_due(&o->image);
+    double form_due = demo_forms_due(o->forms) * 1000.0;
     int ready, web_fds = 0, timeout;
     if (image_due && image_due < due)
       due = image_due;
+    if (form_due && form_due < due)
+      due = form_due;
     if (o->active && !o->waiting_gate && !producer_paused &&
         o->next_piece < due)
       due = o->next_piece;
@@ -1291,7 +1382,8 @@ int main(int argc, char **argv) {
           at = &s->next;
       }
     }
-    if (demo_web_tick(o->web))
+    if (demo_web_tick(o->web) ||
+        demo_forms_tick(o->forms, now / 1000.0) != SL_OK)
       break;
     terminal_snapshot(o);
     pump(o, now);
@@ -1301,6 +1393,7 @@ int main(int argc, char **argv) {
         inject(o);
     }
   }
+  demo_forms_close(o->forms);
   demo_web_close(o->web);
   sl_destroy(prompt_editor);
   o->web = NULL;

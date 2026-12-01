@@ -1,0 +1,502 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+#if defined(__APPLE__)
+#include <util.h>
+#else
+#include <pty.h>
+#endif
+#include <errno.h>
+#include <softline/form.h>
+#include <softline/www.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(c)                                                               \
+  do {                                                                         \
+    if (!(c)) {                                                                \
+      fprintf(stderr, "form line %d: %s\n", __LINE__, #c);                     \
+      return 1;                                                                \
+    }                                                                          \
+  } while (0)
+
+static const sl_form_option_t options[] = {{"a", "Alpha"}, {"b", "Beta"}};
+static const sl_form_field_t fields[] = {
+    {"answer", "Branch", SL_FORM_TEXT, 1, "main", NULL, 0},
+    {"amount", "Amount", SL_FORM_NUMBER, 1, "1.5", NULL, 0},
+    {"count", "Count", SL_FORM_INTEGER, 0, "-2", NULL, 0},
+    {"enabled", "Enabled", SL_FORM_BOOLEAN, 0, NULL, NULL, 0},
+    {"platform", "Platform", SL_FORM_SELECT, 0, "a", options, 2},
+    {"tags", "Tags", SL_FORM_MULTI_SELECT, 0, NULL, options, 2}};
+static const sl_form_action_t actions[] = {
+    {"send", "Send answer", SL_FORM_COLLECT},
+    {"no", "No", SL_FORM_DECLINE},
+    {"exit", "Cancel review", SL_FORM_CANCEL}};
+static const char form_message[] =
+    "Which branch should we target?\n"
+    "Review line 02\nReview line 03\nReview line 04\nReview line 05\n"
+    "Review line 06\nReview line 07\nReview line 08\nReview line 09\n"
+    "Review line 10\nReview line 11\nReview line 12\nReview line 13\n"
+    "Review line 14\nReview line 15\nReview line 16\n"
+    "Attachment: final.pdf";
+static const sl_form_request_t request = {
+    "request-1", "Test server", form_message, fields, 6, actions, 3};
+static const sl_form_request_t confirmation = {
+    "request-2", "Other server", "Review this action.", NULL, 0, NULL, 0};
+static const sl_form_action_t answer_action[] = {
+    {"reply", "Send answer", SL_FORM_ANSWER}};
+static const sl_form_request_t question = {
+    "request-3",
+    "Chat",
+    "Which branch should we target?\n\nUse `trunk` if ready.",
+    fields,
+    1,
+    answer_action,
+    1};
+static const sl_form_request_t other_question = {
+    "request-4",
+    "Chat",
+    "Which shell?\n\nConfirm the **shell** name.",
+    fields,
+    1,
+    answer_action,
+    1};
+
+typedef struct {
+  int begin, text, fields, options, actions, end, fail_after, frames;
+  int saw_approve, saw_dismiss, saw_error;
+} wire_t;
+
+static int wire_write(void *context, const void *data, size_t length) {
+  wire_t *wire = context;
+  char *text;
+  if (wire->frames++ == wire->fail_after)
+    return SL_ERROR_NOT_READY;
+  if (!(text = malloc(length + 1)))
+    return SL_ERROR_NOMEM;
+  memcpy(text, data, length);
+  text[length] = '\0';
+  wire->begin += strstr(text, "\"type\":\"form_begin\"") != NULL;
+  wire->text += strstr(text, "\"type\":\"form_text\"") != NULL;
+  wire->fields += strstr(text, "\"type\":\"form_field\"") != NULL;
+  wire->options += strstr(text, "\"type\":\"form_option\"") != NULL;
+  wire->actions += strstr(text, "\"type\":\"form_action\"") != NULL;
+  wire->end += strstr(text, "\"type\":\"form_end\"") != NULL;
+  wire->saw_approve += strstr(text, "\"label\":\"Approve\"") != NULL;
+  wire->saw_dismiss += strstr(text, "\"type\":\"form_dismiss\"") != NULL;
+  wire->saw_error += strstr(text, "\"type\":\"form_error\"") != NULL;
+  free(text);
+  return SL_OK;
+}
+
+typedef struct {
+  int called;
+  const sl_form_request_t *expected;
+  const char *choice;
+  size_t count;
+} browser_t;
+
+static int browser_action(void *context, const sl_www_request_t *r) {
+  browser_t *browser = context;
+  sl_form_result_t result;
+  int status = sl_www_form_result(r, browser->expected, &result);
+  if (status != SL_OK)
+    return status;
+  if (r->peer != context || strcmp(result.id, browser->expected->id) ||
+      strcmp(result.action, browser->choice) || result.count != browser->count)
+    return SL_ERROR;
+  if (result.count == 4 && (strcmp(result.values[0].field, "answer") ||
+                            strcmp(result.values[0].text, "trunk") ||
+                            strcmp(result.values[1].text, "1.25e2") ||
+                            strcmp(result.values[2].text, "false") ||
+                            strcmp(result.values[3].text, "a\nb")))
+    return SL_ERROR;
+  ++browser->called;
+  return SL_OK;
+}
+
+static int web_action(sl_www_t *web, browser_t *browser, wire_t *wire,
+                      const char *text) {
+  return sl_www_message(web, browser, text, strlen(text), wire_write, wire);
+}
+
+static int web_forms(void) {
+  sl_www_config_t config;
+  sl_www_t *web;
+  char *long_message;
+  sl_form_request_t long_request = request;
+  char *prompt = NULL;
+  browser_t browser = {0, &request, "send", 4};
+  wire_t wire = {0};
+  wire.fail_after = -1;
+  CHECK(sl_www_show_form(wire_write, &wire, &request) == SL_OK);
+  CHECK(wire.begin == 1 && wire.text == 1 && wire.fields == 6 &&
+        wire.options == 4 && wire.actions == 3 && wire.end == 1);
+  wire.fail_after = wire.frames + 1;
+  CHECK(sl_www_show_form(wire_write, &wire, &request) == SL_ERROR_NOT_READY &&
+        wire.end == 1);
+  wire.fail_after = -1;
+  CHECK(sl_www_show_form(wire_write, &wire, &confirmation) == SL_OK &&
+        wire.saw_approve == 1);
+  CHECK(sl_www_dismiss_form(wire_write, &wire, request.id) == SL_OK &&
+        wire.saw_dismiss == 1);
+  CHECK(sl_www_form_error(wire_write, &wire, request.id, "answer",
+                          "Use trunk") == SL_OK &&
+        wire.saw_error == 1);
+  long_message = malloc(16001);
+  CHECK(long_message);
+  memset(long_message, 'x', 16000);
+  memcpy(long_message + SL_WWW_CHUNK_MAX - strlen(request.id) - 1,
+         "\342\202\254", 3);
+  long_message[16000] = 0;
+  long_request.message = long_message;
+  CHECK(sl_www_show_form(wire_write, &wire, &long_request) == SL_OK &&
+        wire.text == 4 && wire.end == 3);
+  free(long_message);
+  CHECK(sl_format_answer_prompt("Which branch should we target?", "trunk",
+                                &prompt) == SL_OK);
+  CHECK(!strcmp(prompt, "> Which branch should we target?\n\ntrunk"));
+  sl_free_string(NULL, prompt);
+  CHECK(sl_format_answer_prompt("Question\n\nMore detail\n", "Line 1\nLine 2",
+                                &prompt) == SL_OK);
+  CHECK(!strcmp(prompt, "> Question\n>\n> More detail\n\nLine 1\nLine 2"));
+  sl_free_string(NULL, prompt);
+  CHECK(sl_format_answer_prompt("Question", "", &prompt) == SL_ERROR_INVALID &&
+        !prompt);
+  sl_www_config_init(&config);
+  config.enabled = 1;
+  config.action = browser_action;
+  config.context = &browser;
+  web = sl_www_create(&config);
+  CHECK(web);
+  CHECK(web_action(
+            web, &browser, &wire,
+            "action=form_result&id=request-1&choice=send&view=tab"
+            "&f_answer=trunk&f_amount=1.25e2&f_enabled=false&f_tags=a%0Ab") ==
+        SL_OK);
+  CHECK(web_action(web, &browser, &wire,
+                   "action=form_result&id=stale&choice=send&f_answer=trunk") ==
+        SL_ERROR_INVALID);
+  CHECK(web_action(web, &browser, &wire,
+                   "action=form_result&id=request-1&choice=unknown") ==
+        SL_ERROR_INVALID);
+  CHECK(web_action(web, &browser, &wire,
+                   "action=form_result&id=request-1&choice=send&f_answer=trunk"
+                   "&f_amount=NaN") == SL_ERROR_INVALID);
+  CHECK(web_action(web, &browser, &wire,
+                   "action=form_result&id=request-1&choice=send&f_answer=trunk"
+                   "&f_amount=1&f_count=1.5") == SL_ERROR_INVALID);
+  CHECK(web_action(web, &browser, &wire,
+                   "action=form_result&id=request-1&choice=send&f_answer=trunk"
+                   "&f_amount=1&f_tags=a%0Aa") == SL_ERROR_INVALID);
+  CHECK(web_action(web, &browser, &wire,
+                   "action=form_result&id=request-1&choice=send&f_answer=trunk"
+                   "&f_amount=1&f_extra=forged") == SL_ERROR_INVALID);
+  CHECK(
+      web_action(web, &browser, &wire,
+                 "action=form_result&id=request-1&choice=no&f_answer=trunk") ==
+      SL_ERROR_INVALID);
+  browser.choice = "no";
+  browser.count = 0;
+  CHECK(web_action(web, &browser, &wire,
+                   "action=form_result&id=request-1&choice=no") == SL_OK &&
+        browser.called == 2);
+  sl_www_destroy(web);
+  return 0;
+}
+
+typedef struct {
+  int master, phase, calls, previews, failed, live_output;
+  sl_t *editor;
+  sl_form_t *form, *confirmation, *question, *other_question;
+} native_t;
+
+static int native_action(void *context, const sl_form_result_t *result) {
+  native_t *host = context;
+  if (strcmp(sl_buffer(host->editor), "unsent") || sl_cursor(host->editor) != 2)
+    host->failed = 1;
+  if (!strcmp(result->id, confirmation.id)) {
+    if (strcmp(result->action, "cancel") || result->count)
+      host->failed = 1;
+    ++host->calls;
+    return SL_OK;
+  }
+  if (!strcmp(result->id, question.id)) {
+    if (strcmp(result->action, "reply") || result->count != 1 ||
+        strcmp(result->values[0].text, "trunk"))
+      host->failed = 1;
+    ++host->calls;
+    return SL_OK;
+  }
+  if (!strcmp(result->id, other_question.id)) {
+    if (strcmp(result->action, "reply") || result->count != 1 ||
+        strcmp(result->values[0].text, "shellx"))
+      host->failed = 1;
+    ++host->calls;
+    return SL_OK;
+  }
+  if (strcmp(result->id, request.id) || strcmp(result->action, "send") ||
+      result->count != 6 || strcmp(result->values[0].text, "trunk") ||
+      strcmp(result->values[1].text, "1.25") ||
+      strcmp(result->values[2].text, "-2") ||
+      strcmp(result->values[3].text, "true") ||
+      strcmp(result->values[4].text, "a") ||
+      strcmp(result->values[5].text, "a\nb"))
+    host->failed = 1;
+  if (++host->calls == 1) {
+    if (host->form->set_error(host->form, "answer", "Host field error") !=
+        SL_OK)
+      host->failed = 1;
+    return SL_ERROR_INVALID;
+  }
+  return SL_OK;
+}
+
+static int background_output(sl_t *editor, void *context, const char **text,
+                             size_t *length) {
+  int *wrote = context;
+  (void)editor;
+  *text = "Agent output during review\n";
+  *length = *wrote ? 0 : strlen(*text);
+  *wrote = 1;
+  return SL_OK;
+}
+
+static int native_question(void *context, const char *markdown, int width,
+                           sl_form_question_sink_t write, void *sink_context) {
+  native_t *host = context;
+  int i;
+  if (width != 68 || host->previews >= 2 ||
+      strcmp(markdown,
+             host->previews ? other_question.message : question.message))
+    host->failed = 1;
+  ++host->previews;
+  if (host->previews == 1) {
+    for (i = 0; i < 22; ++i)
+      if (write(sink_context, "Rendered question detail\n",
+                sizeof("Rendered question detail\n") - 1))
+        return SL_ERROR_IO;
+    return write(sink_context, "Question overflow tail\n",
+                 sizeof("Question overflow tail\n") - 1);
+  }
+  return write(sink_context, "Rendered question\n\nRendered paragraph tail\n",
+               sizeof("Rendered question\n\nRendered paragraph tail\n") - 1);
+}
+
+static void native_idle(sl_t *editor, void *context) {
+  native_t *host = context;
+  const char *keys = NULL;
+  sl_form_t *other = NULL;
+  sl_prompt_queue_entry_info_t head, second;
+  int wrote = 0;
+  switch (host->phase++) {
+  case 0:
+    keys = "unsent";
+    break;
+  case 1:
+    if (strcmp(sl_buffer(editor), "unsent") ||
+        sl_set_cursor(editor, 2) != SL_OK ||
+        sl_form_open(editor, &request, native_action, NULL, host, &other) !=
+            SL_ERROR_CONFLICT ||
+        sl_form_open(editor, &confirmation, native_action, NULL, host,
+                     &host->confirmation) != SL_OK ||
+        sl_form_open(editor, &question, native_action, native_question, host,
+                     &host->question) != SL_OK ||
+        sl_form_open(editor, &other_question, native_action, native_question,
+                     host, &host->other_question) != SL_OK ||
+        sl_prompt_queue_append(editor, "queued approval", 1, NULL) != SL_OK ||
+        sl_prompt_queue_append(editor, "held steering", 1, NULL) != SL_OK ||
+        sl_prompt_queue_set_mode(editor, 1, SL_PROMPT_QUEUE_MODE_STEER) !=
+            SL_OK)
+      host->failed = 1;
+    if (host->live_output &&
+        sl_output_stream_write(editor, "\033[3", 3) != SL_OK)
+      host->failed = 1;
+    /* With incomplete producer bytes, even an explicit x cannot choose
+     * from an approval whose preview has yet to reach the terminal. */
+    keys = host->live_output ? "\033a\033[Zx\t" : "\033a";
+    break;
+  case 2:
+    if (host->calls || host->previews ||
+        (host->live_output &&
+         sl_output_stream_write(editor, "1mAgent partial seam",
+                                sizeof("1mAgent partial seam") - 1) != SL_OK))
+      host->failed = 1;
+    keys = host->live_output ? "\033[Zx\t" : NULL;
+    break;
+  case 3:
+    if (host->calls || host->previews ||
+        (host->live_output &&
+         sl_output_stream_write(editor, " continued here\n\033[0m",
+                                sizeof(" continued here\n\033[0m") - 1) !=
+             SL_OK))
+      host->failed = 1;
+    keys = "\025\033[200~trunk\033[201~\r\025oops\r\t"
+           "\rl \tl \tl l \tx";
+    break;
+  case 4:
+    if (host->calls || host->previews ||
+        (host->live_output
+             ? sl_output_stream_write(editor, "Agent output during review\n",
+                                      sizeof("Agent output during review\n") -
+                                          1)
+             : sl_print_above(editor, background_output, &wrote)) != SL_OK)
+      host->failed = 1;
+    keys = "\0251.25\t\t\t\t\t\r \033x";
+    break;
+  case 5:
+    if (host->calls)
+      host->failed = 1;
+    keys = "x";
+    break;
+  case 6:
+    if (host->calls != 1)
+      host->failed = 1;
+    keys = "\t\t\t\t\t\tx";
+    break;
+  case 7:
+    if (host->calls != 2)
+      host->failed = 1;
+    sl_form_close(host->form);
+    host->form = NULL;
+    keys = "\033a\r\033a\025tunk\001\033[C\033a\025shellx\033a\rlh \r\033x";
+    break;
+  case 8:
+    if (host->calls != 2 || sl_prompt_queue_count(editor) != 2 ||
+        sl_prompt_queue_info(editor, 0, &head) != SL_OK || !head.held)
+      host->failed = 1;
+    keys = "x\033a\033ar\r";
+    break;
+  case 9:
+    if (host->calls != 3 || host->previews != 2 ||
+        strcmp(sl_buffer(editor), "unsent") || sl_cursor(editor) != 2 ||
+        sl_prompt_queue_count(editor) != 2 ||
+        sl_prompt_queue_info(editor, 0, &head) != SL_OK || head.held ||
+        sl_prompt_queue_info(editor, 1, &second) != SL_OK || !second.held ||
+        second.mode != SL_PROMPT_QUEUE_MODE_STEER)
+      host->failed = 1;
+    keys = "\033ahx";
+    break;
+  case 10:
+    if (host->calls != 4)
+      host->failed = 1;
+    keys = "\033a\r";
+    break;
+  case 11:
+    if (host->calls != 5 || host->previews != 2)
+      host->failed = 1;
+    keys = "\r";
+    break;
+  default:
+    host->failed = 1;
+    (void)sl_cancel(editor);
+    break;
+  }
+  if (host->failed || (keys && write(host->master, keys, strlen(keys)) !=
+                                   (ssize_t)strlen(keys))) {
+    host->failed = 1;
+    (void)sl_cancel(editor);
+  }
+}
+
+static int native_read(int master, int slave, int live_output) {
+  native_t host = {0};
+  sl_config_t config;
+  char *line;
+  sl_prompt_source_t source;
+  sl_prompt_simulation_options_t simulation = {0};
+  host.master = master;
+  host.live_output = live_output;
+  sl_config_init(&config);
+  config.input_fd = slave;
+  config.output_fd = slave;
+  config.prompt_queue = 1;
+  config.prompt_theme = SL_PROMPT_THEME_GRUVBOX;
+  host.editor = sl_create_with_config(&config);
+  CHECK(host.editor);
+  CHECK(sl_form_open(host.editor, &request, native_action, NULL, &host,
+                     &host.form) == SL_OK);
+  CHECK(sl_prompt_queue_append(host.editor, "queued work", 0, NULL) == SL_OK);
+  line = sl_next_prompt(host.editor, "> ", &source);
+  CHECK(line && !strcmp(line, "queued work") &&
+        source == SL_PROMPT_SOURCE_QUEUED);
+  sl_free_string(host.editor, line);
+  CHECK(sl_simulate_prompt(host.editor, "background prompt", &simulation) ==
+        SL_OK);
+  line = sl_readline(host.editor, "> ");
+  CHECK(line && !strcmp(line, "background prompt"));
+  sl_free_string(host.editor, line);
+  CHECK(sl_set_idle_callback(host.editor, native_idle, &host) == SL_OK);
+  if (live_output)
+    CHECK(sl_output_stream_begin(host.editor) == SL_OK);
+  line = sl_readline(host.editor, "> ");
+  CHECK(!host.failed && host.calls == 5 && line && !strcmp(line, "unsent"));
+  sl_free_string(host.editor, line);
+  if (live_output)
+    CHECK(sl_output_stream_end(host.editor) == SL_OK);
+  sl_destroy(host.editor);
+  sl_form_close(host.confirmation);
+  sl_form_close(host.question);
+  sl_form_close(host.other_question);
+  return 0;
+}
+
+static int native_forms(int live_output) {
+  int master, slave, status;
+  struct winsize size = {18, 72, 0, 0};
+  char *output = malloc(128u * 1024u);
+  char bytes[1024];
+  size_t used = 0;
+  ssize_t n;
+  pid_t process;
+  CHECK(output);
+  CHECK(!openpty(&master, &slave, NULL, NULL, &size));
+  process = fork();
+  CHECK(process >= 0);
+  if (!process) {
+    free(output);
+    _exit(native_read(master, slave, live_output));
+  }
+  close(slave);
+  do {
+    n = read(master, bytes, sizeof(bytes));
+    if (n > 0) {
+      CHECK(used + (size_t)n < 128u * 1024u);
+      memcpy(output + used, bytes, (size_t)n);
+      used += (size_t)n;
+    }
+  } while (n > 0 || (n < 0 && errno == EINTR));
+  CHECK(n == 0 || errno == EIO);
+  CHECK(waitpid(process, &status, 0) == process);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  output[used] = 0;
+  {
+    const char *attachment = strstr(output, "Attachment: final.pdf");
+    const char *question_tail = strstr(output, "Question overflow tail");
+    CHECK(attachment && !strstr(attachment + 1, "Attachment: final.pdf"));
+    CHECK(question_tail &&
+          !strstr(question_tail + 1, "Question overflow tail"));
+  }
+  if (live_output) {
+    const char *agent = strstr(output, " continued here");
+    const char *attachment = strstr(output, "Attachment: final.pdf");
+    CHECK(agent && attachment && agent < attachment);
+  }
+  CHECK(
+      strstr(output, "Test server") && strstr(output, "Full text above") &&
+      strstr(output, "Agent output during review") &&
+      strstr(output, "Rendered paragraph tail") && strstr(output, "x choose") &&
+      strstr(output, "Space select") && strstr(output, "Enter/Tab next") &&
+      strstr(output, "\033[48;2;30;30;30m") &&
+      strstr(output, "\033[48;2;60;60;60m") && strstr(output, "? ") &&
+      strstr(output, "[ Approve ]") && !strstr(output, "PgUp/PgDn") &&
+      strstr(output, "Enter a number.") && strstr(output, "Host field error"));
+  free(output);
+  close(master);
+  return 0;
+}
+
+int main(void) { return web_forms() || native_forms(0) || native_forms(1); }

@@ -137,6 +137,63 @@ At a settled resize boundary, call
 a themed prefix. Softline can also present finite output using
 `sl_print_above()`. See the [streaming and resize contract](docs/softline-mdf-stream-design.md).
 
+## Host forms and approvals
+
+Use `<softline/form.h>` to describe a request with an
+ID, requesting service, review message, optional typed fields, and per-request
+actions. A zero-field request is a confirmation. The default choices are
+Approve, Decline, and Cancel. With fields, the first choice is Submit.
+
+On the terminal, call `sl_form_open()` on the editor owner thread. Alt+A
+cycles through host requests in arrival order, then the queue and steering
+approval stop. That stop reviews the oldest held prompt first. Escape returns
+to the chat draft. The editor keeps each answer draft and caret when cycling,
+and agent output and queue work continue.
+
+Softline displays the active request in a full-width terminal dialog with
+shortcuts above the request and its prompt at the bottom. Agent output
+continues above it. A preview longer than the available dialog rows is also
+shown once in normal scrollback on the same gray background.
+Hosts can pass a Markdown renderer to `sl_form_open()` for conversational
+questions. The chat demo uses libmdf. Terminal request dialogs use the
+`?` prompt. Enter sends an answer when the host supplies an
+`SL_FORM_ANSWER` action. In other editable fields, Enter advances to the
+next field or action. Tab and Shift+Tab move forward and backward between
+fields and actions. Use h/l or the arrow keys to navigate buttons and `x`
+to activate the focused button. Space selects a value in a choice field.
+Call `sl_form_close()` after the result or when the host withdraws the request.
+
+On the WebUI, send the same descriptor with `sl_www_show_form()` to the
+selected peer. Decode responses with `sl_www_form_result()`. The host binds
+each decision to its pending request and authorized peer and owns any resulting
+side effect. The WebUI labels pending questions, forms, and approvals above
+the composer. Click a request or press Alt+A to open it. Both frontends keep
+confirmation previews literal and let the host report field validation errors.
+See the [form event contract](docs/web-frontend.md#host-forms).
+
+`make run-chat-web-only` and `make run-chat-queue-server` open with a
+sample approval and question and then publish random examples during chat.
+Use `/form approval`, `/form question`, `/form fields`, or `/form yes-no` to
+open a specific example. In the remote demo, the queue owner shares its pending
+requests with the TUI and both browser listeners. Set `CHAT_FORM_DEMO=0` on the
+queue owner to disable automatic examples for the remote session.
+
+For a conversational question, use `sl_format_answer_prompt()` with the
+question and the collected answer. The result is one prompt in this format.
+The host sends it through its usual submission path.
+
+```markdown
+> Which branch should we target?
+
+trunk
+```
+
+`make run-chat`, `make run-chat-web`, and `make run-chat-web-only` show
+random sample forms during chat. For an immediate example,
+enter `/form approval`, `/form yes-no`, `/form question`, or `/form fields`.
+Use `CHAT_FORM_DEMO=0` to turn off automatic samples. The approval demo uses
+sample recipients and attachments.
+
 ## Prompt queueing
 
 Enable the local queue and call `sl_next_prompt()` to receive application

@@ -133,7 +133,8 @@ add_library(sl_lib_obj OBJECT src/softline.c src/softline_surface.c
   src/softline_queue_backend.c src/softline_terminal.c src/softline_pty.c
   src/softline_terminal_session.c
   src/softline_tty_guard.c
-  src/softline_completion.c src/softline_image.c src/softline_www.c)
+  src/softline_completion.c src/softline_form.c src/softline_image.c
+  src/softline_www.c)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(_sl_web_assets "${CMAKE_CURRENT_BINARY_DIR}/softline_www_assets.h")
 add_custom_command(OUTPUT "${_sl_web_assets}"
@@ -141,7 +142,7 @@ add_custom_command(OUTPUT "${_sl_web_assets}"
     "${CMAKE_CURRENT_SOURCE_DIR}" "${_sl_web_assets}"
   DEPENDS scripts/embed-web-assets.py web/index.html web/softline.css web/softline.js
           web/motion.css web/motion.js
-          web/completion.js web/prompt.js web/images.js web/image-viewer.js web/transcripts.js
+          web/completion.js web/prompt.js web/forms.js web/images.js web/image-viewer.js web/transcripts.js
           web/terminal.html web/terminal.js web/terminal-panel.js web/pane-divider.js web/terminal.css vendor/xterm/xterm.mjs
           vendor/xterm/addon-fit.mjs vendor/xterm/xterm.css vendor/xterm/LICENSE vendor/xterm/LICENSE.addon-fit
     web/markdown.js vendor/streaming-markdown/smd.js vendor/streaming-markdown/LICENSE

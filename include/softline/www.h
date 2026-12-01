@@ -5,6 +5,7 @@
  * The host owns HTTP/WebSocket transport, authorization, conversation history
  * and replay. Callbacks run synchronously on the receiver's owner thread. */
 
+#include "form.h"
 #include "softline.h"
 
 #ifdef __cplusplus
@@ -215,6 +216,31 @@ int sl_www_simulate_prompt_tracked(
  * the writer consumed the request. */
 int sl_www_cancel_prompt_simulation(sl_www_t *self, sl_www_write_t write,
                                     void *target, const char *id);
+/** Send a transient form to one host-selected connection. The request is
+ * borrowed for this call. The browser presents it only after all frames are
+ * consumed. Retry the complete request on a writer error. Form events are
+ * not conversation history. The host arbitrates results by peer and ID. */
+int sl_www_show_form(sl_www_write_t write, void *target,
+                     const sl_form_request_t *request);
+
+/** Dismiss a matching pending form on the selected connection. The host
+ * calls this after accepting an action or when the request expires. */
+int sl_www_dismiss_form(sl_www_write_t write, void *target, const char *id);
+
+/** Show a rejection and let the operator retry with their values intact.
+ * Pass NULL field for a form-wide error. Text is limited to 1024 UTF-8 bytes.
+ */
+int sl_www_form_error(sl_www_write_t write, void *target, const char *id,
+                      const char *field, const char *message);
+
+/** Read a form_result action against the exact pending host descriptor.
+ * Values borrow the decoded action and the descriptor. Unknown request,
+ * action and field IDs, missing required values and malformed values fail.
+ * Check the peer and retire the pending request on acceptance in the host. */
+int sl_www_form_result(const sl_www_request_t *request,
+                       const sl_form_request_t *expected,
+                       sl_form_result_t *out);
+
 /** Encode one bounded browser event and call the writer once on success.
  * The host owns event order and replay. Open a feed message with begin (id,
  * role, optional format, copy, label, tone and timestamp), stream delta events

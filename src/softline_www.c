@@ -149,6 +149,94 @@ int sl_www_emit(sl_www_write_t write, void *context, const char *type,
   free(j.data);
   return result;
 }
+
+int sl_www_show_form(sl_www_write_t write, void *target,
+                     const sl_form_request_t *request) {
+  static const char *const types[] = {"text",    "number", "integer",
+                                      "boolean", "select", "multi"};
+  static const char *const kinds[] = {"collect", "decline", "cancel", "answer"};
+  sl_www_field_t fields[] = {{"id", NULL, 0}, {NULL, NULL, 0}, {NULL, NULL, 0},
+                             {NULL, NULL, 0}, {NULL, NULL, 0}, {NULL, NULL, 0}};
+  const sl_form_action_t *actions;
+  const char *message;
+  size_t offset = 0, length, i, j, count;
+  int rc;
+  if (!write || !sl_form_request_valid(request))
+    return SL_ERROR_INVALID;
+  fields[0].value = request->id;
+  fields[1].name = "source";
+  fields[1].value = request->source;
+  rc = sl_www_emit(write, target, "form_begin", NULL, fields, 2);
+  message = request->message;
+  length = strlen(message);
+  fields[1].name = "text";
+  while (rc == SL_OK && offset < length) {
+    size_t end = offset + SL_WWW_CHUNK_MAX - strlen(request->id);
+    if (end > length)
+      end = length;
+    while (((unsigned char)message[end] & 0xc0u) == 0x80u)
+      --end;
+    fields[1].value = message + offset;
+    fields[1].length = end - offset;
+    rc = sl_www_emit(write, target, "form_text", NULL, fields, 2);
+    offset = end;
+  }
+  fields[1].length = 0;
+  for (i = 0; rc == SL_OK && i < request->field_count; ++i) {
+    const sl_form_field_t *field = &request->fields[i];
+    fields[1].name = "field";
+    fields[1].value = field->id;
+    fields[2].name = "label";
+    fields[2].value = field->label;
+    fields[3].name = "kind";
+    fields[3].value = types[field->type];
+    fields[4].name = "required";
+    fields[4].value = field->required ? "1" : "0";
+    fields[5].name = "initial";
+    fields[5].value = field->initial;
+    rc = sl_www_emit(write, target, "form_field", NULL, fields, 6);
+    fields[2].name = "option";
+    fields[3].name = "label";
+    for (j = 0; rc == SL_OK && j < field->option_count; ++j) {
+      fields[2].value = field->options[j].id;
+      fields[3].value = field->options[j].label;
+      rc = sl_www_emit(write, target, "form_option", NULL, fields, 4);
+    }
+  }
+  actions = sl_form_actions(request, &count);
+  fields[1].name = "choice";
+  fields[2].name = "label";
+  fields[3].name = "kind";
+  for (i = 0; rc == SL_OK && i < count; ++i) {
+    fields[1].value = actions[i].id;
+    fields[2].value = actions[i].label;
+    fields[3].value = kinds[actions[i].kind];
+    rc = sl_www_emit(write, target, "form_action", NULL, fields, 4);
+  }
+  return rc == SL_OK ? sl_www_emit(write, target, "form_end", NULL, fields, 1)
+                     : rc;
+}
+
+int sl_www_dismiss_form(sl_www_write_t write, void *target, const char *id) {
+  sl_www_field_t field = {"id", NULL, 0};
+  if (!sl_form_id_valid(id))
+    return SL_ERROR_INVALID;
+  field.value = id;
+  return sl_www_emit(write, target, "form_dismiss", NULL, &field, 1);
+}
+
+int sl_www_form_error(sl_www_write_t write, void *target, const char *id,
+                      const char *field, const char *message) {
+  sl_www_field_t fields[] = {
+      {"id", NULL, 0}, {"field", NULL, 0}, {"text", NULL, 0}};
+  if (!sl_form_id_valid(id) || (field && !sl_form_id_valid(field)) ||
+      !message || !*message || !sl_form_error_valid(message))
+    return SL_ERROR_INVALID;
+  fields[0].value = id;
+  fields[1].value = field;
+  fields[2].value = message;
+  return sl_www_emit(write, target, "form_error", NULL, fields, 3);
+}
 static int save_settings(void *context, const void *data, size_t length) {
   www_impl_t *impl = context;
   impl->settings = malloc(length);
@@ -243,6 +331,52 @@ const char *sl_www_field(const sl_www_request_t *request, const char *name) {
     if (!strcmp(request->fields[i].name, name))
       return request->fields[i].value;
   return NULL;
+}
+
+int sl_www_form_result(const sl_www_request_t *request,
+                       const sl_form_request_t *expected,
+                       sl_form_result_t *out) {
+  const sl_form_action_t *actions, *selected;
+  const char *values[SL_FORM_FIELDS_MAX] = {0};
+  const char *action, *id, *choice;
+  size_t count, i, j;
+  int rc;
+  if (!out)
+    return SL_ERROR_INVALID;
+  memset(out, 0, sizeof(*out));
+  if (!request || !sl_form_request_valid(expected))
+    return SL_ERROR_INVALID;
+  action = sl_www_field(request, "action");
+  id = sl_www_field(request, "id");
+  choice = sl_www_field(request, "choice");
+  if (!action || strcmp(action, "form_result") || !id ||
+      strcmp(id, expected->id) || !choice)
+    return SL_ERROR_INVALID;
+  actions = sl_form_actions(expected, &count);
+  for (i = 0; i < count && strcmp(choice, actions[i].id); ++i)
+    ;
+  if (i == count)
+    return SL_ERROR_INVALID;
+  selected = &actions[i];
+  for (i = 0; i < request->count; ++i) {
+    const sl_www_field_t *field = &request->fields[i];
+    if (strncmp(field->name, "f_", 2))
+      continue;
+    for (j = 0; j < expected->field_count &&
+                strcmp(field->name + 2, expected->fields[j].id);
+         ++j)
+      ;
+    if (j == expected->field_count ||
+        (selected->kind != SL_FORM_COLLECT &&
+         selected->kind != SL_FORM_ANSWER) ||
+        values[j])
+      return SL_ERROR_INVALID;
+    values[j] = field->value;
+  }
+  rc = sl_form_collect(expected, selected, values, out, &j);
+  if (rc != SL_OK)
+    memset(out, 0, sizeof(*out));
+  return rc;
 }
 static int message(sl_www_t *self, void *peer, const void *bytes, size_t length,
                    sl_www_write_t reply, void *reply_context) {

@@ -474,6 +474,8 @@ typedef enum sl_key {
   SL_KEY_PAGE_DOWN = 1025,
   /** Alt-Backspace, kill the preceding alphanumeric word. */
   SL_KEY_ALT_BACKSPACE = 1026,
+  /** Shift-Tab, navigate backward in a form. */
+  SL_KEY_BACKTAB = 1027,
   /** Base value for Alt-letter bindings not listed as dedicated constants. */
   SL_KEY_ALT_BASE = 4096,
   /** Alt-A, focus the oldest pending approval when the draft is empty. */

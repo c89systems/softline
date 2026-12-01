@@ -1236,6 +1236,55 @@ cleanup:
   return failed || errors;
 }
 
+static int dialog_case(const char *example) {
+  struct chat c;
+  struct snapshot s;
+  int failed = 0;
+  REQUIRE(start_chat(&c, example, "gruvbox", 24, 4) == 0);
+  send_input(&c, "background work\r");
+  REQUIRE(wait_frame(&c, NULL, NULL, -1, 3) == 0);
+  send_input(&c, "/form approval\r/form question\r");
+  REQUIRE(wait_frame(&c, "2 pending", "> \n", 0, 3) == 0);
+  send_input(&c, "unsent draft");
+  REQUIRE(wait_frame(&c, "2 pending", "> unsent draft\n", 0, 3) == 0);
+  send_input(&c, "\033a");
+  REQUIRE(wait_visible(&c, "? [ Approve send ]") == 0);
+  s = visible_frame(&c);
+  REQUIRE(strstr(s.text, "Alt+A next · h/l move · x choose · Esc chat"));
+  REQUIRE(strstr(s.text, "Attachment: agenda.pdf"));
+  REQUIRE(!strstr(s.text, "ctx 36%"));
+  REQUIRE(!strstr(s.text, "Reasoning"));
+  send_input(&c, " \r");
+  REQUIRE(wait_visible(&c, "? [ Approve send ]") == 0);
+  send_input(&c, "\033a");
+  REQUIRE(wait_visible(&c, "Which branch should we target") == 0);
+  REQUIRE(wait_visible(&c, "I need the branch name") == 0);
+  send_input(&c, "truk\033[D\033a");
+  REQUIRE(wait_visible(&c, "? [ Approve send ]") == 0);
+  REQUIRE(window_resize(&c, 97, 20) == 0);
+  send_input(&c, "\033a");
+  REQUIRE(wait_frame(&c, "Alt+A next · Enter send · Esc chat", "? truk\n", 0,
+                     3) == 0);
+  send_input(&c, "n");
+  REQUIRE(wait_frame(&c, NULL, "? trunk\n", 0, 3) == 0);
+  if (wait_visible(&c, "Try another prompt") != 0) {
+    s = transcript(&c.screen);
+    REQUIRE(strstr(s.text, "Try another prompt"));
+  }
+  send_input(&c, "\r");
+  REQUIRE(wait_frame(&c, NULL, "> unsent draft\n", 0, 3) == 0);
+  s = transcript(&c.screen);
+  REQUIRE(!strstr(s.text, "Nordhamn"));
+  REQUIRE(!strstr(s.text, "Attachment: agenda.pdf"));
+cleanup:
+  if (failed) {
+    s = visible_frame(&c);
+    fprintf(stderr, "Review dialog terminal frame:\n%s\n", s.text);
+  }
+  close_chat(&c);
+  return failed || errors;
+}
+
 int main(int argc, char **argv) {
   const char *themes[] = {"plain", "default", "gruvbox"};
   int theme, height, busy;
@@ -1248,6 +1297,8 @@ int main(int argc, char **argv) {
     return offline_case(argv[2]);
   if (!strcmp(argv[1], "stalled"))
     return stalled_case(argv[2]);
+  if (!strcmp(argv[1], "dialog"))
+    return dialog_case(argv[2]);
   if (!strcmp(argv[1], "completion"))
     return completion_case(argv[2], "plain") ||
            completion_case(argv[2], "default");

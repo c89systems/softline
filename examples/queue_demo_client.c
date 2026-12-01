@@ -27,6 +27,7 @@ struct demo_client {
   sl_queue_request_id_t resolved_through;
   sl_queue_request_id_t request_high;
   demo_event_fn handler;
+  int (*form_handler)(void *, int, demo_packet_t *);
   void *handler_context;
   unsigned int delay_us, interval_ms, seed;
   int approvals, idle_announced, input_empty;
@@ -341,6 +342,11 @@ static int receive(demo_client_t *c, demo_packet_t *p) {
   int status = SL_OK;
   if (kind == DEMO_IMAGE_READY || kind == DEMO_IMAGE_RESULT)
     return image_receive(c, kind, p);
+  if (kind == DEMO_FORM_SNAPSHOT || kind == DEMO_FORM_ERROR)
+    return c->form_handler &&
+                   c->form_handler(c->handler_context, (int)kind, p) == SL_OK
+               ? 0
+               : -1;
   if (kind == DEMO_RESULT) {
     sl_queue_result_t r;
     demo_get_result(p, &r);
@@ -523,6 +529,31 @@ demo_client_t *demo_client_create(const char *host, unsigned short port) {
 void demo_client_events(demo_client_t *c, demo_event_fn fn, void *context) {
   c->handler = fn;
   c->handler_context = context;
+}
+void demo_client_form_events(demo_client_t *c,
+                             int (*handler)(void *, int, demo_packet_t *)) {
+  c->form_handler = handler;
+}
+
+int demo_client_form_result(demo_client_t *c, const sl_form_result_t *result) {
+  demo_packet_t packet = {0};
+  size_t i;
+  if (!c->connected || c->state != DEMO_READY)
+    return SL_ERROR_NOT_READY;
+  demo_put_number(&packet, DEMO_FORM_RESULT);
+  demo_put_string(&packet, result->id);
+  demo_put_string(&packet, result->action);
+  demo_put_number(&packet, (unsigned long)result->count);
+  for (i = 0; i < result->count; ++i) {
+    demo_put_string(&packet, result->values[i].field);
+    demo_put_string(&packet, result->values[i].text);
+  }
+  if (demo_link_queue(&c->link, &packet)) {
+    demo_packet_free(&packet);
+    return SL_ERROR_FULL;
+  }
+  interest(c);
+  return SL_OK;
 }
 void demo_client_options(demo_client_t *c, unsigned int delay_us, int approvals,
                          unsigned int interval_ms, unsigned int seed) {

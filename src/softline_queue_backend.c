@@ -479,6 +479,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   sl_prompt_id_t serial = queue->serial;
   size_t index, other, used = 0;
   int editing_index = -1;
+  int preview_changed = 0;
   memset(&edited, 0, sizeof(edited));
   items = calloc(count + 1, sizeof(*items));
   if (!items)
@@ -492,6 +493,10 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (before) {
       entries[index].local_id = before->local_id;
       entries[index].display_started = before->display_started;
+      if (before->local_id == queue->approval_preview_id &&
+          (strcmp(before->value.text, entries[index].value.text) ||
+           before->value.mode != entries[index].value.mode))
+        preview_changed = 1;
     } else {
       if (serial == ULONG_MAX)
         goto invalid;
@@ -525,6 +530,8 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   queue->len = (int)used;
   queue->cap = (int)count + 1;
   queue->serial = serial;
+  if (preview_changed)
+    queue->approval_preview_id = 0;
   if (queue->editing.info.id && editing_index < 0)
     (void)error(self, SL_ERROR_CONFLICT,
                 "backend edit ended; unsent text remains in the draft");
