@@ -131,6 +131,7 @@ static int select_presets(const char *html, const char *css, const char *name,
 
 int main(int argc, char **argv) {
   static const char *paths[] = {"/",
+                                "/startup-layout.js",
                                 "/softline.css",
                                 "/softline.js",
                                 "/completion.js",
@@ -154,6 +155,7 @@ int main(int argc, char **argv) {
                                 "/licenses/xterm-addon-fit.txt"};
   static const char *sources[] = {
       "web/index.html",
+      "web/startup-layout.js",
       "web/softline.css",
       "web/softline.js",
       "web/completion.js",
@@ -243,8 +245,9 @@ int main(int argc, char **argv) {
       --depth;
     CHECK(depth >= 0);
   }
-  CHECK(strstr(html, "<main id=\"chat\">") && !depth &&
-        strstr(css, "scrollbar-color") &&
+  CHECK(strstr(html, "<main id=\"chat\" class=\"welcome-state\">") &&
+        strstr(html, "<script async src=\"./startup-layout.js\"></script>") &&
+        !depth && strstr(css, "scrollbar-color") &&
         strstr(css, ".welcome-state #composer-area"));
   CHECK(
       strstr(html, "id=\"workspace\"") &&
@@ -334,7 +337,9 @@ int main(int argc, char **argv) {
   CHECK(!strstr(js, "body.innerText"));
   at = strstr(css, "#activity{");
   CHECK(at && (rule_end = strchr(at, '}')) != NULL);
-  CHECK(strstr(at, "height:29px;") && strstr(at, "height:29px;") < rule_end);
+  CHECK(strstr(css, "--activity-height:29px;") &&
+        strstr(at, "height:var(--activity-height);") &&
+        strstr(at, "height:var(--activity-height);") < rule_end);
   CHECK(strstr(at, "white-space:nowrap;") &&
         strstr(at, "white-space:nowrap;") < rule_end);
   CHECK(strstr(at, "overflow:hidden;") &&

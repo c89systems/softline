@@ -28,7 +28,7 @@ mkdir -p "${ROOT_DIR}/build"
 # Exercise ordinary path spaces in both CMake and pkg-config consumers.
 TMP_DIR="$(mktemp -d "${ROOT_DIR}/build/consumer with spaces.XXXXXX")"
 VERSION="$(bash "${ROOT_DIR}/scripts/release_version.sh")"
-SOFTLINE_ABI_VERSION="${SOFTLINE_ABI_VERSION:-6}"
+SOFTLINE_ABI_VERSION="${SOFTLINE_ABI_VERSION:-7}"
 BOOTLIN_TOOLCHAIN="${ROOT_DIR}/cmake/toolchains/bootlin-linux.cmake"
 BOOTLIN_TARGET=""
 BOOTLIN_TOOLCHAIN_ARG=""
@@ -186,6 +186,18 @@ int main(void) {
       sl_prompt_queue_take(sl, 0, &line) != SL_OK ||
       strcmp(line, "boundary") != 0)
     return 20;
+  sl_free_string(sl, line);
+  if (sl_prompt_queue_append(sl, "paused", 0, NULL) != SL_OK ||
+      sl_prompt_queue_append(sl, "promote one", 0, NULL) != SL_OK ||
+      sl_prompt_queue_stop(sl) != SL_OK ||
+      sl->prompt_queue_promote(sl, 1) != SL_OK ||
+      sl_prompt_queue_take(sl, 1, &line) != SL_OK ||
+      strcmp(line, "promote one"))
+    return 21;
+  sl_free_string(sl, line);
+  if (sl_prompt_queue_take_promoted(sl, 0, &line) != SL_OK ||
+      strcmp(line, "paused"))
+    return 22;
   sl_free_string(sl, line);
   if (sl->output_stream_begin(sl) != SL_OK ||
       sl->output_stream_reconcile(sl) != SL_OK ||

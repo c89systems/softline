@@ -66,7 +66,8 @@ cancellation, interruption, suspension and errors.
 The installed `<softline/softline.h>` documents the editor receiver, including
 terminal handoff and transcript methods. `<softline/transcript.h>` declares
 the matching transcript free functions. `<softline/terminal.h>` exposes the
-independent server PTY receiver, and `<softline/www.h>` the opt-in web handler.
+independent server PTY receiver. `<softline/form.h>` defines host forms, and
+`<softline/www.h>` exposes the opt-in web handler.
 `<softline/cbor.h>` is a convenience include for applications that link
 libcbor and supply a transport.
 
@@ -171,12 +172,12 @@ the composer. Click a request or press Alt+A to open it. Both frontends keep
 confirmation previews literal and let the host report field validation errors.
 See the [form event contract](docs/web-frontend.md#host-forms).
 
-`make run-chat-web-only` and `make run-chat-queue-server` open with a
-sample approval and question and then publish random examples during chat.
-Use `/form approval`, `/form question`, `/form fields`, or `/form yes-no` to
-open a specific example. In the remote demo, the queue owner shares its pending
-requests with the TUI and both browser listeners. Set `CHAT_FORM_DEMO=0` on the
-queue owner to disable automatic examples for the remote session.
+The web demos schedule automatic samples after the first completed response.
+In the remote demo, the queue owner shares pending requests with the TUI and
+both browser listeners. Use `/form approval`, `/form question`, `/form fields`,
+or `/form yes-no` to open a sample immediately. Set `CHAT_FORM_DEMO=0` when
+starting the local demo or queue owner to disable automatic samples. Approval
+samples use example recipients and attachments.
 
 For a conversational question, use `sl_format_answer_prompt()` with the
 question and the collected answer. The result is one prompt in this format.
@@ -187,12 +188,6 @@ The host sends it through its usual submission path.
 
 trunk
 ```
-
-`make run-chat`, `make run-chat-web`, and `make run-chat-web-only` show
-random sample forms during chat. For an immediate example,
-enter `/form approval`, `/form yes-no`, `/form question`, or `/form fields`.
-Use `CHAT_FORM_DEMO=0` to turn off automatic samples. The approval demo uses
-sample recipients and attachments.
 
 ## Prompt queueing
 
@@ -265,6 +260,10 @@ hashed. Repository-local extraction and runtime staging are disposable under
 `.cache/deps/x86_64-linux-gnu/terminal-tests`. No package manager installation
 or maintainer scripts run, and none of these tools enter the shipped libraries.
 
+The C examples, integration tests and local Lua tests use a checksum-pinned
+libmdf SDK. CMake requests the libmdf 0.23.1 API baseline and links the SDK's
+imported target. Installed Softline packages have no external libmdf requirement.
+
 The pinned native tools use a dated official Ubuntu archive snapshot, an explicit
 source exception for test tools recorded with versions, URLs and SHA-256 hashes
 in `cmake/terminal-tests/archives.json`, including their libc, compiler runtime
@@ -293,21 +292,23 @@ diagnosis until `make clean`.
 Every project-owned C target is compiled as C89 with POSIX terminal APIs.
 For editor setup, run `make build-debug` to prepare the dependencies, generated
 headers and `build/debug/compile_commands.json`. The checked-in `.clangd` uses
-that database. Public header comments supply API help on hover, and clangd
-uses the declared parameter names for signature help at call sites.
+that database and enables `-fparse-all-comments`. Write API hover text as an
+ordinary C89 `/* ... */` comment immediately above its declaration. Downstream
+clangd setups can add the same flag to display the installed header comments.
+Clangd uses the declared parameter names for signature help at call sites.
 `make test-clangd` verifies configuration/database discovery and semantic parsing
 of `src/softline.c`. `make test-public-header-docs` checks documentation coverage
 for installed C declarations. Lua usage and callback contracts are documented in
 [lua/README.md](lua/README.md) and the facade's source comments.
 
-Shared builds use `SOFTLINE_ABI_VERSION=6` for SONAME/SOVERSION. Terminal
-handoff, transcripts, prompt trimming, and tracked browser simulation extend
-the public editor and web receiver layouts. Rebuild C and Lua consumers against the matching
-header and library. ABI 6 advances from released v0.20.0's ABI 5,
+Shared builds use `SOFTLINE_ABI_VERSION=7` for SONAME/SOVERSION. Queue promotion
+extends the public editor receiver. Rebuild C and Lua consumers against the matching
+header and library. ABI 7 advances from released v0.22.0's ABI 6,
 independently of the project release version.
 The ABI is fixed by the source, not a CMake option. Reconfiguring an existing
 build discards any obsolete cached ABI value before generating library names
-and installed metadata.
+and installed metadata. An untagged Linux build uses the ABI version in its
+shared library filename so an older SONAME keeps its original backing file.
 
 Builds require no installed cpkt CLI, cpkt SDK or cpkt checkout. The standalone
 lifecycle helper scripts are vendored here; their `cpkt-*` filenames and shared
@@ -450,10 +451,19 @@ and `ssh-keygen`; their temporary keys and trust files stay under ignored `build
 No release version is reserved for a lifecycle test. The
 Lua facade supports Lua 5.5 only; LuaRocks builds must select Lua 5.5.
 
-Installed CMake consumers should use the canonical imported target:
+For a released SDK, request the minimum Softline version your application
+supports and link the installed target.
 
 ```cmake
-find_package(softline REQUIRED CONFIG)
+find_package(softline 0.22 CONFIG REQUIRED)
+target_link_libraries(app PRIVATE softline::softline)
+```
+
+For an SDK installed from an untagged checkout, use an unversioned lookup.
+Development installs report `0.0.0` unless you set `SL_VERSION_OVERRIDE`.
+
+```cmake
+find_package(softline CONFIG REQUIRED)
 target_link_libraries(app PRIVATE softline::softline)
 ```
 

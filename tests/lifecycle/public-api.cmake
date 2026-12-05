@@ -84,6 +84,8 @@ api_names("${receiver_code}" "\\(\\*([a-z][a-z0-9_]*)\\)[ \t\r\n]*\\(" 1 receive
 set(aliases destroy close prompt_queue_count queue_count prompt_queue_capacity queue_capacity
   prompt_queue_peek queue_peek prompt_queue_insert queue_insert prompt_queue_append queue_append
   prompt_queue_replace queue_replace prompt_queue_take queue_take prompt_queue_get_mode queue_mode
+  prompt_queue_take_promoted queue_take_promoted prompt_queue_promote queue_promote
+  prompt_queue_promotion_ready queue_promotion_ready
   prompt_queue_set_mode queue_set_mode prompt_queue_clear queue_clear prompt_queue_enqueue_draft queue_draft
   prompt_queue_info queue_info prompt_queue_draft_info queue_draft_info
   prompt_queue_approve queue_approve prompt_queue_reject queue_reject

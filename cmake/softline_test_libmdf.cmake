@@ -1,10 +1,9 @@
 include_guard(GLOBAL)
-
-set(SOFTLINE_TEST_LIBMDF_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+include("${CMAKE_CURRENT_LIST_DIR}/softline_verified_archive.cmake")
 
 # libmdf is only for examples and integration tests. It must never be linked
 # by a Softline library target or appear in exported package metadata.
-set(SOFTLINE_TEST_LIBMDF_VERSION "0.23.1")
+set(SOFTLINE_TEST_LIBMDF_PIN_VERSION "0.23.1")
 
 function(softline_test_libmdf_supported output)
   if(SL_TARGET_ID MATCHES
@@ -15,15 +14,9 @@ function(softline_test_libmdf_supported output)
   endif()
 endfunction()
 
-function(softline_enable_dev_libmdf target)
-  softline_test_libmdf_supported(_softline_libmdf_supported)
-  if(NOT _softline_libmdf_supported)
-    message(FATAL_ERROR
-      "libmdf streaming integration requires a supported SL_TARGET_ID; got '${SL_TARGET_ID}'")
-  endif()
-
+function(softline_find_test_libmdf workspace)
   set(_softline_libmdf_name
-    "libmdf-${SOFTLINE_TEST_LIBMDF_VERSION}-${SL_TARGET_ID}.tar.gz")
+    "libmdf-${SOFTLINE_TEST_LIBMDF_PIN_VERSION}-${SL_TARGET_ID}")
   if(SL_TARGET_ID STREQUAL "x86_64-linux-gnu")
     set(_softline_libmdf_sha "5bab790bbe4cafdb3cdcac92fc9238c39acd95902549c6dd28d4df9e6129a3fc")
   elseif(SL_TARGET_ID STREQUAL "x86_64-linux-musl")
@@ -40,14 +33,13 @@ function(softline_enable_dev_libmdf target)
     set(_softline_libmdf_sha "5eca477a9d2cd5523407297fb86a0b900136339098319fad2d18a47c949082a1")
   endif()
 
-  include(${SOFTLINE_TEST_LIBMDF_MODULE_DIR}/softline_verified_archive.cmake)
   softline_verified_archive(
     "libmdf"
-    "https://github.com/c89systems/libmdf/releases/download/v${SOFTLINE_TEST_LIBMDF_VERSION}/${_softline_libmdf_name}"
-    "${_softline_libmdf_sha}" "${_softline_libmdf_name}" _softline_libmdf_archive)
+    "https://github.com/c89systems/libmdf/releases/download/v${SOFTLINE_TEST_LIBMDF_PIN_VERSION}/${_softline_libmdf_name}.tar.gz"
+    "${_softline_libmdf_sha}" "${_softline_libmdf_name}.tar.gz" _softline_libmdf_archive)
 
   set(_softline_libmdf_cache_root
-    "${PROJECT_SOURCE_DIR}/.cache")
+    "${workspace}/.cache")
   set(_softline_libmdf_extract
     "${_softline_libmdf_cache_root}/deps-build/${SL_TARGET_ID}/libmdf")
   set(_softline_libmdf_root
@@ -55,9 +47,10 @@ function(softline_enable_dev_libmdf target)
   set(_softline_libmdf_contract
     "${_softline_libmdf_cache_root}/dependency-contracts/${SL_TARGET_ID}/libmdf.txt")
   set(_softline_libmdf_contract_value
-    "version=${SOFTLINE_TEST_LIBMDF_VERSION}\narchive_sha256=${_softline_libmdf_sha}\n")
+    "version=${SOFTLINE_TEST_LIBMDF_PIN_VERSION}\narchive_sha256=${_softline_libmdf_sha}\n")
+  set(libmdf_DIR "${_softline_libmdf_root}/lib/cmake/libmdf")
   foreach(path "${_softline_libmdf_extract}" "${_softline_libmdf_root}" "${_softline_libmdf_contract}")
-    softline_check_generated_path("${PROJECT_SOURCE_DIR}" "${path}")
+    softline_check_generated_path("${workspace}" "${path}")
   endforeach()
   set(_softline_libmdf_stale FALSE)
   if(NOT EXISTS "${_softline_libmdf_contract}")
@@ -68,7 +61,8 @@ function(softline_enable_dev_libmdf target)
       set(_softline_libmdf_stale TRUE)
     endif()
   endif()
-  if(NOT EXISTS "${_softline_libmdf_root}/lib/pkgconfig/libmdf.pc")
+  if(NOT EXISTS "${libmdf_DIR}/libmdfConfigVersion.cmake" OR
+     NOT EXISTS "${libmdf_DIR}/libmdfConfig.cmake")
     set(_softline_libmdf_stale TRUE)
   endif()
   if(_softline_libmdf_stale)
@@ -77,10 +71,11 @@ function(softline_enable_dev_libmdf target)
     file(ARCHIVE_EXTRACT INPUT "${_softline_libmdf_archive}"
       DESTINATION "${_softline_libmdf_extract}")
     set(_softline_libmdf_archive_root
-      "${_softline_libmdf_extract}/libmdf-${SOFTLINE_TEST_LIBMDF_VERSION}-${SL_TARGET_ID}")
-    if(NOT EXISTS "${_softline_libmdf_archive_root}/lib")
+      "${_softline_libmdf_extract}/${_softline_libmdf_name}")
+    if(NOT EXISTS "${_softline_libmdf_archive_root}/lib/cmake/libmdf/libmdfConfigVersion.cmake" OR
+       NOT EXISTS "${_softline_libmdf_archive_root}/lib/cmake/libmdf/libmdfConfig.cmake")
       message(FATAL_ERROR
-        "libmdf SDK archive has an unexpected layout: ${_softline_libmdf_archive_root}")
+        "libmdf SDK archive is missing CMake package metadata: ${_softline_libmdf_archive_root}")
     endif()
     file(COPY "${_softline_libmdf_archive_root}/" DESTINATION "${_softline_libmdf_root}")
     # Release archives normalize timestamps. Mark replaced SDK inputs as new
@@ -93,32 +88,8 @@ function(softline_enable_dev_libmdf target)
     file(MAKE_DIRECTORY "${_softline_libmdf_contract_dir}")
     file(WRITE "${_softline_libmdf_contract}" "${_softline_libmdf_contract_value}")
   endif()
-  if(NOT EXISTS "${_softline_libmdf_root}/lib/pkgconfig/libmdf.pc")
-    message(FATAL_ERROR
-      "libmdf SDK archive has no pkg-config metadata: ${_softline_libmdf_root}")
-  endif()
-
-  find_package(PkgConfig REQUIRED)
-  set(_softline_old_pkg_config_path "$ENV{PKG_CONFIG_PATH}")
-  set(_softline_old_pkg_config_libdir "$ENV{PKG_CONFIG_LIBDIR}")
-  set(_softline_old_pkg_config_sysroot_dir "$ENV{PKG_CONFIG_SYSROOT_DIR}")
-  set(ENV{PKG_CONFIG_PATH}
-    "${_softline_libmdf_root}/lib/pkgconfig:${_softline_old_pkg_config_path}")
-  set(ENV{PKG_CONFIG_LIBDIR} "${_softline_libmdf_root}/lib/pkgconfig")
-  # The extracted SDK records absolute target paths. An active cross sysroot
-  # would incorrectly prefix those paths during this private lookup.
-  set(ENV{PKG_CONFIG_SYSROOT_DIR} "")
-  # Resolve the extracted target SDK directly rather than searching for it
-  # inside the toolchain sysroot. Absolute library inputs give Ninja link deps.
-  set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY NEVER)
-  pkg_check_modules(SOFTLINE_TEST_LIBMDF REQUIRED IMPORTED_TARGET
-    "libmdf=${SOFTLINE_TEST_LIBMDF_VERSION}")
-  set(ENV{PKG_CONFIG_PATH} "${_softline_old_pkg_config_path}")
-  set(ENV{PKG_CONFIG_LIBDIR} "${_softline_old_pkg_config_libdir}")
-  set(ENV{PKG_CONFIG_SYSROOT_DIR} "${_softline_old_pkg_config_sysroot_dir}")
-
-  target_link_libraries(${target} PRIVATE PkgConfig::SOFTLINE_TEST_LIBMDF)
-  set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH
-    "${_softline_libmdf_root}/lib")
+  # The archive selects the build input. The consumer requests its API baseline.
+  find_package(libmdf 0.23.1 CONFIG REQUIRED
+    PATHS "${_softline_libmdf_root}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
   set(SOFTLINE_TEST_LIBMDF_RUNTIME_ROOT "${_softline_libmdf_root}" PARENT_SCOPE)
 endfunction()

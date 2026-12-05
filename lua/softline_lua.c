@@ -453,7 +453,7 @@ static int softline_lua_watch_callback(sl_t *sl, const sl_watch_event_t *event,
   return SL_OK;
 }
 
-/** Accepted configuration names mirror sl_config_t. Reject unknown fields so
+/* Accepted configuration names mirror sl_config_t. Reject unknown fields so
  * removed layouts and misspelled options cannot silently use defaults. */
 static const char *const softline_lua_config_fields[] = {
     "input_fd",
@@ -661,6 +661,8 @@ static void softline_lua_config(lua_State *L, int index, sl_config_t *config,
     lua_pop(L, 1);
 }
 
+/* Lua softline.new([config]) creates an independent editor. It raises a Lua
+ * error for invalid configuration or if the native handle cannot be created. */
 static int softline_lua_new(lua_State *L) {
   sl_config_t config;
   softline_lua_handle_t *handle;
@@ -774,6 +776,8 @@ static int softline_lua_gc(lua_State *L) {
   return 0;
 }
 
+/* Lua sl:close() releases the editor and its registrations. Calling it from
+ * a callback on that editor raises a Lua error. */
 static int softline_lua_close(lua_State *L) {
   softline_lua_handle_t *handle;
   handle = (softline_lua_handle_t *)luaL_checkudata(L, 1, SOFTLINE_LUA_HANDLE);
@@ -785,8 +789,9 @@ static int softline_lua_close(lua_State *L) {
   return softline_lua_gc(L);
 }
 
-/** Lua editor:readline(prompt): return submitted input or nil, status,
- * including READLINE_SUSPENDED for a preserved editor continuation. Native
+/* Lua sl:readline([prompt]) returns submitted text or nil, status. A history
+ * callback error can add a third result with its Lua error message.
+ * READLINE_SUSPENDED preserves the editor continuation. Native
  * callbacks run on this call's coroutine; the constructor coroutine need not
  * remain alive. Raw mode temporarily disables kernel tab expansion
  * (TAB3/OXTABS) while preserving OPOST/ONLCR; original terminal flags are
@@ -828,9 +833,9 @@ static int softline_lua_readline(lua_State *L) {
   return 1;
 }
 
-/** Lua editor:next_prompt(prompt): local queues return line, source, id, or
- * nil, status on exit. Backend mode stays in the editor across offers and
- * never returns accepted backend work as local model input. */
+/* Lua sl:next_prompt([prompt]) returns line, source, id for local input or
+ * nil, status on exit. A history callback error can add its Lua error
+ * message. Backend mode handles accepted offers inside the editor. */
 static int softline_lua_next_prompt(lua_State *L) {
   softline_lua_handle_t *handle;
   lua_State *previous;
@@ -986,7 +991,7 @@ static int softline_lua_history_status(lua_State *L,
   return results;
 }
 
-/** Lua history_set_backend(key, {load=function(key, emit), append=function(key,
+/* Lua history_set_backend(key, {load=function(key, emit), append=function(key,
  * prompt)}): callbacks return true or nil, negative status. Load may be absent.
  * Load is synchronous and transactional; append runs before history_add
  * returns in the calling coroutine. Callback exceptions become nil, status,
@@ -1031,7 +1036,7 @@ static int softline_lua_history_set_backend(lua_State *L) {
   return softline_lua_history_status(L, handle, status);
 }
 
-/** Lua history_open(key, directory=nil): XDG state keyed append store; no
+/* Lua history_open(key, directory=nil): XDG state keyed append store; no
  * auto-add unless explicitly enabled. Missing history is empty; torn tails
  * are discarded, private files are locked, and errors return nil, status. */
 static int softline_lua_history_open(lua_State *L) {
@@ -1046,7 +1051,7 @@ static int softline_lua_history_open(lua_State *L) {
   return softline_lua_status(L, status);
 }
 
-/** Lua history_close(): detach without an exit-time save; retained history
+/* Lua history_close(): detach without an exit-time save; retained history
  * and editor auto-add policy survive. */
 static int softline_lua_history_close(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
@@ -1058,14 +1063,14 @@ static int softline_lua_history_close(lua_State *L) {
   return softline_lua_status(L, status);
 }
 
-/** Lua history_compact(): reread native shared storage under the key lock,
+/* Lua history_compact(): reread native shared storage under the key lock,
  * retain the newest capped entries, and atomically replace its file. */
 static int softline_lua_history_compact(lua_State *L) {
   return softline_lua_status(L,
                              sl_history_compact(softline_lua_check(L, 1)->sl));
 }
 
-/** Lua history_set_auto_add(enabled): opt in to immediate recording of accepted
+/* Lua history_set_auto_add(enabled): opt in to immediate recording of accepted
  * editor/queued drafts; delivery, promotion and Ctrl-R selection do not append.
  */
 static int softline_lua_history_set_auto_add(lua_State *L) {
@@ -1074,7 +1079,7 @@ static int softline_lua_history_set_auto_add(lua_State *L) {
                                  lua_toboolean(L, 2)));
 }
 
-/** Lua history_add(prompt): immediate append on acceptance; empty/consecutive
+/* Lua history_add(prompt): immediate append on acceptance; empty/consecutive
  * duplicates are skipped and a failed append leaves recall unchanged. */
 static int softline_lua_history_add(lua_State *L) {
   softline_lua_handle_t *handle;
@@ -1092,7 +1097,7 @@ static int softline_lua_history_add(lua_State *L) {
   return softline_lua_history_status(L, handle, status);
 }
 
-/** Lua history_set_max_len(cap): bound recall; zero disables recording. */
+/* Lua history_set_max_len(cap): bound recall; zero disables recording. */
 static int softline_lua_history_set_max_len(lua_State *L) {
   softline_lua_handle_t *handle;
   handle = softline_lua_check(L, 1);
@@ -1100,7 +1105,7 @@ static int softline_lua_history_set_max_len(lua_State *L) {
       L, sl_history_set_max_len(handle->sl, (int)luaL_checkinteger(L, 2)));
 }
 
-/** Lua history_save(filename): overwrite an escaped snapshot, independently
+/* Lua history_save(filename): overwrite an escaped snapshot, independently
  * of native locking. Do not overwrite an attached shared native store. */
 static int softline_lua_history_save(lua_State *L) {
   softline_lua_handle_t *handle;
@@ -1109,7 +1114,7 @@ static int softline_lua_history_save(lua_State *L) {
       L, sl_history_save(handle->sl, luaL_checkstring(L, 2)));
 }
 
-/** Lua history_load(filename): import an escaped snapshot without append hooks.
+/* Lua history_load(filename): import an escaped snapshot without append hooks.
  * LF, CR, Tab and backslashes round-trip; Unicode stays literal UTF-8. */
 static int softline_lua_history_load(lua_State *L) {
   softline_lua_handle_t *handle;
@@ -1118,7 +1123,7 @@ static int softline_lua_history_load(lua_State *L) {
       L, sl_history_load(handle->sl, luaL_checkstring(L, 2)));
 }
 
-/** Lua editor:set_screen_width(width): set ordinary readline wrapping width.
+/* Lua editor:set_screen_width(width): set ordinary readline wrapping width.
  * With no active readline, this hint leaves native output geometry alone. */
 static int softline_lua_set_screen_width(lua_State *L) {
   softline_lua_handle_t *handle;
@@ -1127,7 +1132,7 @@ static int softline_lua_set_screen_width(lua_State *L) {
       L, sl_set_screen_width(handle->sl, (int)luaL_checkinteger(L, 2)));
 }
 
-/** Lua editor:set_live_scroll_region(enabled): opt ordinary readline into a
+/* Lua editor:set_live_scroll_region(enabled): opt ordinary readline into a
  * bottom scroll region. Ownership is checked at startup and between producer
  * callbacks; feed calls never request or wait for cursor replies. */
 static int softline_lua_set_live_scroll_region(lua_State *L) {
@@ -1137,6 +1142,8 @@ static int softline_lua_set_live_scroll_region(lua_State *L) {
       L, sl_set_live_scroll_region(handle->sl, lua_toboolean(L, 2)));
 }
 
+/* Lua sl:set_prompt_trim(enabled) sets a boolean for future submissions.
+ * Returns true on success or nil, status. The current draft stays intact. */
 static int softline_lua_set_prompt_trim(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
   luaL_checktype(L, 2, LUA_TBOOLEAN);
@@ -1144,12 +1151,15 @@ static int softline_lua_set_prompt_trim(lua_State *L) {
       L, sl_set_prompt_trim(handle->sl, lua_toboolean(L, 2)));
 }
 
+/* Lua sl:get_prompt_trim() returns whether submissions trim their edges. */
 static int softline_lua_get_prompt_trim(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
   lua_pushboolean(L, sl_get_prompt_trim(handle->sl));
   return 1;
 }
 
+/* Lua sl:prepare_prompt(text) copies host text under the current trimming
+ * policy. The input must be NUL-free. An empty string is a valid result. */
 static int softline_lua_prepare_prompt(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
   size_t len;
@@ -1164,7 +1174,7 @@ static int softline_lua_prepare_prompt(lua_State *L) {
   return 1;
 }
 
-/** Lua editor:set_image_paste_path_template(template): set the image path
+/* Lua editor:set_image_paste_path_template(template): set the image path
  * template, or nil for the XDG cache default. `*` is replaced by a 20-character
  * xid, then `.png` or `.jpeg` is appended. Supports ~/ and HOME/XDG_CACHE_HOME
  * template tokens in uppercase or lowercase. Parent directories are created
@@ -1183,7 +1193,7 @@ static int softline_lua_set_image_paste_path_template(lua_State *L) {
       L, sl_set_image_paste_path_template(handle->sl, path_template));
 }
 
-/** Lua editor:set_osc8_mode(mode): update policy between output streams. */
+/* Lua editor:set_osc8_mode(mode): update policy between output streams. */
 static int softline_lua_set_osc8_mode(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
   lua_Integer mode = luaL_checkinteger(L, 2);
@@ -1193,7 +1203,7 @@ static int softline_lua_set_osc8_mode(lua_State *L) {
       L, sl_set_osc8_mode(handle->sl, (sl_osc8_mode_t)mode));
 }
 
-/** Lua editor:get_osc8_info(): cached mode, detected and enabled fields. */
+/* Lua editor:get_osc8_info(): cached mode, detected and enabled fields. */
 static int softline_lua_get_osc8_info(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
   sl_osc8_info_t info;
@@ -1284,7 +1294,7 @@ static int softline_lua_completion_allowed(sl_t *sl, char trigger,
   return allowed;
 }
 
-/** Lua editor:set_completion_predicate(callback) allows a new activation only
+/* Lua editor:set_completion_predicate(callback) allows a new activation only
  * on a boolean true from callback(trigger). Other results and errors decline
  * silently. Treat the editor as read-only and return without yielding.
  * Pass nil to clear it. Changing it clears the preview and preserves the draft.
@@ -1309,7 +1319,7 @@ static int softline_lua_set_completion_predicate(lua_State *L) {
   return softline_lua_status(L, status);
 }
 
-/** Lua editor:set_completion_providers(registrations): replace trigger/scope/
+/* Lua editor:set_completion_providers(registrations): replace trigger/scope/
  * strip_trigger settings, complete(trigger), and optional expand(completed).
  * Callbacks return full strings including the trigger, run synchronously on
  * the input coroutine, and must not mutate/close the editor or yield. Lists are
@@ -1584,6 +1594,9 @@ static int softline_lua_policy_callback(sl_t *sl, const char *text,
   return valid ? SL_OK : SL_ERROR_INVALID;
 }
 
+/* Lua sl:set_queue_policy(callback) installs a deliberate-submission and
+ * replacement classifier. It receives (text, mode, policy) and can return
+ * a policy table or nil to keep the initial values. Pass nil to unregister. */
 static int softline_lua_set_queue_policy(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
   int ref = LUA_NOREF, status;
@@ -1700,17 +1713,26 @@ static int softline_lua_last_prompt_id(lua_State *L) {
   return 1;
 }
 
+/* Lua sl:queue_replace(index, text) replaces one local entry at a one-based
+ * index. A successful edit preserves its ID, position, mode and holds. */
 static int softline_lua_queue_replace(lua_State *L) {
   softline_lua_handle_t *handle;
+  lua_State *previous;
+  const char *text;
   size_t index;
+  int status;
   handle = softline_lua_check(L, 1);
   if (!softline_lua_queue_index(L, 2, &index))
     return softline_lua_status(L, SL_ERROR_INVALID);
-  return softline_lua_status(
-      L, sl_prompt_queue_replace(handle->sl, index, luaL_checkstring(L, 3)));
+  text = luaL_checkstring(L, 3);
+  previous = handle->history_caller;
+  handle->history_caller = L;
+  status = sl_prompt_queue_replace(handle->sl, index, text);
+  handle->history_caller = previous;
+  return softline_lua_status(L, status);
 }
 
-static int softline_lua_queue_take(lua_State *L) {
+static int softline_lua_take_queue_entry(lua_State *L, int promote) {
   softline_lua_handle_t *handle;
   char *text;
   size_t index;
@@ -1719,13 +1741,49 @@ static int softline_lua_queue_take(lua_State *L) {
   if (!softline_lua_queue_index(L, 2, &index))
     return softline_lua_status(L, SL_ERROR_INVALID);
   text = NULL;
-  status = sl_prompt_queue_take(handle->sl, index, &text);
+  status = promote ? sl_prompt_queue_take_promoted(handle->sl, index, &text)
+                   : sl_prompt_queue_take(handle->sl, index, &text);
   if (status != SL_OK)
     return softline_lua_status(L, status);
   lua_pushstring(L, text);
   lua_pushinteger(L, (lua_Integer)sl_last_prompt_id(handle->sl));
   sl_free_string(handle->sl, text);
   return 2;
+}
+
+static int softline_lua_queue_take(lua_State *L) {
+  return softline_lua_take_queue_entry(L, 0);
+}
+
+/* Lua sl:queue_take_promoted(index) takes one eligible local entry even if
+ * stopped. Returns text, id or nil, status. Other entries stay paused. */
+static int softline_lua_queue_take_promoted(lua_State *L) {
+  return softline_lua_take_queue_entry(L, 1);
+}
+
+/* Lua sl:queue_promotion_ready(index) returns a boolean for a valid local
+ * queue entry, or nil, status on error. It preserves the queue and last ID. */
+static int softline_lua_queue_promotion_ready(lua_State *L) {
+  softline_lua_handle_t *handle = softline_lua_check(L, 1);
+  size_t index;
+  int ready, status;
+  if (!softline_lua_queue_index(L, 2, &index))
+    return softline_lua_status(L, SL_ERROR_INVALID);
+  status = sl_prompt_queue_promotion_ready(handle->sl, index, &ready);
+  if (status != SL_OK)
+    return softline_lua_status(L, status);
+  lua_pushboolean(L, ready);
+  return 1;
+}
+
+/* Lua sl:queue_promote(index) sets one local entry to steering and releases
+ * its stop. It stays queued with its approval and execution holds. */
+static int softline_lua_queue_promote(lua_State *L) {
+  softline_lua_handle_t *handle = softline_lua_check(L, 1);
+  size_t index;
+  if (!softline_lua_queue_index(L, 2, &index))
+    return softline_lua_status(L, SL_ERROR_INVALID);
+  return softline_lua_status(L, sl_prompt_queue_promote(handle->sl, index));
 }
 
 static int softline_lua_queue_mode(lua_State *L) {
@@ -1888,7 +1946,7 @@ static int softline_lua_set_prompt_theme(lua_State *L) {
                              (sl_prompt_theme_t)luaL_checkinteger(L, 2)));
 }
 
-/** Lua editor:set_quoted_prompt_prefix(prefix): set the prefix repeated on
+/* Lua editor:set_quoted_prompt_prefix(prefix): set the prefix repeated on
  * every wrapped quote row. nil restores the default "> ". */
 static int softline_lua_set_quoted_prompt_prefix(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
@@ -1918,7 +1976,7 @@ static void softline_lua_quote_color(lua_State *L, int index, const char *field,
   lua_pop(L, 1);
 }
 
-/** Lua editor:set_quoted_prompt_style(style): set independent RGB colours for
+/* Lua editor:set_quoted_prompt_style(style): set independent RGB colours for
  * the dim prefix and italic text. nil restores the selected theme. */
 static int softline_lua_set_quoted_prompt_style(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
@@ -1939,7 +1997,7 @@ static int softline_lua_set_statusline(lua_State *L) {
                            (size_t)luaL_checkinteger(L, 3)));
 }
 
-/** Lua editor:set_status_message(text): update the wrapped status message
+/* Lua editor:set_status_message(text): update the wrapped status message
  * above the status line, including during an active output stream. nil or an
  * empty string clears it. */
 static int softline_lua_set_status_message(lua_State *L) {
@@ -1950,7 +2008,7 @@ static int softline_lua_set_status_message(lua_State *L) {
   return softline_lua_status(L, sl_set_status_message(handle->sl, message));
 }
 
-/** Lua editor:set_status_message_prefix(prefix): change the first-row prefix;
+/* Lua editor:set_status_message_prefix(prefix): change the first-row prefix;
  * continuation rows are indented to its display width. nil restores "! ". */
 static int softline_lua_set_status_message_prefix(lua_State *L) {
   softline_lua_handle_t *handle;
@@ -1961,7 +2019,7 @@ static int softline_lua_set_status_message_prefix(lua_State *L) {
                              sl_set_status_message_prefix(handle->sl, prefix));
 }
 
-/** Lua editor:set_status_message_colors(prefix_color, text_color): select
+/* Lua editor:set_status_message_colors(prefix_color, text_color): select
  * separate theme palette roles for the prefix and italic message. */
 static int softline_lua_set_status_message_colors(lua_State *L) {
   softline_lua_handle_t *handle;
@@ -2044,7 +2102,7 @@ static int softline_lua_set_buffer(lua_State *L) {
                              sl_set_buffer(handle->sl, luaL_checkstring(L, 2)));
 }
 
-/** Lua history_search_active(): boolean editor search mode, also for failed
+/* Lua history_search_active(): boolean editor search mode, also for failed
  * matches. False after selection, cancellation or editor exit. Read-only on
  * the editor-owner thread. Key callbacks run before built-in handling; return
  * KEY_ACTION_PASS during search to allow editable selection before guarding
@@ -2136,7 +2194,7 @@ static int softline_lua_suspend(lua_State *L) {
   return softline_lua_status(L, sl_suspend(softline_lua_check(L, 1)->sl));
 }
 
-/** Lua editor:bind_key(key, callback) overrides built-in handling. An Enter
+/* Lua editor:bind_key(key, callback) overrides built-in handling. An Enter
  * callback returning KEY_ACTION_SUBMIT submits a reverse-search match
  * immediately; the default Enter accepts it into the editable prompt. */
 static int softline_lua_bind_key(lua_State *L) {
@@ -2389,7 +2447,7 @@ static int softline_lua_print_above(lua_State *L) {
   return softline_lua_status(L, status);
 }
 
-/** Lua editor:output_stream_begin(): open one renderer-agnostic session.
+/* Lua editor:output_stream_begin(): open one renderer-agnostic session.
  * Reopening a closed native session probes the cursor again. A nonzero column
  * restarts quote separation for an unfinished externally written line;
  * otherwise known spacing remains. An editor retains its continuation state.
@@ -2408,13 +2466,13 @@ static int softline_lua_output_stream_begin(lua_State *L) {
   return softline_lua_status(L, sl_output_stream_begin(handle->sl));
 }
 
-/** Lua editor:output_stream_reconcile(): observe resize outside feed writes. */
+/* Lua editor:output_stream_reconcile(): observe resize outside feed writes. */
 static int softline_lua_output_stream_reconcile(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
   return softline_lua_status(L, sl_output_stream_reconcile(handle->sl));
 }
 
-/** Lua editor:output_stream_write(bytes): forward a byte string immediately.
+/* Lua editor:output_stream_write(bytes): forward a byte string immediately.
  * No newline or document boundary is inferred; an empty string is a no-op.
  * Printable UTF-8, LF/CR/Tab, ANSI SGR and opt-in OSC 8 are accepted. OSC 8 is
  * off by default; get_osc8_info().enabled reports the effective feed policy.
@@ -2459,7 +2517,7 @@ static int softline_lua_output_stream_write(lua_State *L) {
                              sl_output_stream_write(handle->sl, bytes, length));
 }
 
-/** Lua editor:output_stream_write_quoted_prompt(text): write a literal,
+/* Lua editor:output_stream_write_quoted_prompt(text): write a literal,
  * wrapped quote between renderer segments, with one empty row on each side. */
 static int softline_lua_output_stream_write_quoted_prompt(lua_State *L) {
   softline_lua_handle_t *handle = softline_lua_check(L, 1);
@@ -2468,7 +2526,7 @@ static int softline_lua_output_stream_write_quoted_prompt(lua_State *L) {
       L, sl_output_stream_write_quoted_prompt(handle->sl, text));
 }
 
-/** Lua editor:output_stream_end(): end the producer session without finishing
+/* Lua editor:output_stream_end(): end the producer session without finishing
  * an external renderer document. An active editor retains its prompt and
  * scroll region. Otherwise native chat closes and releases terminal input.
  * By default, clear editable input rows, retain queue/status rows and return
@@ -2620,6 +2678,9 @@ static const luaL_Reg softline_lua_methods[] = {
     {"last_prompt_id", softline_lua_last_prompt_id},
     {"queue_replace", softline_lua_queue_replace},
     {"queue_take", softline_lua_queue_take},
+    {"queue_take_promoted", softline_lua_queue_take_promoted},
+    {"queue_promote", softline_lua_queue_promote},
+    {"queue_promotion_ready", softline_lua_queue_promotion_ready},
     {"queue_mode", softline_lua_queue_mode},
     {"queue_set_mode", softline_lua_queue_set_mode},
     {"queue_clear", softline_lua_queue_clear},

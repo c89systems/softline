@@ -1,0 +1,11 @@
+Copyright (c) 2026 C89 Systems AB
+
+The C89 Systems cube renderer, model and static mark are used with permission
+in the Softline chat examples. They are from c89systems/c89.systems commit
+68a20156e90ced326fe9fd7bd8979f9f7922e42f.
+Softline changes the renderer to keep the static mark through deferred or
+failed WebGL draws.
+
+site/assets/c89-cube.js
+site/assets/c89-cube-model.js
+site/assets/logos/c89-mark-clear.svg

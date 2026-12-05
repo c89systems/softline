@@ -6,6 +6,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "chat_charts.h"
+#include "chat_commands.h"
 #include "chat_demo_data.h"
 #include "chat_forms.h"
 #include "queue_demo_image.h"
@@ -70,6 +71,7 @@ typedef struct owner {
   int stream_has_owner_delay;
   unsigned long interval_ms;
   unsigned int turn_index;
+  char generation[DEMO_GENERATION_CAPACITY];
   demo_charts_t charts;
   char chart[DEMO_CHART_CAPACITY];
   int chart_pending;
@@ -80,7 +82,6 @@ typedef struct owner {
 } owner_t;
 static int web_submit(void *, const char *, int, sl_queue_request_id_t *);
 static void terminal_lock_command(owner_t *, const char *);
-static int web_control(void *, const char *, const char *, const char *);
 static void web_snapshot(void *, demo_web_chat_t *);
 static int owner_command(const char *text) {
   return is_local_command(text) || command_named(text, "/type") ||
@@ -160,19 +161,20 @@ static void text_event(owner_t *o, int kind, const char *text) {
     else if (kind == DEMO_RESPONSE_BEGIN) {
       demo_web_response_end(o->web);
       o->web_reasoning = 0;
-      demo_web_status(o->web, "Thinking...", 1);
+      demo_web_status(o->web, "Thinking...", 1, o->generation);
     } else if (kind == DEMO_OUTPUT) {
       demo_web_response(o->web, text, strlen(text));
       if (!o->web_reasoning && o->answer_pos >= 15) {
         o->web_reasoning = 1;
-        demo_web_status(o->web, "Reasoning...", 1);
+        demo_web_status(o->web, "Reasoning...", 1, o->generation);
       }
     } else if (kind == DEMO_OUTPUT_END || kind == DEMO_SEGMENT_END) {
       demo_web_response_end(o->web);
       if (kind == DEMO_OUTPUT_END)
-        demo_web_status(o->web, "", 0);
+        demo_web_status(o->web, text, 0, NULL);
     } else if (kind == DEMO_MESSAGE)
-      demo_web_status(o->web, text ? text : "", o->active);
+      demo_web_status(o->web, text ? text : "", o->active,
+                      o->active ? o->generation : NULL);
     else if (kind == DEMO_NOTE)
       demo_web_message(o->web, "note", text ? text : "");
   }
@@ -181,6 +183,8 @@ static void text_event(owner_t *o, int kind, const char *text) {
   demo_put_number(&p, (unsigned long)kind);
   if (kind == DEMO_OUTPUT)
     demo_put_bytes(&p, text, strlen(text));
+  else if (kind == DEMO_RESPONSE_BEGIN)
+    demo_put_string(&p, o->generation);
   else
     demo_put_string(&p, text);
   send_packet(o, &p);
@@ -216,8 +220,10 @@ static sl_queue_entry_t exposed(owner_t *o, size_t index) {
     e.edit_token = NULL;
   return e;
 }
-static void change(owner_t *o, sl_queue_change_kind_t kind, size_t index,
-                   const char *removed, sl_queue_request_id_t request) {
+/* A batch can send its item revisions over TCP, then publish one web snapshot.
+ */
+static void send_change(owner_t *o, sl_queue_change_kind_t kind, size_t index,
+                        const char *removed, sl_queue_request_id_t request) {
   demo_packet_t p = {0};
   sl_queue_change_t c;
   sl_queue_entry_t e;
@@ -226,7 +232,6 @@ static void change(owner_t *o, sl_queue_change_kind_t kind, size_t index,
   if (kind != SL_QUEUE_SNAPSHOT)
     ++o->revision;
   (void)snprintf(revision, sizeof(revision), "q%lu", o->revision);
-  demo_web_queue(o->web);
   if (!o->client || o->shell_pending)
     return;
   memset(&c, 0, sizeof(c));
@@ -263,12 +268,20 @@ static void change(owner_t *o, sl_queue_change_kind_t kind, size_t index,
     demo_put_change(&p, &c);
   send_packet(o, &p);
 }
-static void touch(owner_t *o, size_t index, sl_queue_request_id_t request) {
+static void change(owner_t *o, sl_queue_change_kind_t kind, size_t index,
+                   const char *removed, sl_queue_request_id_t request) {
+  demo_web_queue(o->web);
+  send_change(o, kind, index, removed, request);
+}
+static void update_item(owner_t *o, size_t index) {
   item_t *item = o->items + index;
   sl_queue_entry_t current = exposed(o, index);
   item->value.ready = current.ready;
   item->value.stopped = current.stopped;
   (void)snprintf(item->revision, sizeof(item->revision), "v%lu", ++o->serial);
+}
+static void touch(owner_t *o, size_t index, sl_queue_request_id_t request) {
+  update_item(o, index);
   change(o, SL_QUEUE_UPSERT, index, NULL, request);
 }
 static void remove_item(owner_t *o, size_t index,
@@ -349,7 +362,8 @@ static void set_approval(owner_t *o, int enabled,
   for (i = 0; enabled && i < o->count; ++i)
     if (o->items[i].value.held) {
       o->items[i].value.held = 0;
-      touch(o, i, request);
+      update_item(o, i);
+      send_change(o, SL_QUEUE_UPSERT, i, NULL, request);
     }
   change(o, SL_QUEUE_STATE, 0, NULL, request);
 }
@@ -363,7 +377,7 @@ static void set_stopped(owner_t *o, int stopped,
       o->items[i].value.stopped = stopped;
       current = exposed(o, i);
       o->items[i].value.ready = current.ready;
-      change(o, SL_QUEUE_UPSERT, i, NULL, request);
+      send_change(o, SL_QUEUE_UPSERT, i, NULL, request);
     }
   change(o, SL_QUEUE_STATE, 0, NULL, request);
 }
@@ -499,6 +513,11 @@ static void handle_request(owner_t *o, const sl_queue_request_t *r) {
       item->value.text = text;
       item->value.mode = r->mode;
       item->value.action = command(text);
+      if (r->enabled) {
+        item->value.mode = SL_PROMPT_QUEUE_MODE_STEER;
+        item->direct_start = item->value.stopped || item->direct_start;
+        item->value.stopped = 0;
+      }
     }
     /* fall through */
   case SL_QUEUE_ABORT_EDIT:
@@ -526,10 +545,16 @@ static void handle_request(owner_t *o, const sl_queue_request_t *r) {
         &client->results[(client->next + RESULT_MAX - 1) % RESULT_MAX].value);
     return;
   case SL_QUEUE_SET_INTENT:
+    if (r->enabled == DEMO_SET_INTENT_IF_PAUSED &&
+        (o->active || !item->value.stopped || item->value.held ||
+         item->value.edit_held || is_terminal_only_command(item->value.text))) {
+      result.reason = "item is no longer available for a paused browser send";
+      break;
+    }
     item->value.mode = r->mode;
-    if (o->stopped && !item->value.held && !item->value.edit_held) {
+    if (item->value.stopped && !item->value.held && !item->value.edit_held) {
       item->direct_start = 1;
-      set_stopped(o, 0, r->request_id);
+      item->value.stopped = 0;
     }
     touch(o, index, r->request_id);
     result.status = SL_QUEUE_ACCEPTED;
@@ -612,8 +637,7 @@ static int web_submit(void *context, const char *text, int steer,
   }
   if (command_named(text, "/form"))
     return demo_forms_command(o->forms, text, form_notice);
-  if (is_shell_command(text) || !strcmp(text, "/quit") ||
-      command_named(text, "/type"))
+  if (is_terminal_only_command(text) || command_named(text, "/type"))
     return SL_ERROR_INVALID;
   memset(&r, 0, sizeof(r));
   r.operation = SL_QUEUE_OFFER;
@@ -682,22 +706,42 @@ static int form_result(owner_t *o, demo_packet_t *packet) {
   return 0;
 }
 
+static void cancel_turn(owner_t *o) {
+  int was_active = o->active;
+  o->active = o->waiting_gate = o->shell_requested = 0;
+  set_stopped(o, 1, 0);
+  if (was_active)
+    text_event(o, DEMO_OUTPUT_END, "Operation cancelled.");
+}
+
+static int cancel_generation(owner_t *o, const char *generation) {
+  if (*generation && (!o->active || strcmp(o->generation, generation)))
+    return SL_ERROR_CONFLICT;
+  cancel_turn(o);
+  return SL_OK;
+}
+
+static int web_cancel(void *context, const char *generation,
+                      unsigned long token) {
+  (void)token;
+  return cancel_generation(context, generation);
+}
+
 static int web_control(void *context, const char *action, const char *id,
-                       const char *revision) {
+                       const char *revision, sl_queue_request_id_t *out) {
   owner_t *o = context;
   sl_queue_request_t r;
-  if (!strcmp(action, "cancel")) {
-    o->active = o->waiting_gate = o->shell_requested = 0;
-    set_stopped(o, 1, 0);
-    text_event(o, DEMO_OUTPUT_END, NULL);
-    return SL_OK;
-  }
+  (void)out;
   memset(&r, 0, sizeof(r));
   if (!strcmp(action, "approve"))
     r.operation = SL_QUEUE_APPROVE;
   else if (!strcmp(action, "reject"))
     r.operation = SL_QUEUE_WITHDRAW;
-  else
+  else if (!strcmp(action, "promote")) {
+    r.operation = SL_QUEUE_SET_INTENT;
+    r.mode = SL_PROMPT_QUEUE_MODE_STEER;
+    r.enabled = DEMO_SET_INTENT_IF_PAUSED;
+  } else
     return SL_ERROR_INVALID;
   r.item_id = id;
   r.item_revision = revision;
@@ -713,20 +757,22 @@ static void web_snapshot(void *context, demo_web_chat_t *web) {
     if (!e->held && !e->edit_held && command_named(e->text, "/type"))
       continue;
     demo_web_queue_entry(web, e->id, e->revision, e->text,
-                         e->mode == SL_PROMPT_QUEUE_MODE_STEER, e->held);
+                         e->mode == SL_PROMPT_QUEUE_MODE_STEER, e->held,
+                         e->stopped && !e->edit_held);
   }
   demo_web_queue_end(web);
 }
 static int web_edit(void *context, const char *id, const char *revision,
                     const char *text, const char *token,
-                    sl_prompt_queue_mode_t mode, sl_queue_request_id_t *out) {
+                    sl_prompt_queue_mode_t mode, int promote,
+                    sl_queue_request_id_t *out) {
   owner_t *o = context;
   sl_queue_request_t r;
   size_t i;
   int status;
   (void)token;
   (void)out;
-  if (is_shell_command(text) || !strcmp(text, "/quit"))
+  if (is_terminal_only_command(text))
     return SL_ERROR_UNSUPPORTED;
   for (i = 0; i < o->count; ++i)
     if (!strcmp(o->items[i].id, id) && o->items[i].value.edit_held)
@@ -747,10 +793,12 @@ static int web_edit(void *context, const char *id, const char *revision,
   r.edit_token = o->items[i].token;
   r.mode = mode;
   r.text = text;
+  r.enabled = promote;
   status = web_request(o, &r);
   if (status != SL_OK) {
     r.operation = SL_QUEUE_ABORT_EDIT;
     r.text = NULL;
+    r.enabled = 0;
     (void)web_request(o, &r);
   }
   return status;
@@ -862,10 +910,27 @@ static void input(owner_t *o) {
                o->client && !o->shell_pending) {
       if (demo_image_store_input(&o->image, &o->link, kind, &p, milliseconds()))
         disconnect(o);
-    } else if (kind == DEMO_CANCEL && o->client && demo_packet_done(&p)) {
-      o->active = o->waiting_gate = o->shell_requested = 0;
-      set_stopped(o, 1, 0);
-      text_event(o, DEMO_OUTPUT_END, NULL);
+    } else if (kind == DEMO_CANCEL && o->client) {
+      const char *generation = "";
+      unsigned long token = 0;
+      if (!demo_packet_done(&p)) {
+        generation = demo_string(&p);
+        token = demo_number(&p);
+        if (!token)
+          p.failed = 1;
+      }
+      if (!generation || !demo_packet_done(&p)) {
+        disconnect(o);
+      } else {
+        int accepted = cancel_generation(o, generation) == SL_OK;
+        if (token) {
+          demo_packet_t reply = {0};
+          demo_put_number(&reply, DEMO_CANCEL_RESULT);
+          demo_put_number(&reply, token);
+          demo_put_number(&reply, (unsigned long)accepted);
+          send_packet(o, &reply);
+        }
+      }
     } else if (kind == DEMO_IDLE && o->client) {
       o->input_empty = (int)demo_number(&p);
       if (!demo_packet_done(&p))
@@ -887,6 +952,7 @@ static void start_response(owner_t *o, double now) {
   o->answer =
       response_templates[o->turn_index++ % (sizeof(response_templates) /
                                             sizeof(response_templates[0]))];
+  demo_generation(o->generation, o->turn_index);
   o->answer_pos = 0;
   o->chart_pending =
       demo_chart_next(&o->charts, o->chart, sizeof(o->chart)) > 0;
@@ -1146,6 +1212,7 @@ static void pump(owner_t *o, double now) {
         (void)notified;
       }
       text_event(o, DEMO_OUTPUT_END, NULL);
+      demo_forms_start(o->forms, now / 1000.0);
       if (o->shell_requested)
         handoff_shell(o, NULL);
       claim_ready(o, 0, now);
@@ -1256,6 +1323,7 @@ int main(int argc, char **argv) {
     memset(&ops, 0, sizeof(ops));
     ops.submit = web_submit;
     ops.control = web_control;
+    ops.cancel = web_cancel;
     ops.edit = web_edit;
     ops.snapshot = web_snapshot;
     ops.terminal = 1;

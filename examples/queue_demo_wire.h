@@ -10,6 +10,8 @@
 #define DEMO_FRAME_MAX (DEMO_ITEM_MAX * (DEMO_PROMPT_MAX + 1024u) + 4096u)
 #define DEMO_QUEUED_BYTES_MAX (DEMO_FRAME_MAX + 2u * DEMO_PROMPT_MAX)
 #define DEMO_IMAGE_CHUNK_MAX 16384u
+/* Private demo use of SET_INTENT.enabled for a browser's paused Send action. */
+#define DEMO_SET_INTENT_IF_PAUSED 1
 enum demo_message {
   DEMO_HELLO = 1,
   DEMO_REQUEST,
@@ -42,7 +44,8 @@ enum demo_message {
   DEMO_TERMINAL_STATE, /* Text: conversation handoff count and prompt policy. */
   DEMO_FORM_RESULT,
   DEMO_FORM_SNAPSHOT,
-  DEMO_FORM_ERROR
+  DEMO_FORM_ERROR,
+  DEMO_CANCEL_RESULT
 };
 #ifdef SOFTLINE_CBOR_TCP
 #include <softline/cbor.h>

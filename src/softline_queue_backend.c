@@ -959,6 +959,7 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
     request.item_id = entry->value.id;
     request.mode =
         mode == SL_PROMPT_QUEUE_MODE_STEER ? mode : entry->value.mode;
+    request.enabled = !empty && mode == SL_PROMPT_QUEUE_MODE_STEER;
     request.edit_token = entry->value.edit_token;
   }
   text = sl_prepare_prompt(self, impl->buf);

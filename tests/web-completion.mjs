@@ -42,6 +42,14 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     showModal() { this.beforeModal = this.ownerDocument?.activeElement; this.open = true; }
     close() { this.open = false; this.fire('close'); this.beforeModal?.focus(); }
     contains(other) { return this === other || this.children.some(child => typeof child === 'object' && (child === other || child.contains?.(other))); }
+    querySelector(tag) {
+      for (const child of this.children) {
+        if (child.tagName === tag.toUpperCase()) return child;
+        const found = child.querySelector?.(tag);
+        if (found) return found;
+      }
+      return null;
+    }
     closest(selector) {
       if (selector.split(',').some(part => part.startsWith('#') ? part.slice(1) === this.id : part.startsWith('.') ? !part.includes(' ') && (this.className || '').split(' ').includes(part.slice(1)) : part.startsWith('[contenteditable]') ? this.contenteditable !== undefined && this.contenteditable !== 'false' : part.toUpperCase() === this.tagName)) return this;
       return this.parent?.closest(selector) || null;
@@ -111,7 +119,17 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       }
       dispose() { this.disposed = true; this.element?.remove(); }
     };
-    const Transcripts = new Function('Terminal', 'PaneDivider', stripImports(transcriptsSource) + '\nreturn Transcripts;')(Terminal, PaneDivider);
+    let resolveRenderer, rejectRenderer;
+    const rendererLoads = [];
+    const BrowserTranscripts = new Function('PaneDivider', stripImports(transcriptsSource) + '\nreturn Transcripts;')(PaneDivider);
+    const Transcripts = class extends BrowserTranscripts {
+      constructor(document, window, renderer) {
+        super(document, window, { ...renderer, Terminal: options.delayTranscript ? undefined : Terminal, loadRenderer: path => {
+          rendererLoads.push(path);
+          return new Promise((resolve, reject) => { resolveRenderer = resolve; rejectRenderer = reject; });
+        } });
+      }
+    };
     window.getComputedStyle = () => ({ getPropertyValue: () => '#141414' });
     window.open = (...args) => opened.push(args);
     window.innerWidth = 1024; window.innerHeight = 768;
@@ -181,6 +199,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     get('conversation-pane').rect = { top: 64, height: 704 };
     get('composer-area').rect = { top: 600, height: 120 };
     const welcome = get('welcome');
+    welcome.append(get('banner'), get('welcome-text'));
     get('chat').append(welcome, get('composer-area'));
     welcome.rect = options.config?.banner || options.config?.welcome
       ? { left: 80, top: 190, width: 864, height: 90, bottom: 280 }
@@ -193,14 +212,19 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       composer.getBoundingClientRect = () => ({ ...composer.rect, top: classes.has('welcome-state') ? 310 : composer.rect.top });
       composer.animate = (keyframes, timing) => animations.push({ keyframes, timing });
     }
+    if (!options.dockedStartup) get('chat').classList.add('welcome-state');
     get('image-preview').append(get('image-preview-content'));
     get('theme').options = [{ value: 'default' }]; get('font').options = [{ value: 'sans' }];
     get('margin').options = ['none', 'small', 'medium', 'large', 'extra-large'].map(value => ({ value }));
     get('width').options = ['standard', 'medium', 'wide'].map(value => ({ value }));
     get('toolbar').append(get('brand'), get('theme'), get('font'), get('margin'), get('width'), get('transcript-toggle'), get('connection'));
     get('scroll-frame').append(get('scroll'));
-    for (const id of ['completions', 'prompt-projection', 'queue', 'uploads', 'latest', 'toast', 'image-preview', 'terminal-panel']) get(id).hidden = true;
-    function event(value) { socket.fire('message', { data: JSON.stringify(value) }); }
+    for (const id of ['completions', 'prompt-projection', 'queue', 'uploads', 'latest', 'toast', 'image-preview', 'terminal-panel', 'stop-response']) get(id).hidden = true;
+    function event(value) {
+      if (value.type === 'session' && options.images)
+        value = { image_bytes: '33554432', ...value };
+      socket.fire('message', { data: JSON.stringify(value) });
+    }
     function reply(query, values, status = 'ok') {
       const prefix = query.get('resolve'), request = query.get('request');
       const items = values || (query.get('all') === '1' ? ['/approve', '/about', '@'] : catalog.get(prefix) || []);
@@ -225,6 +249,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       close() { this.readyState = 0; this.fire('close'); }
     }
     const preferences = new Map(Object.entries(options.preferences || {}));
+    let resolveConfig;
     const env = {
       document, window, TerminalPanel, Transcripts, ImagePreviews: class extends ImagePreviews { constructor(...args) { super(...args); previews = this; } },
       WebSocket: Socket, TextEncoder: Encoder, TextDecoder: globalThis.TextDecoder, URLSearchParams: Params,
@@ -241,7 +266,20 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         }
         end() {}
       },
-      fetch: async () => { options.beforeConfig?.(document); return { ok: true, json: async () => ({ images: options.images ? '1' : '0', ...options.config }) }; },
+      fetch: async (_url, { signal } = {}) => {
+        options.beforeConfig?.(document);
+        const wait = () => new Promise((resolve, reject) => {
+          resolveConfig = resolve;
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+        const ok = options.configMode === 'pending'
+          ? await wait()
+          : options.configMode !== 'failed';
+        return { ok, json: async () => {
+          if (options.configMode === 'pending-body') await wait();
+          return options.config || {};
+        } };
+      },
       setTimeout: (fn, delay) => { const id = ++serial; timers.set(id, { fn, delay, due: now + delay }); return id; },
       clearTimeout: id => timers.delete(id)
     };
@@ -276,12 +314,15 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       stripImports(formsSource) + '\nreturn FormPanel;')(Encoder, env.MarkdownStream);
     if (options.motion) new Function('document', 'window', 'performance', motionSource)(document, window, env.performance);
     const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
-    await new AsyncFunction(...Object.keys(env), stripImports(source))(...Object.values(env));
+    const startup = new AsyncFunction(...Object.keys(env), stripImports(source))(...Object.values(env));
+    if (!options.configMode?.startsWith('pending')) await startup;
     socket.fire('open');
-    if (options.replaying) event({ type: 'replay_begin' });
-    event({ type: 'session', id: 'initial' });
-    if (!options.noProviders) {
-      for (const [, trigger, scope, strip, expand] of policies) event({ type: 'completion_provider', trigger, scope, strip, expand });
+    if (!options.silentStart) {
+      if (options.replaying) event({ type: 'replay_begin' });
+      event({ type: 'session', id: 'initial' });
+      if (!options.noProviders) {
+        for (const [, trigger, scope, strip, expand] of policies) event({ type: 'completion_provider', trigger, scope, strip, expand });
+      }
     }
     const prompt = get('prompt');
     function input(text, inputType = 'insertText') {
@@ -317,17 +358,23 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     async function type(text) { for (const c of text) { input(c); await idle(); } }
     function queries() { return socket.sent.filter(frame => frame.get('action') === 'complete'); }
     function sent(action = 'send') { return socket.sent.filter(frame => frame.get('action') === action).at(-1)?.get('text'); }
-    async function beginUpload(name = 'test.jpg', type = 'image/jpeg') {
+    async function beginUpload(name = 'test.jpg', type = 'image/jpeg', source = 'picker') {
       let read = false;
       const bytes = new Uint8Array(type === 'image/png' ? [137,80,78,71,13,10,26,10] : [255,216,255]);
-      get('image-input').files = [{
+      const file = {
         name, type, size: bytes.length, slice: () => ({ arrayBuffer: async () => bytes.buffer }),
         stream: () => ({ getReader: () => ({ read: async () => read ? { done: true } : (read = true, { done: false, value: bytes }), cancel: async () => {} }) })
-      }];
-      get('image-input').fire('change'); await idle();
+      };
+      if (source === 'paste') prompt.fire('paste', { clipboardData: { files: [file] } });
+      else if (source === 'drop') get('composer').fire('drop', { dataTransfer: { files: [file] } });
+      else {
+        get('image-input').files = [file];
+        get('image-input').fire('change');
+      }
+      await idle();
       const begin = socket.sent.filter(frame => frame.get('action') === 'image_begin').at(-1);
       assert(begin, 'image upload did not start');
-      return { id: begin.get('id'), url: blobs.at(-1), file: get('image-input').files[0] };
+      return { id: begin.get('id'), url: blobs.at(-1), file };
     }
     async function finishUpload({ id }, path) {
       event({ type: 'image_credit', id }); await idle();
@@ -343,6 +390,9 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     }
     const ui = { get, prompt, input, type, key, idle, queries, reply, event, sent, get socket() { return socket; }, document, window, revoked, blobs, upload, beginUpload, finishUpload, previews, opened, terminals, animations, splits, reduced, preferences,
       socketURL: () => socket.url,
+      finishConfig: async (ok = true) => { resolveConfig(ok); await startup; },
+      finishRenderer: async () => { resolveRenderer({ Terminal }); await idle(); },
+      failRenderer: async () => { rejectRenderer(new Error('renderer unavailable')); await idle(); }, rendererLoads,
       copiedImages, copiedText, clipboardCalls, canvases, decoded, narrow, finishDecode: () => pendingDecodes.shift()?.(),
       resize: target => { for (const observer of observers) if (observer.targets.includes(target)) observer.fn([{ target }]); },
       frame: () => {
@@ -411,6 +461,53 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(panel.hidden && ui.prompt.value === 'unsent' &&
       ui.prompt.selectionStart === 1 && ui.prompt.selectionEnd === 3, 'draft or selection changed');
   });
+  await check('a restored form is published only after replay finishes', ui => {
+    const id = 'restored-form';
+    const decisions = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
+    ui.event({ type: 'form_begin', id, source: 'Test host' });
+    ui.event({ type: 'form_action', id, choice: 'yes', label: 'Approve', kind: 'collect' });
+    ui.event({ type: 'form_end', id });
+    const cycle = ui.document.fire('keydown', { key: 'a', altKey: true, target: ui.prompt });
+    assert(ui.get('requests').hidden && ui.get('request-form').hidden && !cycle.defaultPrevented,
+      'replay exposed an incomplete form snapshot');
+    ui.event({ type: 'replay_end' });
+    assert(!ui.get('requests').hidden && !decisions().length && ui.document.activeElement === ui.prompt,
+      'replay completion did not publish the restored form quietly');
+    ui.get('request-list').children[0].click();
+    ui.get('request-actions').children[0].click();
+    assert(decisions().length === 1 && decisions()[0].get('id') === id, 'fresh approval did not submit the restored form');
+  }, { replaying: true });
+  await check('an interrupted form snapshot stays unavailable until a complete retry', async ui => {
+    const id = 'pending-question';
+    const chat = ui.get('chat');
+    function question() {
+      ui.event({ type: 'form_begin', id, source: 'Test host' });
+      ui.event({ type: 'form_field', id, field: 'answer', kind: 'text', label: 'Answer' });
+      ui.event({ type: 'form_action', id, choice: 'answer', label: 'Send answer', kind: 'answer' });
+      ui.event({ type: 'form_end', id });
+    }
+    await ui.type('keep this chat draft');
+    question();
+    const cycle = () => ui.document.fire('keydown', { key: 'a', altKey: true, target: ui.prompt });
+    assert(!cycle().defaultPrevented && ui.get('request-form').hidden && !ui.get('request-fields').children.length,
+      'the incomplete snapshot let a user start an answer');
+    ui.advance(10000);
+    assert(ui.get('connection').textContent === 'Reconnecting' && ui.get('requests').hidden &&
+      chat.classList.contains('welcome-state'), 'timeout showed a partial question or moved the composer');
+    ui.advance(1000);
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    question();
+    assert(ui.get('requests').hidden && !cycle().defaultPrevented, 'retry exposed a question before synchronization');
+    ui.event({ type: 'replay_end' });
+    assert(cycle().defaultPrevented && !chat.classList.contains('welcome-state') &&
+      ui.prompt.value === 'keep this chat draft', 'synchronization lost the chat draft or failed to show the question');
+    const input = ui.get('request-fields').children[0].children[1];
+    input.value = 'Answer after synchronization';
+    ui.get('request-actions').children[0].click();
+    const result = ui.socket.sent.find(frame => frame.get('action') === 'form_result');
+    assert(result?.get('f_answer') === input.value, 'the completed snapshot could not send an answer');
+  }, { replaying: true, motionLayout: true });
   await check('form sends typed values and preserves input on field rejection', ui => {
     const id = 'question-1';
     ui.event({ type: 'form_begin', id, source: 'Test host' });
@@ -494,6 +591,260 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     for (const item of entries) ui.event({ type: 'queue_item', mode: 'queued', held: '1', text: 'Approval text', ...item });
     ui.event({ type: 'queue_end' });
   }
+  await check('a saved paused edit can be sent without submitting the chat draft', async ui => {
+    const queue = ui.get('queue'), older = { id: 'older', revision: 'v1', held: '0', stopped: '1' };
+    const newest = { id: 'newest', revision: 'v2', held: '0', stopped: '1' };
+    const controls = row => queue.children.find(item => item.dataset.id === row)?.children;
+    const button = (row, label) => controls(row)?.find(item => item.textContent === label);
+    ui.event({ type: 'capabilities', edit: '1' });
+    ui.event({ type: 'status', busy: '1', text: 'Thinking...' });
+    queueState(ui, [older, newest]); ui.advance(500);
+    assert(button('newest', 'Send')?.disabled, 'the paused prompt could be sent during generation');
+    ui.event({ type: 'status', busy: '0', text: 'Operation cancelled.' });
+    await ui.type('keep this draft');
+    button('newest', 'Edit').click();
+    ui.get('queue-edit-text').value = 'Edited queued text';
+    ui.get('queue-edit-form').fire('submit');
+    const edit = ui.socket.sent.find(frame => frame.get('action') === 'edit');
+    assert(edit?.get('text') === 'Edited queued text', 'the edited prompt was not saved');
+    const stale = button('newest', 'Send');
+    queueState(ui, [older, { ...newest, revision: 'v3', text: 'Edited queued text' }]);
+    ui.event({ type: 'accepted', request: edit.get('request') });
+    stale.click();
+    assert(!ui.socket.sent.some(frame => frame.get('action') === 'promote'), 'an old row sent a changed prompt');
+    ui.event({ type: 'prompt_state', disabled: '1' });
+    assert(button('newest', 'Send').disabled, 'the prompt lock left Send available');
+    ui.event({ type: 'prompt_state', disabled: '0' });
+    button('newest', 'Send').click();
+    const promotions = ui.socket.sent.filter(frame => frame.get('action') === 'promote');
+    assert(promotions.length === 1 && promotions[0].get('id') === 'newest' &&
+      promotions[0].get('revision') === 'v3' && ui.prompt.value === 'keep this draft' && !ui.sent(),
+      'Send changed the draft or promoted the wrong revision');
+    ui.event({ type: 'error', request: promotions[0].get('request'), text: 'Queue changed at the owner.' });
+    assert(ui.get('toast').textContent === 'Queue changed at the owner.' && ui.prompt.value === 'keep this draft',
+      'the owner rejection was hidden or changed the draft');
+  });
+  for (const [key, draft] of [['Enter', 'keep this draft'], ['Enter', ''], [' ', '@l']]) {
+    await check(`${key === ' ' ? 'Space' : key} activates the focused queue Send button with ${draft ? 'a draft' : 'an empty composer'}`, async ui => {
+      queueState(ui, [{ id: 'paused', revision: 'v1', held: '0', stopped: '1' }]);
+      ui.advance(500);
+      if (draft) await ui.type(draft);
+      const row = ui.get('queue').children[0];
+      const button = row.children.find(item => item.textContent === 'Send');
+      button.focus();
+      const event = row.fire('keydown', { key, target: button });
+      if (!event.defaultPrevented) button.click();
+      await ui.idle();
+      const requests = ui.socket.sent.filter(frame => ['steer', 'send', 'promote'].includes(frame.get('action')));
+      const [request] = requests;
+      assert(requests.length === 1 && request.get('action') === 'promote' &&
+        request.get('id') === 'paused' && request.get('revision') === 'v1' && ui.prompt.value === draft,
+        'keyboard activation changed the draft or failed to send the selected row');
+    });
+  }
+  await check('Response activity updates queue Send without moving Edit focus', async ui => {
+    ui.event({ type: 'capabilities', edit: '1' });
+    queueState(ui, [{ id: 'paused', revision: 'v1', held: '0', stopped: '1', text: 'edit this row' }]);
+    ui.advance(500);
+    ui.event({ type: 'status', busy: '1', generating: '1' });
+    await ui.type('keep this draft');
+    const row = ui.get('queue').children[0];
+    const edit = row.children.find(item => item.textContent === 'Edit');
+    const send = row.children.find(item => item.textContent === 'Send');
+    assert(send.disabled, 'Send was enabled during generation');
+    edit.focus();
+    ui.event({ type: 'status', busy: '0', generating: '0' });
+    assert(ui.document.activeElement === edit && !send.disabled, 'idle status displaced the focused Edit button');
+    const key = row.fire('keydown', { key: 'Enter', target: edit });
+    if (!key.defaultPrevented) edit.click();
+    await ui.idle();
+    assert(ui.get('queue-editor').open && ui.get('queue-edit-text').value === 'edit this row' &&
+      ui.prompt.value === 'keep this draft' && !ui.sent(), 'Enter did not open the focused edit');
+  });
+  await check('A row without a browser send offer has no Send action or promotion shortcut', async ui => {
+    queueState(ui, [
+      { id: 'paused', revision: 'v1', held: '0', stopped: '1' },
+      { id: 'shell', revision: 'v2', held: '0', stopped: '0', text: '!sh' }
+    ]);
+    ui.advance(500);
+    const [paused, shell] = ui.get('queue').children;
+    assert(shell.dataset.id === 'shell' && !shell.children.some(item => item.textContent === 'Send'),
+      'a terminal-only row showed a Send button');
+    ui.key('Enter', { altKey: true }); await ui.idle();
+    assert(!ui.socket.sent.length, 'Alt+Enter sent a command or promoted another row');
+    paused.children.find(item => item.textContent === 'Send').click();
+    assert(ui.socket.sent[0]?.get('id') === 'paused', 'the allowed row lost its Send action');
+  });
+  await check('Alt+Enter promotes a paused item from an empty composer only after replay', async ui => {
+    const entries = [
+      { id: 'older', revision: 'v1', held: '0', stopped: '1' },
+      { id: 'newest', revision: 'v2', held: '0', stopped: '1' }
+    ];
+    queueState(ui, entries);
+    ui.key('Enter', { altKey: true }); await ui.idle();
+    assert(!ui.socket.sent.length, 'Alt+Enter promoted during replay');
+    ui.event({ type: 'replay_end' });
+    ui.advance(500);
+    ui.key('Enter'); await ui.idle();
+    assert(!ui.socket.sent.length, 'plain Enter promoted a queued item');
+    ui.key('Enter', { altKey: true, repeat: true }); await ui.idle();
+    assert(!ui.socket.sent.length, 'key repeat promoted a queued item');
+    ui.key('Enter', { altKey: true }); await ui.idle();
+    const promotion = ui.socket.sent[0];
+    assert(ui.socket.sent.length === 1 && promotion.get('action') === 'promote' &&
+      promotion.get('id') === 'newest' && promotion.get('revision') === 'v2',
+      'Alt+Enter did not promote the newest saved prompt');
+  }, { replaying: true });
+  await check('Alt+Enter waits for the newest paused row to become visible', async ui => {
+    const older = { id: 'older', revision: 'v1', held: '0', stopped: '1' };
+    const newest = { id: 'newest', revision: 'v2', held: '0', stopped: '1' };
+    const promotions = () => ui.socket.sent.filter(frame => frame.get('action') === 'promote');
+    queueState(ui, [older]);
+    ui.advance(200);
+    queueState(ui, [older, newest]);
+    ui.advance(300);
+    assert(ui.get('queue').children.length === 1 && ui.get('queue').children[0].dataset.id === 'older',
+      'the fixture did not leave the newest paused row hidden');
+    ui.key('Enter', { altKey: true }); await ui.idle();
+    assert(!promotions().length, 'Alt+Enter sent a prompt while the newest row was hidden');
+    ui.input('@l'); ui.key('Tab');
+    ui.prompt.setSelectionRange(0, 2);
+    ui.input('', 'deleteByCut');
+    assert(ui.prompt.value === '' && ui.queries().length === 1, 'completion did not defer the shortcut');
+    ui.key('Enter', { altKey: true });
+    ui.advance(200);
+    assert(ui.get('queue').children.at(-1)?.dataset.id === 'newest', 'the newest row did not appear');
+    ui.reply(ui.queries()[0]); await ui.idle();
+    assert(!promotions().length, 'the earlier shortcut was activated when the row appeared');
+    ui.key('Enter', { altKey: true }); await ui.idle();
+    const [sent] = promotions();
+    assert(promotions().length === 1 && sent.get('id') === 'newest' && sent.get('revision') === 'v2',
+      'a new keypress did not send the visible newest row');
+  }, { manual: true });
+  for (const unavailable of ['clipped', 'disabled']) await check(`Alt+Enter cannot arm a ${unavailable} Send button`, async ui => {
+    queueState(ui, [{ id: 'target', revision: 'v2', held: '0', stopped: '1' }]);
+    ui.advance(500);
+    const queue = ui.get('queue');
+    const button = queue.children[0].children.find(control => control.textContent === 'Send');
+    ui.input('@l'); ui.key('Tab');
+    ui.prompt.setSelectionRange(0, 2);
+    ui.input('', 'deleteByCut');
+    assert(!ui.prompt.value && ui.queries().length === 1, 'completion did not defer Alt+Enter');
+    if (unavailable === 'clipped') button.rect = { left: 250, right: 310, top: 50, bottom: 76 };
+    else ui.event({ type: 'status', busy: '1', generating: '1' });
+    ui.key('Enter', { altKey: true });
+    button.rect = undefined;
+    ui.event({ type: 'status', busy: '0' });
+    ui.reply(ui.queries()[0]); await ui.idle();
+    const promotions = () => ui.socket.sent.filter(frame => frame.get('action') === 'promote');
+    assert(!promotions().length, 'Alt+Enter used a Send button unavailable at keypress');
+    ui.key('Enter', { altKey: true }); await ui.idle();
+    assert(promotions().length === 1, 'a visible, enabled Send button could not be used');
+  }, { manual: true });
+  await check('Alt+Enter waits for input queued behind completion before choosing delivery', async ui => {
+    queueState(ui, [{ id: 'paused', revision: 'v1', held: '0', stopped: '1' }]);
+    ui.advance(500);
+    ui.input('@l'); ui.key('Tab');
+    ui.prompt.setSelectionRange(0, 2);
+    ui.input('', 'deleteByCut');
+    ui.input('replacement draft');
+    assert(ui.prompt.value === '', 'fixture did not leave the replacement queued');
+    ui.key('Enter', { altKey: true });
+    assert(!ui.socket.sent.some(frame => frame.get('action') === 'promote' || frame.get('action') === 'steer'),
+      'Alt+Enter acted before the earlier editor input');
+    ui.reply(ui.queries()[0]); await ui.idle();
+    assert(ui.sent('steer') === 'replacement draft' && !ui.socket.sent.some(frame => frame.get('action') === 'promote'),
+      'Alt+Enter sent the paused item instead of the replacement draft');
+  }, { manual: true });
+  await check('Repeated Alt+Enter on a visible draft cannot send a paused item', async ui => {
+    queueState(ui, [{ id: 'paused', revision: 'v1', held: '0', stopped: '1' }]);
+    ui.advance(500);
+    ui.input('@l'); ui.key('Tab');
+    assert(ui.prompt.value === '@l' && ui.queries().length === 1,
+      'the fixture did not leave the draft visible during completion');
+    ui.key('Enter', { altKey: true });
+    ui.key('Enter', { altKey: true });
+    const submissions = () => ui.socket.sent.filter(frame => ['steer', 'send', 'promote'].includes(frame.get('action')));
+    assert(!submissions().length, 'Alt+Enter ran before completion settled');
+    ui.reply(ui.queries()[0]); await ui.idle();
+    const [request] = submissions();
+    assert(submissions().length === 1 && request.get('action') === 'steer' && request.get('text') && !ui.prompt.value,
+      'repeated Alt+Enter did not steer exactly one draft and preserve the queue');
+  }, { manual: true });
+  for (const [label, change, original] of [
+    ['unrelated removal', {}],
+    ['changed revision', { revision: 'v3' }],
+    ['new approval hold', { held: '1' }],
+    ['released stop', { stopped: '0' }],
+    ['newly paused row', { stopped: '1' }, { stopped: '0' }],
+    ['consumed row', null]
+  ]) await check(`Deferred Alt+Enter revalidates the selected row after ${label}`, async ui => {
+    const target = { id: 'target', revision: 'v2', held: '0', stopped: '1' };
+    queueState(ui, [{ ...target, id: 'older', revision: 'v1' }, { ...target, ...original }]);
+    ui.advance(500);
+    ui.input('@l'); ui.key('Tab');
+    ui.prompt.setSelectionRange(0, 2);
+    ui.input('', 'deleteByCut');
+    assert(ui.prompt.value === '' && ui.queries().length === 1,
+      'the fixture did not leave an empty draft behind pending completion');
+    ui.key('Enter', { altKey: true });
+    const promotions = () => ui.socket.sent.filter(frame => frame.get('action') === 'promote');
+    assert(!promotions().length, 'Alt+Enter ran before completion settled');
+    queueState(ui, change ? [{ ...target, ...change }] : []);
+    ui.reply(ui.queries()[0]); await ui.idle();
+    if (label === 'unrelated removal') {
+      const [sent] = promotions();
+      assert(promotions().length === 1 && sent.get('id') === 'target' && sent.get('revision') === 'v2',
+        'the unrelated queue update lost the intended send');
+    } else {
+      assert(!promotions().length, 'the deferred send acted on a changed or unavailable row');
+    }
+  }, { manual: true });
+  await check('Edit Send can retry from the revision saved by a failed send', async ui => {
+    ui.event({ type: 'capabilities', edit: '1', edit_promote: '1' });
+    queueState(ui, [{ id: 'target', revision: 'v1', held: '0', stopped: '1' }]);
+    ui.advance(500);
+    ui.get('queue').children[0].children.find(button => button.textContent === 'Edit').click();
+    const dialog = ui.get('queue-editor'), input = ui.get('queue-edit-text');
+    const send = ui.get('queue-edit-send');
+    input.value = 'changed prompt';
+    send.click();
+    const edits = () => ui.socket.sent.filter(frame => frame.get('action') === 'edit');
+    const [first] = edits();
+    assert(first?.get('revision') === 'v1', 'the original edit did not target the displayed row');
+    ui.event({ type: 'error', request: first.get('request'), revision: 'v2', text: 'Saved, but could not send.' });
+    assert(dialog.open && !send.disabled && input.value === 'changed prompt' &&
+      ui.get('queue-edit-error').textContent === 'Saved, but could not send.', 'a partial edit left the dialog unusable');
+    send.click();
+    assert(edits()[1]?.get('revision') === 'v2', 'retry targeted the old revision');
+    ui.event({ type: 'accepted', request: edits()[1].get('request') });
+    assert(!dialog.open, 'successful retry did not close the editor');
+  });
+  for (const control of ['Enter', 'Alt+Enter', 'Send']) {
+    await check(control + ' in the queue editor uses the expected delivery intent', async ui => {
+      ui.event({ type: 'capabilities', edit: '1', edit_promote: '1' });
+      ui.event({ type: 'status', busy: '1', text: 'Thinking...' });
+      queueState(ui, [{ id: 'target', revision: 'v4', held: '0', stopped: '1' }]);
+      await ui.type('keep this draft');
+      ui.advance(500);
+      ui.get('queue').children[0].children.find(button => button.textContent === 'Edit').click();
+      const input = ui.get('queue-edit-text'), send = ui.get('queue-edit-send');
+      assert(!send.hidden && !send.disabled, 'Send was unavailable while a response was active');
+      if (control !== 'Alt+Enter') input.value = 'Updated text';
+      input.fire('keydown', { key: 'Enter', altKey: true, repeat: true });
+      assert(!ui.socket.sent.length, 'key repeat submitted an edit');
+      if (control === 'Send') send.click();
+      else input.fire('keydown', { key: 'Enter', altKey: control === 'Alt+Enter' });
+      const [edit] = ui.socket.sent;
+      assert(ui.socket.sent.length === 1 && edit.get('action') === 'edit' &&
+        edit.get('id') === 'target' && edit.get('revision') === 'v4' &&
+        edit.get('text') === input.value && (edit.get('promote') || '') === (control === 'Enter' ? '' : '1'),
+        'the edit and its delivery intent were not sent together');
+      ui.event({ type: 'accepted', request: edit.get('request') });
+      assert(!ui.get('queue-editor').open && ui.prompt.value === 'keep this draft',
+        'the edit changed the composer draft or left the dialog open');
+    });
+  }
   await check('F9 and the actions menu hide and restore the toolbar without losing the draft', async ui => {
     const toolbar = ui.get('toolbar');
     await ui.type('preserve the draft'); ui.prompt.setSelectionRange(2, 6);
@@ -554,22 +905,56 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     for (let i = 0; i < 16; ++i) { scroll.fire('scroll'); ui.frame(); }
     assert(scroll.scrollTop === 870 && latest.hidden, 'the feed did not reach the new bottom');
   }, { motion: true });
-  await check('a reader can interrupt feed motion and jump to the latest output immediately', async ui => {
+  await check('the jump arrow smoothly resumes following across a long feed', async ui => {
     const scroll = ui.get('scroll'), latest = ui.get('latest');
-    scroll.scrollHeight = 1024; scroll.clientHeight = 250; scroll.scrollTop = 750;
+    scroll.scrollHeight = 5024; scroll.clientHeight = 250; scroll.scrollTop = 4750;
     ui.event({ type: 'delta', id: 'reply', role: 'assistant', text: 'One line\n' }); ui.frame();
     scroll.scrollTop = 400; ui.frame(); scroll.fire('scroll');
     scroll.scrollHeight += 24;
     ui.event({ type: 'delta', id: 'reply', role: 'assistant', text: 'Another line\n' }); ui.frame();
     assert(scroll.scrollTop === 400 && !latest.hidden, 'streaming pulled the reader back to the bottom');
     latest.click();
-    assert(scroll.scrollTop === scroll.scrollHeight && latest.hidden, 'jump to latest waited for a feed animation');
+    assert(scroll.scrollTop === 400 && latest.hidden, 'click snapped the viewport');
+    ui.frame();
+    assert(scroll.scrollTop > 400 && scroll.scrollTop < 4798, 'long scroll skipped its intermediate positions');
+    const intermediate = scroll.scrollTop;
+    scroll.clientHeight -= 50; ui.resize(scroll);
+    assert(scroll.scrollTop === intermediate, 'resizing the feed snapped the viewport');
+    for (let i = 0; i < 50; ++i) { scroll.fire('scroll'); ui.frame(); }
+    assert(scroll.scrollTop === 4848 && latest.hidden, 'the scroll missed the resized feed bottom');
+  }, { motion: true });
+  await check('manual scrolling interrupts a smooth jump to the latest output', async ui => {
+    const scroll = ui.get('scroll'), latest = ui.get('latest');
+    scroll.scrollHeight = 5000; scroll.clientHeight = 250;
+    scroll.scrollTop = 400; scroll.fire('scroll');
+    latest.click(); ui.frame();
+    assert(scroll.scrollTop > 400 && scroll.scrollTop < 4750, 'jump did not begin easing');
+    scroll.scrollTop = 220; scroll.fire('scroll');
+    ui.event({ type: 'delta', id: 'reply', role: 'assistant', text: 'More output\n' }); ui.frame();
+    assert(scroll.scrollTop === 220 && !latest.hidden, 'the jump overrode manual scrolling');
+  }, { motion: true });
+  await check('the feed reaches the bottom and stops requesting frames when scroll writes round in place', async ui => {
+    const scroll = ui.get('scroll');
+    scroll.scrollHeight = 1000; scroll.clientHeight = 200;
+    let position = 400, writes = 0;
+    Object.defineProperty(scroll, 'scrollTop', {
+      get: () => position,
+      set: value => { ++writes; position = Math.min(800, Math.round(value / 8) * 8); }
+    });
+    scroll.fire('scroll'); ui.get('latest').click();
+    for (let i = 0; i < 50; ++i) { ui.frame(); scroll.fire('scroll'); }
+    assert(position === 800, 'scroll rounding stalled the jump above the bottom');
+    const finished = writes;
+    ui.frame();
+    assert(writes === finished && ui.get('latest').hidden, 'the completed jump kept animating');
   }, { motion: true });
   for (const [motion, reducedMotion] of [[false, false], [true, true]]) await check(`feed scrolls immediately with ${motion ? 'reduced motion' : 'plain assets'}`, async ui => {
     const scroll = ui.get('scroll');
     scroll.scrollHeight = 1024; scroll.clientHeight = 250; scroll.scrollTop = 750;
     ui.event({ type: 'delta', id: 'reply', role: 'assistant', text: 'One line\n' });
     assert(scroll.scrollTop === scroll.scrollHeight, 'feed waited for motion');
+    scroll.scrollTop = 100; scroll.fire('scroll'); ui.get('latest').click();
+    assert(scroll.scrollTop === scroll.scrollHeight && ui.get('latest').hidden, 'the arrow waited for motion');
   }, { motion, reducedMotion });
   await check('the optional motion module docks the composer once after a successful first send', async ui => {
     await ui.type('initial draft');
@@ -601,6 +986,30 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     exit.finish(); await ui.idle();
     assert(exit.cancelled && welcome.parent === ui.get('chat') && welcome.dataset.leaving === undefined &&
       !welcome.inert, 'finished welcome remained visible or inert');
+  }, brandedMotion);
+  for (const preserve of [true, false]) await check(`scripted banner ${preserve ? 'moves with its frame intact' : 'docks without reloading on older browsers'}`, async ui => {
+    const welcome = ui.get('welcome'), chat = ui.get('chat'), body = ui.document.body;
+    ui.get('banner').append(ui.document.createElement('iframe'));
+    ui.window.getComputedStyle = () => ({ getPropertyValue: name => name === '--welcome-banner-gap' ? '29px' : '' });
+    const moves = [];
+    if (preserve) for (const parent of [body, chat]) parent.moveBefore = (element, before) => {
+      moves.push(parent);
+      parent.insertBefore(element, before);
+    };
+    await ui.type('first prompt'); ui.key('Enter'); await ui.idle();
+    assert(!chat.classList.contains('welcome-state'), 'scripted banner blocked docking');
+    if (!preserve) {
+      assert(welcome.parent === chat && ui.animations.length === 1 &&
+        ui.animations[0].keyframes[0].translate === '0 -290px', 'framed welcome reloaded while docking');
+      return;
+    }
+    const exit = ui.animations[0];
+    assert(exit.element === welcome && exit.keyframes[0].height === '90px' && moves[0] === body,
+      'framed welcome did not preserve its document and height');
+    assert(exit.keyframes.every(frame => frame['--welcome-banner-gap'] === '29px'),
+      'framed welcome lost spacing when moving out of the chat');
+    exit.finish(); await ui.idle();
+    assert(moves[1] === chat && welcome.parent === chat, 'framed welcome reloaded on return');
   }, brandedMotion);
   await check('reset and reduced motion release a departing welcome', async ui => {
     await ui.type('initial draft'); ui.key('Enter'); await ui.idle();
@@ -639,7 +1048,8 @@ export async function runWebCompletionTests(source, completionSource, promptSour
   await check('an empty replay shows the welcome and still animates on the first live message', async ui => {
     const chat = ui.get('chat');
     ui.event({ type: 'reset' }); queueState(ui, []); ui.advance(5000); await ui.idle();
-    assert(!chat.classList.contains('welcome-state') && !ui.animations.length, 'welcome appeared before replay finished');
+    assert(chat.classList.contains('welcome-state') && !ui.animations.length && ui.get('send').disabled,
+      'empty replay moved the composer or enabled sending');
     ui.event({ type: 'replay_end' }); await ui.idle();
     assert(chat.classList.contains('welcome-state') && ui.get('banner').innerHTML.includes('<svg') &&
       ui.get('welcome-text').textContent === 'Welcome' && !ui.animations.length, 'empty chat lost its welcome');
@@ -647,7 +1057,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(!chat.classList.contains('welcome-state') && ui.animations.length === 2 &&
       ui.animations[0].element === ui.get('welcome'), 'the first live message skipped the welcome motion');
   }, { ...brandedMotion, replaying: true });
-  for (const content of ['history', 'approval', 'queued prompt']) await check(`replayed ${content} leaves the welcome hidden`, async ui => {
+  for (const content of ['history', 'approval', 'queued prompt']) await check(`replayed ${content} keeps a reloaded composer docked`, async ui => {
     const chat = ui.get('chat');
     assert(!chat.classList.contains('welcome-state'), 'welcome appeared before replay');
     ui.event({ type: 'reset' }); await ui.idle();
@@ -655,15 +1065,136 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     if (content === 'history') ui.event({ type: 'delta', id: 'history', role: 'user', text: 'Earlier prompt' });
     else queueState(ui, [{ id: 'waiting', held: content === 'approval' ? '1' : '0', revision: '1' }]);
     await ui.idle();
-    assert(!chat.classList.contains('welcome-state') && !ui.animations.length, 'welcome appeared during replay');
+    assert(!chat.classList.contains('welcome-state') && !ui.animations.length,
+      'restored content moved the composer during replay');
     ui.event({ type: 'replay_end' }); await ui.idle();
-    assert(!chat.classList.contains('welcome-state') && !ui.animations.length, 'welcome appeared after populated replay');
+    assert(!chat.classList.contains('welcome-state') && !ui.animations.length,
+      'populated replay did not keep the chat docked');
     if (content === 'history') assert(ui.get('messages').textContent.includes('Earlier prompt'), 'history was not restored');
     else {
       if (content === 'queued prompt') ui.advance(500);
       assert(!ui.get('queue').hidden && !ui.animations.length, 'restored queue did not appear quietly');
     }
+  }, { ...brandedMotion, replaying: true, dockedStartup: true });
+  await check('interrupted queued replay opens docked without motion', async ui => {
+    const chat = ui.get('chat'), queue = ui.get('queue');
+    queueState(ui, [{ id: 'waiting', held: '0', revision: '1' }]);
+    assert(queue.hidden, 'queued item skipped the display delay');
+    ui.socket.fire('close');
+    assert(!chat.classList.contains('welcome-state'),
+      'disconnect revealed the welcome over a restored queue');
+    ui.advance(500); await ui.idle();
+    assert(!queue.hidden && !ui.animations.length, 'restored queue animated the composer');
   }, { ...brandedMotion, replaying: true });
+  await check('a silent socket allows drafting and retries', async ui => {
+    const chat = ui.get('chat'), silent = ui.socket;
+    await ui.type('keep this draft');
+    ui.advance(9999);
+    assert(chat.classList.contains('welcome-state') && ui.get('send').disabled && silent.readyState === 1,
+      'silent connection timed out before the startup deadline');
+    ui.advance(1);
+    assert(silent.readyState === 0 && chat.classList.contains('welcome-state') &&
+      ui.get('connection').textContent === 'Reconnecting', 'silent connection moved the composer');
+    ui.advance(1000);
+    const retry = ui.socket;
+    assert(retry !== silent, 'silent connection was not retried');
+    retry.fire('open');
+    ui.event({ type: 'session', id: 'initial' });
+    ui.advance(10000);
+    assert(ui.socket === retry && retry.readyState === 1 && ui.prompt.value === 'keep this draft',
+      'a live-only session did not cancel the timeout or retain the draft');
+  }, { ...brandedMotion, silentStart: true });
+  await check('startup submit feedback clears when the draft can be sent', async ui => {
+    const notice = ui.get('toast'), send = ui.get('send');
+    await ui.type('keep this draft');
+    ui.key('Enter'); await ui.idle();
+    assert(!notice.hidden && notice.textContent === 'Synchronizing. Your draft is kept.' &&
+      send.disabled && !ui.sent(), 'a pending connection reported a disconnect or sent the draft');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    assert(!notice.hidden && send.disabled, 'the session showed readiness before replay finished');
+    ui.event({ type: 'replay_end' });
+    await ui.idle();
+    assert(notice.hidden && !send.disabled && ui.prompt.value === 'keep this draft' && !ui.sent(),
+      'readiness left stale feedback or discarded or sent the draft');
+    ui.key('Enter'); await ui.idle();
+    assert(ui.sent() === 'keep this draft', 'the ready connection did not accept a new Enter press');
+  }, { silentStart: true });
+  await check('reconnecting clears offline feedback and preserves host notices', async ui => {
+    const notice = ui.get('toast');
+    ui.socket.close();
+    await ui.type('keep this draft');
+    ui.key('Enter'); await ui.idle();
+    assert(!notice.hidden && notice.textContent === 'Disconnected. Your draft is kept.' &&
+      !ui.sent(), 'a lost connection did not explain why Enter was blocked');
+    ui.advance(1000);
+    ui.socket.fire('open');
+    ui.event({ type: 'session', id: 'initial' });
+    assert(notice.hidden && ui.prompt.value === 'keep this draft', 'reconnect left a disconnect notice or lost the draft');
+
+    ui.socket.close();
+    ui.key('Enter'); await ui.idle();
+    ui.advance(1000);
+    ui.socket.fire('open');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    ui.event({ type: 'error', text: 'Host notice' });
+    ui.event({ type: 'replay_end' });
+    assert(!notice.hidden && notice.textContent === 'Host notice', 'readiness hid an unrelated notice');
+  });
+  await check('stalled replay keeps the draft and retries from a fresh snapshot', async ui => {
+    const chat = ui.get('chat'), stalled = ui.socket;
+    let closing = false;
+    stalled.close = () => { closing = true; };
+    await ui.type('keep this draft');
+    ui.key('Enter'); await ui.idle();
+    assert(ui.prompt.value === 'keep this draft' && ui.get('send').disabled && !ui.sent() &&
+      ui.get('connection').textContent === 'Synchronizing', 'replay allowed sending or looked ready');
+    ui.advance(9999);
+    ui.event({ type: 'delta', id: 'partial', role: 'user', text: 'Partial replay', seq: 'initial.3' });
+    ui.advance(9999);
+    assert(chat.classList.contains('welcome-state') && !closing, 'replay progress moved the composer or failed to extend the deadline');
+    ui.advance(1);
+    assert(closing && !chat.classList.contains('welcome-state') &&
+      ui.get('connection').textContent === 'Reconnecting', 'stalled replay did not show the partial conversation');
+    assert(ui.get('send').disabled, 'the stalled connection could still send');
+    stalled.fire('message', { data: JSON.stringify({ type: 'end', id: 'partial', seq: 'initial.4' }) });
+    ui.advance(1000);
+    const retry = ui.socket;
+    assert(retry !== stalled && new URL(ui.socketURL()).searchParams.get('after') === '',
+      'reconnect used a cursor from the partial replay');
+    stalled.fire('close');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    ui.event({ type: 'delta', id: 'partial', role: 'user', text: 'Partial replay', seq: 'initial.3' });
+    ui.event({ type: 'delta', id: 'partial', text: ' completed', seq: 'initial.4' });
+    ui.event({ type: 'replay_end' });
+    ui.advance(10000);
+    assert(ui.socket === retry && retry.readyState === 1 && ui.prompt.value === 'keep this draft' &&
+      ui.get('messages').textContent === 'Partial replay completed', 'a full retry lost the draft or duplicated the feed');
+    assert(ui.get('connection').textContent === 'Connected' && !ui.get('send').disabled,
+      'completed replay did not enable sending or update the status');
+  }, { ...brandedMotion, replaying: true });
+  await check('a closed incremental replay retries from the beginning without duplicating output', async ui => {
+    const append = (text, seq) => ui.event({ type: 'delta', id: 'stream', role: 'user', text, seq: 'initial.' + seq });
+    append('First', 1);
+    ui.socket.fire('close'); ui.advance(1000);
+    assert(ui.socketURL().searchParams.get('after') === 'initial.1', 'ordinary reconnect lost the retained cursor');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    append(' second', 2);
+    assert(ui.get('messages').textContent === 'First second', 'incremental replay discarded retained output');
+    ui.socket.fire('close'); ui.advance(1000);
+    assert(ui.socketURL().searchParams.get('after') === '', 'interrupted reconnect reused a partial cursor');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    append('First', 1); append(' second', 2); append(' third', 3);
+    ui.event({ type: 'replay_end' });
+    assert(ui.get('messages').textContent === 'First second third', 'reset-free replay duplicated or dropped output');
+    ui.event({ type: 'reset' });
+    ui.socket.fire('close'); ui.advance(1000);
+    assert(ui.socketURL().searchParams.get('after') === '', 'reset kept the discarded conversation cursor');
+  });
   await check('the first approval shows and dismisses the welcome immediately', async ui => {
     queueState(ui, [{ id: 'approval', revision: '1' }]); await ui.idle();
     const queue = ui.get('queue');
@@ -714,6 +1245,54 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     queueState(ui, [{ id: 'queued', held: '0' }]);
     assert(!ui.get('queue').hidden, 'zero delay held a queue row');
   }, { config: { queue_delay: '0' } });
+  for (const delay of [0, 175, 750]) await check(`Late queue settings apply ${delay} ms from each snapshot's arrival`, async ui => {
+    const first = { id: 'first', held: '0' }, second = { id: 'second', held: '0' };
+    const visible = () => ui.get('queue').children.map(row => row.dataset.id).join(',');
+    queueState(ui, [first]);
+    ui.advance(50);
+    queueState(ui, [first, second]);
+    const settingsAt = delay === 750 ? 600 : 100;
+    ui.advance(settingsAt - 50);
+    assert(!visible(), 'a row appeared while the initial settings were pending');
+    await ui.finishConfig();
+    if (!delay) {
+      assert(visible() === 'first,second', 'zero delay did not reveal the pending snapshot immediately');
+      return;
+    }
+    ui.advance(delay - settingsAt - 1);
+    assert(!visible(), 'late settings revealed a row before its revised deadline');
+    ui.advance(1);
+    assert(visible() === 'first', 'the first row did not use its original arrival time');
+    ui.advance(49);
+    assert(visible() === 'first', 'the second row lost its independent deadline');
+    ui.advance(1);
+    assert(visible() === 'first,second', 'the second row did not use its own arrival time');
+  }, { configMode: 'pending', config: { queue_delay: String(delay) } });
+  await check('failed startup settings use the default delay from the original queue arrival', async ui => {
+    const queue = ui.get('queue');
+    queueState(ui, [{ id: 'queued', held: '0' }]);
+    ui.advance(600);
+    assert(queue.hidden, 'the fallback revealed a row before the settings request failed');
+    await ui.finishConfig(false);
+    assert(queue.children[0]?.dataset.id === 'queued', 'the fallback restarted the elapsed delay');
+  }, { configMode: 'pending' });
+  for (const [phase, configMode] of [['headers', 'pending'], ['body', 'pending-body']]) {
+    await check(`Stalled settings ${phase} cannot hide a paused queue`, async ui => {
+      const current = ui.socket;
+      queueState(ui, [{ id: 'paused', revision: 'v1', held: '0', stopped: '1' }]);
+      await ui.idle();
+      ui.advance(750);
+      assert(ui.get('queue').hidden && ui.get('connection').textContent === 'Connected',
+        'waiting for settings exposed provisional rows or blocked the session');
+      ui.advance(10000); await ui.idle();
+      const send = ui.get('queue').children[0]?.children.find(item => item.textContent === 'Send');
+      assert(!ui.get('queue').hidden && send && !send.disabled && ui.socket === current,
+        'stalled settings hid the paused row or disturbed its connection');
+      send.click();
+      assert(current.sent.some(frame => frame.get('action') === 'promote' && frame.get('id') === 'paused'),
+        'the fallback row could not be sent');
+    }, { configMode });
+  }
   await check('a waiting approval and connection errors bypass the queue delay', async ui => {
     queueState(ui, [{ id: 'approval', revision: '1' }, { id: 'queued', held: '0' }]);
     ui.event({ type: 'error', text: 'Connection failed' });
@@ -734,6 +1313,19 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     return ui.socket.sent.filter(frame => frame.get('action') === 'simulation_status' &&
       (id === undefined || frame.get('id') === id));
   }
+  for (const id of [undefined, 'replayed_simulation']) await check(`${id ? 'tracked' : 'untracked'} simulation is declined during replay`, async ui => {
+    simulate(ui, 'early simulation', '0', 'q', id);
+    await ui.idle(); ui.advance(4000); await ui.idle();
+    const reports = simulationReports(ui, id);
+    assert(!ui.prompt.value && !ui.sent() && !ui.get('composer').dataset.simulating &&
+      ui.get('toast').textContent.includes('synchronizing'), 'simulation changed the draft or gave no explanation');
+    assert(id ? reports.length === 1 && reports[0].get('status') === 'declined' &&
+      reports[0].get('reason') === 'synchronizing' : !reports.length, 'incorrect feedback for a declined simulation');
+    ui.event({ type: 'replay_end' });
+    simulate(ui, 'live simulation', '0', 'q', id);
+    ui.timeout(1000); ui.timeout(2000); await ui.idle();
+    assert(ui.sent() === 'live simulation' && !ui.prompt.value, 'simulation stayed blocked after replay');
+  }, { replaying: true });
   await check('simulated browser typing waits, inserts graphemes and steers once', async ui => {
     simulate(ui, 'e\u0301x', '30', 's');
     assert(!ui.prompt.value && !ui.sent('steer') && !ui.animations.length, 'initial grace was skipped');
@@ -812,7 +1404,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
   }, { failSimulationReports: !congested });
   await check('disconnect drops pending feedback and cancels automatic submission', async ui => {
     simulate(ui, 'kept draft', '0', 'q', 'interrupted'); ui.timeout(1000);
-    ui.socket.close(); ui.event({ type: 'session', id: 'new-epoch' });
+    ui.socket.close(); ui.timeout(1000); ui.event({ type: 'session', id: 'new-epoch' });
     ui.timeout(2000); await ui.idle();
     assert(!simulationReports(ui).length && !ui.sent() && ui.prompt.value === 'kept draft',
       'an obsolete report escaped into the new session or the draft was lost');
@@ -959,6 +1551,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     simulate(ui, 'disconnecting', '0', 'q');
     ui.timeout(1000); ui.socket.close();
     assert(ui.get('composer').dataset.simulating !== '1', 'disconnect left the simulated caret visible');
+    ui.timeout(1000);
     ui.event({ type: 'session', id: 'initial' });
     ui.timeout(2000); await ui.idle();
     assert(!ui.sent(), 'reconnection resumed unfinished automation');
@@ -995,9 +1588,9 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     ui.document.hidden = false; ui.window.fire('focus');
     assert(ui.document.activeElement === ui.prompt, 'visible window did not regain prompt focus');
   }, { hidden: true });
-  await check('Escape returns to the prompt without changing draft or cancelling generation', async ui => {
+  await check('Escape focuses the prompt first and cancels from the prompt', async ui => {
     await ui.type('keep this draft'); ui.prompt.setSelectionRange(2, 7);
-    ui.event({ type: 'status', busy: '1', text: 'Thinking' });
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'Thinking' });
     ui.get('scroll').scrollTop = 123; ui.get('scroll').focus();
     const event = ui.document.fire('keydown', { target: ui.get('scroll'), key: 'Escape' });
     assert(event.defaultPrevented && ui.document.activeElement === ui.prompt && ui.prompt.focusOptions.preventScroll, 'Escape did not focus without scrolling');
@@ -1005,6 +1598,134 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(!ui.socket.sent.some(frame => frame.get('action') === 'cancel'), 'returning focus cancelled generation');
     ui.get('scroll').focus();
     assert(ui.document.fire('keydown', { key: 'Escape' }).defaultPrevented && ui.document.activeElement === ui.prompt, 'document-level Escape failed to focus');
+    ui.key('Escape');
+    assert(ui.socket.sent.filter(frame => frame.get('action') === 'cancel').length === 1 &&
+      ui.prompt.value === 'keep this draft', 'Escape in the prompt did not cancel or changed the draft');
+  });
+  await check('Escape cancels a busy-only response while Stop stays hidden', async ui => {
+    await ui.type('keep this draft');
+    ui.event({ type: 'status', busy: '1', text: 'Thinking' });
+    const stop = ui.get('stop-response');
+    stop.click();
+    assert(stop.hidden && !ui.socket.sent.some(frame => frame.get('action') === 'cancel'),
+      'busy-only status exposed Stop');
+    ui.key('Escape');
+    assert(ui.socket.sent.filter(frame => frame.get('action') === 'cancel').length === 1 &&
+      ui.prompt.value === 'keep this draft', 'Escape failed to cancel a busy-only response');
+  });
+  await check('Stop response cancels the turn and returns to the intact draft', async ui => {
+    const stop = ui.get('stop-response'), send = ui.get('send');
+    assert(stop.hidden, 'Stop appeared while idle');
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'Thinking' });
+    assert(!stop.hidden && send.disabled, 'Stop was unavailable with an empty draft');
+    await ui.type('keep this draft');
+    ui.prompt.setSelectionRange(2, 7);
+    assert(!stop.hidden && !send.disabled, 'typing removed Stop or disabled Send');
+    stop.focus(); stop.click();
+    assert(ui.socket.sent.filter(frame => frame.get('action') === 'cancel').length === 1 &&
+      !ui.sent() && !ui.sent('steer'), 'Stop did not send exactly one cancellation');
+    ui.event({ type: 'status', busy: '0' });
+    assert(stop.hidden && ui.document.activeElement === ui.prompt &&
+      ui.prompt.value === 'keep this draft' && ui.prompt.selectionStart === 2 && ui.prompt.selectionEnd === 7,
+      'stopping lost focus, draft, or selection');
+  });
+  await check('Stop and Escape send one cancellation until generation ends', async ui => {
+    await ui.type('keep this draft');
+    const stop = ui.get('stop-response');
+    const cancels = () => ui.socket.sent.filter(frame => frame.get('action') === 'cancel').length;
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'Thinking' });
+    stop.focus(); stop.click(); stop.click();
+    assert(cancels() === 1 && ui.document.activeElement === stop &&
+      stop['aria-disabled'] === 'true', 'repeated Stop moved focus or sent another cancel');
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'Reasoning' });
+    ui.prompt.focus();
+    ui.key('Escape');
+    assert(cancels() === 1 && ui.prompt.value === 'keep this draft',
+      'Escape repeated the cancellation or changed the draft');
+    ui.event({ type: 'status', busy: '1', generating: '0', text: 'Uploading' });
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'New response' });
+    ui.key('Escape'); stop.click();
+    assert(cancels() === 2, 'a new response could not be cancelled exactly once');
+    ui.socket.close(); ui.advance(1000);
+    ui.event({ type: 'session', id: 'initial' });
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'After reconnect' });
+    stop.click();
+    assert(cancels() === 1, 'a pending cancellation survived the connection that sent it');
+  });
+  await check('Only a matching Stop rejection allows cancellation to be retried', async ui => {
+    ui.event({ type: 'status', busy: '1', generating: '1' });
+    const stop = ui.get('stop-response');
+    const cancels = () => ui.socket.sent.filter(frame => frame.get('action') === 'cancel');
+    stop.click();
+    const request = cancels()[0]?.get('request');
+    assert(request, 'Stop had no request identity for the host to report');
+    ui.event({ type: 'error', request: 'unrelated', text: 'Another action failed.' });
+    stop.click();
+    assert(cancels().length === 1, 'an unrelated failure re-enabled Stop');
+    ui.event({ type: 'error', request, text: 'Could not stop the response.' });
+    stop.click();
+    const retry = cancels()[1]?.get('request');
+    assert(retry && retry !== request, 'an explicit retry did not get a fresh request identity');
+    ui.event({ type: 'error', request, text: 'Delayed rejection.' });
+    stop.click();
+    assert(cancels().length === 2, 'a stale rejection re-enabled Stop');
+  });
+  await check('Stop and Escape target the displayed generation', async ui => {
+    const stop = ui.get('stop-response');
+    const cancels = () => ui.socket.sent.filter(frame => frame.get('action') === 'cancel');
+    ui.event({ type: 'status', busy: '1', generating: '1', generation: 'r1' });
+    stop.click();
+    assert(cancels()[0]?.get('generation') === 'r1', 'Stop did not identify its response');
+    ui.event({ type: 'status', busy: '1', generating: '1', generation: 'r2' });
+    assert(stop.fire('keydown', { key: 'Enter', repeat: true }).defaultPrevented,
+      'holding Enter on Stop could cancel the new response');
+    ui.key('Escape');
+    assert(cancels().length === 2 && cancels()[1].get('generation') === 'r2',
+      'a new generation could not be cancelled without an intermediate idle status');
+  });
+  await check('Holding Enter on Stop preserves the draft after focus returns', async ui => {
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'Thinking' });
+    await ui.type('keep this draft');
+    const stop = ui.get('stop-response');
+    stop.focus(); stop.click();
+    ui.event({ type: 'status', busy: '0', generating: '0', text: 'Operation cancelled.' });
+    assert(stop.hidden && ui.document.activeElement === ui.prompt, 'Stop did not return focus');
+    ui.key('Enter', { repeat: true }); await ui.idle();
+    assert(ui.socket.sent.filter(frame => frame.get('action') === 'cancel').length === 1 &&
+      !ui.sent() && ui.prompt.value === 'keep this draft', 'key repeat sent the draft after cancellation');
+    ui.key('Enter'); await ui.idle();
+    assert(ui.sent() === 'keep this draft', 'a new Enter press did not send the draft');
+  });
+  await check('Stop response waits for replay and clears on disconnect or reset', async ui => {
+    const stop = ui.get('stop-response');
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'Thinking' });
+    stop.click();
+    assert(stop.hidden && !ui.socket.sent.some(frame => frame.get('action') === 'cancel'),
+      'Stop could cancel based on a partial replay');
+    ui.event({ type: 'replay_end' });
+    assert(!stop.hidden, 'replay completion did not reveal Stop for the active turn');
+    ui.socket.close();
+    assert(stop.hidden, 'Stop stayed visible while disconnected');
+    ui.advance(1000);
+    ui.socket.fire('open');
+    ui.event({ type: 'session', id: 'initial' });
+    assert(stop.hidden, 'reconnect offered to stop a stale turn');
+    ui.event({ type: 'status', busy: '1', generating: '1' });
+    assert(!stop.hidden, 'the reconnected host could not offer Stop');
+    ui.event({ type: 'reset' });
+    assert(stop.hidden, 'reset retained Stop for the previous conversation');
+  }, { replaying: true });
+  await check('Stop response follows generation while other activity stays busy', async ui => {
+    const stop = ui.get('stop-response');
+    ui.event({ type: 'status', busy: '1', generating: '0', text: 'Uploading image...' });
+    stop.click();
+    ui.key('Escape');
+    assert(stop.hidden && !ui.socket.sent.some(frame => frame.get('action') === 'cancel'),
+      'upload-only activity could stop the response or pause the backlog');
+    ui.event({ type: 'status', busy: '1', generating: '1', text: 'Uploading image...' });
+    assert(!stop.hidden, 'generation during an upload did not offer Stop');
+    ui.event({ type: 'status', busy: '1', generating: '0', text: 'Uploading image...' });
+    assert(stop.hidden, 'Stop stayed visible after generation ended');
   });
   await check('Escape leaves other editors, selectors, modifiers and composition alone', async ui => {
     for (const id of ['theme', 'font', 'queue-edit-text', 'image-input', 'host-editable']) {
@@ -1163,6 +1884,197 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(current.element && current.chunks.length === 1 &&
       ui.get('transcript-tabs').children[0]['aria-selected'] === 'true', 'reset did not restore the selected viewer');
   }, { stallTranscript: true });
+  for (const failed of [false, true]) await check(`${failed ? 'Failed' : 'Cold'} transcript renderer overflow requests a full replay`, async ui => {
+    let socket = ui.socket;
+    await ui.type('keep this draft');
+    ui.event({ type: 'delta', id: 'chat', role: 'user', text: 'Retained chat', seq: 'initial.1' });
+    const ids = ['log', 'worker'];
+    const chunks = Array.from({ length: 53 }, (_, index) => `${index} ${'x'.repeat(5100)}\n`);
+    for (const id of ids) {
+      transcript(ui, id);
+      if (failed && id === 'log') await ui.failRenderer();
+      for (const text of chunks) transcript(ui, id, 'data', { text });
+    }
+    assert(!ui.terminals.length && socket.readyState === 1, 'replay restarted before the renderer was ready');
+    if (failed) {
+      socket.close(); ui.advance(1000);
+      socket = ui.socket;
+      ui.event({ type: 'session', id: 'initial' });
+    }
+    await ui.finishRenderer();
+    ui.advance(1000);
+    const retry = ui.socket;
+    assert(retry !== socket && ui.socketURL().searchParams.get('after') === '',
+      'renderer readiness did not request a fresh replay');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    ui.event({ type: 'delta', id: 'chat', role: 'user', text: 'Retained chat', seq: 'initial.1' });
+    for (const id of ids) {
+      transcript(ui, id);
+      for (const text of chunks) transcript(ui, id, 'data', { text });
+    }
+    ui.event({ type: 'replay_end' });
+    ui.advance(10000);
+    assert(ui.socket === retry && retry.readyState === 1 && ui.terminals.length === 2,
+      'renderer recovery entered a reconnect loop or restored an extra viewer');
+    assert(ui.terminals.every(terminal => terminal.chunks.length === chunks.length &&
+      terminal.chunks.every((bytes, index) => new TextDecoder().decode(bytes) === chunks[index].replace('\n', '\r\n'))),
+      'the recovered terminals lost or duplicated transcript chunks');
+    assert(ui.get('messages').textContent === 'Retained chat' && ui.prompt.value === 'keep this draft',
+      'transcript recovery duplicated the chat or lost the draft');
+  }, { delayTranscript: true });
+  await check('Cold transcript overflow recovers on a live-only reconnect', async ui => {
+    await ui.type('keep this draft');
+    transcript(ui, 'healthy');
+    transcript(ui, 'healthy', 'data', { text: 'already received' });
+    transcript(ui, 'overflow');
+    for (let i = 0; i < 17; i++) transcript(ui, 'overflow', 'data', { text: 'x'.repeat(16 * 1024) });
+    const socket = ui.socket;
+    await ui.finishRenderer();
+    ui.advance(1000);
+    assert(ui.socket !== socket, 'the renderer did not request recovery');
+    ui.event({ type: 'session', id: 'initial' });
+    transcript(ui, 'healthy');
+    transcript(ui, 'overflow');
+    transcript(ui, 'overflow', 'data', { text: 'fresh transcript' });
+    const [healthy, recovered] = ui.terminals;
+    assert(ui.get('transcript-tabs').children.length === 2 &&
+      !ui.get('transcript-screen').textContent.includes('Loading transcript') &&
+      !healthy.disposed && ui.terminals.length === 2 &&
+      new TextDecoder().decode(healthy.chunks[0]) === 'already received' &&
+      new TextDecoder().decode(recovered.chunks[0]) === 'fresh transcript' &&
+      ui.prompt.value === 'keep this draft', 'live-only recovery lost a transcript or the draft');
+  }, { delayTranscript: true });
+  for (const [label, mode, epoch, message, keep] of [
+    ['live-only reconnect', 'live', 'initial', 'Which branch?', true],
+    ['ordinary disconnect', 'socket', 'initial', 'Which branch?', true],
+    ['full replay', 'replay', 'initial', 'Which branch?', true],
+    ['interrupted replay', 'timeout', 'initial', 'Which branch?', true],
+    ['interrupted live-only reconnect', 'partial', 'initial', 'Which branch?', true],
+    ['disconnect after the matching form returns', 'restored', 'initial', 'Which branch?', true],
+    ['completed replay omits the original form', 'absent', 'initial', 'Which branch?', false],
+    ['same ID with a changed question', 'replay', 'initial', 'Which tag?', false],
+    ['same ID on a different host session', 'replay', 'new-host', 'Which branch?', false],
+    ['an answer already sent', 'submitted', 'initial', 'Which branch?', false]
+  ]) await check(`Transcript recovery preserves only matching unsent form drafts after ${label}`, async ui => {
+    const id = 'pending-question';
+    const question = text => {
+      ui.event({ type: 'form_begin', id, source: 'Test host' });
+      ui.event({ type: 'form_text', id, text });
+      ui.event({ type: 'form_field', id, field: 'answer', kind: 'text', label: 'Answer', initial: 'default' });
+      ui.event({ type: 'form_action', id, choice: 'answer', label: 'Send answer', kind: 'answer' });
+      ui.event({ type: 'form_end', id });
+    };
+    const open = () => {
+      ui.get('request-list').children[0].click();
+      return ui.get('request-fields').children[0].children[1];
+    };
+    await ui.type('keep this chat draft');
+    question('Which branch?');
+    const original = open();
+    original.value = 'partially typed answer';
+    original.setSelectionRange(2, 9);
+    if (mode === 'submitted') ui.get('request-actions').children[0].click();
+    const socket = ui.socket;
+    if (mode === 'socket') socket.close();
+    else {
+      transcript(ui, 'overflow');
+      for (let i = 0; i < 17; i++) transcript(ui, 'overflow', 'data', { text: 'x'.repeat(16 * 1024) });
+      await ui.finishRenderer();
+    }
+    assert(ui.get('requests').hidden && ui.get('request-form').hidden &&
+      socket.sent.length === (mode === 'submitted' ? 1 : 0),
+      'disconnect exposed the form or submitted an answer');
+    ui.advance(1000);
+    if (mode === 'timeout') {
+      ui.event({ type: 'replay_begin' });
+      ui.event({ type: 'session', id: epoch });
+      question(message);
+      ui.advance(11000);
+    }
+    if (mode === 'partial' || mode === 'restored') {
+      ui.event({ type: 'session', id: epoch });
+      if (mode === 'restored') question(message);
+      else ui.event({ type: 'form_begin', id, source: 'Test host' });
+      ui.socket.close();
+      ui.advance(1000);
+    }
+    const replay = mode !== 'live' && mode !== 'socket';
+    if (replay) ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: epoch });
+    if (mode !== 'absent') question(message);
+    if (replay) ui.event({ type: 'replay_end' });
+    if (mode === 'absent') question(message);
+    assert(ui.get('request-form').hidden && ui.document.activeElement === ui.prompt &&
+      ui.prompt.value === 'keep this chat draft', 'recovery stole focus or lost the chat draft');
+    const restored = open();
+    assert(restored.value === (keep ? 'partially typed answer' : 'default'),
+      'the recovered form discarded its own draft or inherited a different request’s draft');
+    if (keep) assert(restored.selectionStart === 2 && restored.selectionEnd === 9,
+      'the recovered form lost its answer selection');
+    assert(!ui.socket.sent.length, 'recovery sent a form result');
+  }, { delayTranscript: true });
+  await check('A host reset or removal supersedes cold transcript overflow', async ui => {
+    const socket = ui.socket;
+    for (const id of ['reset', 'removed']) {
+      transcript(ui, id);
+      for (let i = 0; i < 17; i++) transcript(ui, id, 'data', { text: 'x'.repeat(16 * 1024) });
+    }
+    transcript(ui, 'reset', 'reset');
+    transcript(ui, 'reset', 'data', { text: 'replacement' });
+    transcript(ui, 'removed', 'remove');
+    await ui.finishRenderer();
+    ui.advance(1000);
+    assert(ui.socket === socket && socket.readyState === 1 && ui.terminals.length === 1 &&
+      new TextDecoder().decode(ui.terminals[0].chunks[0]) === 'replacement',
+      'obsolete overflow interrupted a healthy connection or restored stale content');
+  }, { delayTranscript: true });
+  await check('Transcript renderer load retries once on reconnect and preserves the draft', async ui => {
+    await ui.type('keep this draft');
+    transcript(ui, 'log');
+    await ui.failRenderer();
+    const screen = ui.get('transcript-screen');
+    assert(screen.textContent.includes('Could not load the transcript renderer'), 'renderer failure was not visible');
+    transcript(ui, 'log', 'reset');
+    transcript(ui, 'worker');
+    assert(ui.rendererLoads.length === 1, 'a stream event retried the failed module');
+    ui.socket.close(); ui.advance(1000);
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    transcript(ui, 'log');
+    transcript(ui, 'worker');
+    transcript(ui, 'log', 'data', { text: 'replayed after retry' });
+    transcript(ui, 'worker', 'data', { text: 'worker after retry' });
+    ui.event({ type: 'replay_end' });
+    assert(ui.rendererLoads.length === 2 && ui.rendererLoads[0] !== ui.rendererLoads[1],
+      'reconnect did not start exactly one fresh module request');
+    await ui.finishRenderer();
+    assert(!screen.textContent.includes('Could not load') && ui.terminals.length === 2 &&
+      new TextDecoder().decode(ui.terminals[0].chunks[0]) === 'replayed after retry' &&
+      new TextDecoder().decode(ui.terminals[1].chunks[0]) === 'worker after retry' &&
+      ui.prompt.value === 'keep this draft', 'the retry failed to replay both renderers or lost the draft');
+  }, { delayTranscript: true });
+  await check('An incremental reconnect restores transcript data buffered across a renderer failure', async ui => {
+    await ui.type('keep this draft');
+    transcript(ui, 'log');
+    transcript(ui, 'log', 'data', { text: 'before failure', seq: 'initial.1' });
+    await ui.failRenderer();
+    transcript(ui, 'log', 'data', { text: 'after failure', seq: 'initial.2' });
+    ui.socket.close(); ui.advance(1000);
+    const retry = ui.socket;
+    assert(ui.socketURL().searchParams.get('after') === 'initial.2', 'the fixture did not reconnect incrementally');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    transcript(ui, 'log', 'data', { text: 'after reconnect', seq: 'initial.3' });
+    ui.event({ type: 'replay_end' });
+    await ui.finishRenderer();
+    const restored = ui.terminals[0].chunks.map(bytes => new TextDecoder().decode(bytes));
+    assert(restored.join(',') === 'before failure,after failure,after reconnect',
+      'incremental recovery dropped or reordered buffered bytes');
+    ui.advance(10000);
+    assert(ui.socket === retry && retry.readyState === 1 && ui.prompt.value === 'keep this draft',
+      'incremental recovery restarted the connection or lost the chat draft');
+  }, { delayTranscript: true });
   await check('transcript scrollback fills a taller viewport and pages without resizing the source VT', async ui => {
     transcript(ui, 'short', 'open', { rows: '4', columns: '140' });
     const screen = ui.get('transcript-screen'), panel = ui.get('transcripts');
@@ -1539,7 +2451,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     await ui.type('/ap'); await ui.idle();
     assert(!ui.queries().length && !ui.ghost(), 'reconnect reused the old slash registration');
   });
-  await check('the locked menu submits a host command verbatim and preserves the draft', async ui => {
+  for (const replaying of [false, true]) await check(`the locked menu submits a host command ${replaying ? 'after replay' : 'verbatim'} and preserves the draft`, async ui => {
     const command = 'resume-composer allow';
     await ui.type('keep this draft'); ui.prompt.setSelectionRange(2, 7);
     terminalState(ui, 1, true);
@@ -1548,16 +2460,23 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     ui.event({ type: 'capabilities', terminal_unlock_command: command });
     assert(ui.prompt.readOnly && !ui.get('plus').disabled && ui.get('send').disabled, 'locked prompt stranded its own policy control');
     ui.get('plus').click();
+    if (replaying) {
+      const commandButton = ui.get('completions').children[0];
+      assert(commandButton.disabled, 'the locked menu could send before replay completed');
+      commandButton.click();
+      assert(!ui.sent(), 'the host command was sent during replay');
+      ui.event({ type: 'replay_end' });
+    }
     const items = ui.get('completions').children;
     assert(items.length === 1 && items[0].children[1].textContent === command, 'locked menu did not show the host command');
-    assert(ui.document.activeElement === items[0], 'keyboard focus did not enter the locked menu');
+    if (!replaying) assert(ui.document.activeElement === items[0], 'keyboard focus did not enter the locked menu');
     items[0].click();
     assert(ui.sent() === command && ui.prompt.readOnly, 'menu did not send the host text or wait for its policy');
     terminalState(ui, 1, false);
     assert(!ui.prompt.readOnly && ui.prompt.value === 'keep this draft' && ui.prompt.selectionStart === 2 && ui.prompt.selectionEnd === 7, 'policy command lost the draft or selection');
     terminalState(ui, 1, true); ui.event({ type: 'prompt_state', disabled: '1' });
     assert(ui.get('plus').disabled, 'terminal command bypassed an explicit host lock');
-  }, { images: true });
+  }, { images: true, replaying });
   await check('closing a browser panel cannot unlock a handoff in another view', async ui => {
     openTerminal(ui); terminalState(ui, 2, true);
     terminalEvent(ui, { type: 'softline-terminal-closed' });
@@ -1694,6 +2613,75 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     queueState(ui, [{ id: 'a', revision: 'changed' }]);
     assert(ui.document.activeElement === ui.prompt, 'changed approval retained unsafe focus');
   });
+  function beginQueueReplay(ui) {
+    ui.event({ type: 'delta', id: 'm1', role: 'user', text: 'Earlier message', seq: 'initial.1' });
+    ui.socket.close(); ui.advance(1000);
+    assert(ui.socketURL().searchParams.get('after') === 'initial.1', 'fixture did not reconnect incrementally');
+    ui.socket.fire('open');
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+  }
+  for (const action of ['approve', 'reject']) await check(`${action} waits for the restored approval revision to be shown and focused`, async ui => {
+    const decisions = () => ui.socket.sent.filter(frame => frame.get('action') === action);
+    queueState(ui, [{ id: 'a', revision: '1', text: 'Original approval' }]);
+    shortcut(ui, 'approvals');
+    beginQueueReplay(ui);
+    const queue = ui.get('queue'), oldRow = queue.children[0];
+    queueState(ui, [{ id: 'a', revision: '2', text: 'Updated approval' }]);
+    assert(ui.document.activeElement === oldRow && oldRow.textContent.includes('Original approval'),
+      'fixture did not keep the old approval visible and focused');
+    shortcut(ui, action);
+    assert(!decisions().length, 'a shortcut sent a decision for an unseen revision');
+    shortcut(ui, 'approvals');
+    ui.event({ type: 'replay_end' });
+    const row = queue.children[0];
+    assert(row.textContent.includes('Updated approval') && ui.document.activeElement === ui.prompt,
+      'replay did not show the new revision and clear stale focus');
+    shortcut(ui, action);
+    oldRow.children.find(button => button.textContent.toLowerCase() === action).click();
+    assert(!decisions().length, 'the stale shortcut or row could still send a decision');
+    shortcut(ui, 'approvals'); shortcut(ui, action);
+    assert(decisions().length === 1 && decisions()[0].get('revision') === '2', 'fresh focus did not send the visible revision');
+  });
+  await check('replay disables queue decision, focus, and edit actions until the queue is rendered', async ui => {
+    const entry = { id: 'a', revision: '1' };
+    ui.event({ type: 'capabilities', edit: '1' });
+    queueState(ui, [entry]);
+    shortcut(ui, 'approvals');
+    beginQueueReplay(ui);
+    ui.event({ type: 'capabilities', edit: '1' });
+    const row = ui.get('queue').children[0];
+    assert(row.children.slice(2).every(button => button.disabled), 'replay left row buttons enabled');
+    // The rendered row still matches the current item before the snapshot arrives.
+    row.children[2].click(); row.children[4].click();
+    shortcut(ui, 'edit');
+    assert(!ui.get('queue-editor').open &&
+      !ui.socket.sent.some(frame => ['approve', 'reject'].includes(frame.get('action'))), 'queue action ran during replay');
+    ui.get('plus').click(); await ui.idle();
+    const actions = ui.get('completions').children.filter(item =>
+      /(?:Focus approvals|Approve focused|Reject focused|Edit queued)/u.test(item.textContent));
+    assert(actions.length === 4 && actions.every(item => item.disabled), 'the actions menu enabled queue controls during replay');
+    queueState(ui, [entry]); ui.event({ type: 'replay_end' });
+    assert(ui.get('queue').children[0].children.slice(2).every(button => !button.disabled),
+      'the synchronized queue stayed disabled');
+  });
+  await check('an open queue edit keeps its text when Save is attempted during replay', async ui => {
+    const entry = { id: 'a', revision: '1' };
+    ui.event({ type: 'capabilities', edit: '1' });
+    queueState(ui, [entry]); shortcut(ui, 'edit');
+    const input = ui.get('queue-edit-text');
+    input.value = 'Edited approval';
+    beginQueueReplay(ui);
+    ui.event({ type: 'capabilities', edit: '1' });
+    input.fire('keydown', { key: 'Enter' });
+    assert(!ui.socket.sent.some(frame => frame.get('action') === 'edit') &&
+      ui.get('queue-editor').open && input.value === 'Edited approval', 'Save sent or discarded an edit during replay');
+    queueState(ui, [entry]); ui.event({ type: 'replay_end' });
+    assert(!ui.socket.sent.some(frame => frame.get('action') === 'edit'), 'replay submitted a blocked edit');
+    input.fire('keydown', { key: 'Enter' });
+    const edit = ui.socket.sent.find(frame => frame.get('action') === 'edit');
+    assert(edit?.get('text') === input.value && edit.get('revision') === '1', 'fresh Save did not use the edited revision');
+  });
   await check('Ctrl+Right remains native with an active completion', async ui => {
     await ui.type('@l');
     assert(!ui.key('ArrowRight', { ctrlKey: true }).defaultPrevented, 'word navigation accepted a ghost');
@@ -1804,6 +2792,8 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(item('Append stashed draft')?.textContent.includes('Ctrl+Shift+8'), 'append shortcut is undiscoverable');
     item('Append stashed draft').click();
     assert(ui.prompt.value === 'offline draft' && ui.document.activeElement === ui.prompt, 'menu did not restore the draft and focus');
+    ui.timeout(1000);
+    ui.event({ type: 'session', id: 'initial' });
     ui.event({ type: 'prompt_state', disabled: '1' });
     shortcut(ui, 'stash'); shortcut(ui, 'append');
     assert(ui.prompt.readOnly && ui.prompt.value === 'offline draft', 'stash shortcut changed a locked draft');
@@ -1877,6 +2867,28 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     ui.event({ type: 'accepted', request: sent.get('request') });
     ui.socket.close(); ui.timeout(1000); ui.event({ type: 'session', id: 'initial' });
     assert(!ui.sent(), 'confirmed request was retried');
+  });
+  await check('interrupted replay defers unconfirmed prompts, steers and edits until a complete replay', async ui => {
+    const requests = () => ui.socket.sent.filter(frame => ['send', 'steer', 'edit'].includes(frame.get('action')));
+    await ui.type('Prompt'); ui.key('Enter'); await ui.idle();
+    await ui.type('Steer'); ui.key('Enter', { altKey: true }); await ui.idle();
+    ui.event({ type: 'capabilities', edit: '1' });
+    queueState(ui, [{ id: 'a', revision: '1' }]); shortcut(ui, 'edit');
+    ui.get('queue-edit-text').value = 'Edited approval'; ui.get('queue-edit-form').fire('submit');
+    const original = requests();
+    assert(original.length === 3, 'fixture did not send all three requests');
+    beginQueueReplay(ui);
+    assert(!requests().length, 'session retried requests while the queue was still synchronizing');
+    ui.socket.close(); ui.advance(1000);
+    ui.event({ type: 'replay_begin' });
+    ui.event({ type: 'session', id: 'initial' });
+    ui.event({ type: 'accepted', request: original[0].get('request') });
+    queueState(ui, [{ id: 'a', revision: '1' }]);
+    assert(!requests().length, 'replay retried requests before delivering the complete snapshot');
+    ui.event({ type: 'replay_end' });
+    ui.event({ type: 'replay_end' });
+    assert(requests().map(frame => frame.toString()).join('\n') === original.slice(1).map(frame => frame.toString()).join('\n'),
+      'completed replay retried confirmed work or changed the retry identity or order');
   });
   await check('the reconnecting host can park prompts, steers and edits as delivery unconfirmed', async ui => {
     await ui.type('Run the tests.'); ui.key('Enter'); await ui.idle();
@@ -1996,6 +3008,22 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(ui.sent() === undefined, 'submission raced completion acceptance');
     ui.reply(ui.queries()[0]); await ui.idle(); assert(ui.sent() === '@lua/X', 'queued editor input was lost or reordered');
   }, { manual: true });
+  for (const [source, action, request] of [
+    ['Enter', 'send', ui => ui.key('Enter')],
+    ['Alt+Enter', 'steer', ui => ui.key('Enter', { altKey: true })],
+    ['form submission', 'send', ui => ui.form()]
+  ]) await check(`${source} during replay cannot send after a pending completion`, async ui => {
+    ui.input('@l'); ui.key('Tab');
+    const completion = ui.queries()[0];
+    assert(completion && ui.prompt.value === '@l' && ui.get('send').disabled, 'fixture did not hold completion during replay');
+    request(ui);
+    ui.event({ type: 'replay_end' });
+    ui.reply(completion); await ui.idle();
+    assert(!ui.sent('send') && !ui.sent('steer') && ui.prompt.value === '@lua/' && !ui.get('send').disabled,
+      'the early request sent or consumed the completed draft');
+    request(ui); await ui.idle();
+    assert(ui.sent(action) === 'lua/' && !ui.prompt.value, 'a fresh request did not send the completed draft');
+  }, { manual: true, replaying: true });
   await check('clicking away cancels pending acceptance', async ui => {
     ui.input('@l'); ui.key('Tab'); ui.prompt.setSelectionRange(0, 0); ui.prompt.fire('click');
     ui.reply(ui.queries()[0]); await ui.idle();
@@ -2070,6 +3098,61 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(ui.prompt.value === '@' && ui.get('completions').hidden && ui.ghost() === 'lua/', 'directory choice retained popup');
     ui.key('Tab'); await ui.idle(); ui.form(); await ui.idle(); assert(ui.sent() === 'lua/', 'plus choice retained trigger');
   }, { images: true });
+  for (const configMode of ['pending', 'failed']) await check(`Session allows images when settings are ${configMode}`, async ui => {
+    const image = await ui.beginUpload('session.jpg', 'image/jpeg', 'paste');
+    await ui.finishUpload(image, '/session.jpg');
+    assert(ui.prompt.value === '/session.jpg', 'the session upload depended on page settings');
+  }, { images: true, configMode, replaying: true });
+  await check('ID-only sessions use the public image settings after the page connects', async ui => {
+    assert(ui.get('connection').textContent === 'Connected', 'page settings blocked the WebSocket');
+    await ui.finishConfig();
+    const image = await ui.beginUpload('configured.jpg', 'image/jpeg', 'paste');
+    await ui.finishUpload(image, '/configured.jpg');
+    ui.prompt.fire('paste', { clipboardData: { files: [{ name: 'large.jpg', size: 4, type: 'image/jpeg' }] } });
+    await ui.idle();
+    assert(ui.socket.sent.filter(frame => frame.get('action') === 'image_begin').length === 1 &&
+      ui.get('toast').textContent.startsWith('Image exceeds') && ui.prompt.value === '/configured.jpg',
+      'the upload did not honor the configured byte limit');
+  }, { configMode: 'pending', config: { images: '1', image_bytes: '3' } });
+  await check('an explicit session image limit overrides the public image settings', async ui => {
+    ui.event({ type: 'session', id: 'initial', image_bytes: '0' });
+    await ui.finishConfig();
+    ui.prompt.fire('paste', { clipboardData: { files: [{ name: 'test.jpg', size: 3, type: 'image/jpeg' }] } });
+    await ui.idle();
+    assert(!ui.socket.sent.some(frame => frame.get('action') === 'image_begin') &&
+      ui.get('toast').textContent === 'This host does not accept images.',
+      'late page settings overrode an explicit disabled session');
+    ui.event({ type: 'session', id: 'initial', image_bytes: '8' });
+    const image = await ui.beginUpload('session.png', 'image/png');
+    await ui.finishUpload(image, '/session.png');
+    assert(ui.prompt.value === '/session.png', 'the page settings overrode a larger session limit');
+  }, { configMode: 'pending', config: { images: '1', image_bytes: '3' } });
+  for (const source of ['picker', 'paste', 'drop']) await check(`${source} can attach an image while replay is still synchronizing`, async ui => {
+    await ui.type('Describe');
+    const image = await ui.beginUpload('review.png', 'image/png', source);
+    assert(!ui.socket.binary.length, 'upload sent binary data before receiving credit');
+    await ui.finishUpload(image, '/review.png');
+    assert(ui.socket.binary.map(bytes => bytes.join(',')).join('|') === '137,80,78,71,13,10,26,10',
+      'replay changed the image bytes or duplicated a chunk');
+    assert(ui.prompt.value === 'Describe /review.png' && ui.get('uploads').hidden && ui.get('toast').hidden,
+      'replay dropped the attachment or left the upload pending');
+    assert(ui.get('send').disabled && ui.get('connection').textContent === 'Synchronizing', 'image upload enabled prompt submission during replay');
+    ui.key('Enter'); await ui.idle();
+    ui.event({ type: 'replay_end' });
+    assert(!ui.sent() && !ui.get('send').disabled, 'replay consumed the draft or kept Send disabled');
+    ui.key('Enter'); await ui.idle();
+    assert(ui.sent() === 'Describe /review.png', 'the completed draft did not submit with its attachment');
+  }, { replaying: true, images: true });
+  await check('an image can be cancelled during replay without changing the draft', async ui => {
+    await ui.type('Keep this');
+    const image = await ui.beginUpload();
+    ui.get('uploads').children[0].children[2].click();
+    const cancel = ui.socket.sent.find(frame => frame.get('action') === 'image_cancel');
+    assert(cancel?.get('id') === image.id, 'replay blocked the image cancellation frame');
+    ui.event({ type: 'image_done', id: image.id, path: '/late.jpg' }); await ui.idle();
+    assert(ui.prompt.value === 'Keep this' && ui.get('uploads').hidden && !ui.socket.binary.length,
+      'a cancelled upload changed the draft or sent binary data');
+  }, { replaying: true, images: true });
   await check('same-position marker removal does not cancel an image upload', async ui => {
     ui.get('image-input').files = [{ name: 'test.jpg', size: 3, slice: () => ({ arrayBuffer: async () => new Uint8Array([255,216,255]).buffer }) }];
     ui.get('image-input').fire('change'); await ui.idle();

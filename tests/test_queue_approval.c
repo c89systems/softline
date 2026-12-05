@@ -594,6 +594,10 @@ static int edit_case(enum edit_kind kind, int native) {
       kind != NORMAL_REQUEUE && kind != NORMAL_EMPTY && kind != AUTO_IDLE &&
       kind != AUTO_DRAFT && kind != AUTO_PASTE && kind != AUTO_SEARCH)
     CHECK(strstr(bytes, "H editing: approval required") != NULL);
+  if (kind == STEER)
+    CHECK(strstr(bytes, "Alt-N discard / Alt-RET send") != NULL);
+  if (kind == NORMAL_EDIT)
+    CHECK(strstr(bytes, "Alt-N discard") && !strstr(bytes, "Alt-RET send"));
   close(slave);
   close(state.master);
   close(state.wake[0]);

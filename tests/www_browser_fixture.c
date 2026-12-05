@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "www_mock.h"
+
+#include "softline_demo_assets.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +14,7 @@ static void stop(int signum) {
 int main(int argc, char **argv) {
   sl_www_config_t config;
   const char *animations = getenv("SOFTLINE_WEB_ANIMATIONS");
-  sl_www_asset_t asset;
+  sl_www_asset_t assets[1 + sizeof(demo_assets) / sizeof(demo_assets[0])];
   demo_www_t *www;
   FILE *file;
   unsigned char *bytes;
@@ -26,7 +28,7 @@ int main(int argc, char **argv) {
   if (!file)
     return 1;
   if (fseek(file, 0, SEEK_END) || (length = ftell(file)) < 0 ||
-      length > 65536 || fseek(file, 0, SEEK_SET)) {
+      length > 128 * 1024 || fseek(file, 0, SEEK_SET)) {
     fclose(file);
     return 1;
   }
@@ -40,12 +42,13 @@ int main(int argc, char **argv) {
   sl_www_config_init(&config);
   config.enabled = 1;
   config.animations = animations && !strcmp(animations, "1");
-  asset.path = "/browser-check.html";
-  asset.content_type = "text/html; charset=utf-8";
-  asset.data = bytes;
-  asset.length = (size_t)length;
-  config.assets = &asset;
-  config.asset_count = 1;
+  assets[0].path = "/browser-check.html";
+  assets[0].content_type = "text/html; charset=utf-8";
+  assets[0].data = bytes;
+  assets[0].length = (size_t)length;
+  memcpy(assets + 1, demo_assets, sizeof(demo_assets));
+  config.assets = assets;
+  config.asset_count = sizeof(assets) / sizeof(assets[0]);
   www = demo_www_open(&config, 8082, NULL);
   if (!www) {
     perror("browser check listener");

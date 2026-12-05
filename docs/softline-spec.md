@@ -10,8 +10,11 @@ for build and example commands.
 
 The built-in editing keys are:
 
-- `Enter` submits the current buffer. By default submissions remove Unicode
-  whitespace from both ends and preserve interior bytes. This applies to
+- `Enter` submits the current buffer. By default submissions remove characters
+  with Unicode's `White_Space` property from both ends and preserve interior
+  bytes. This includes ASCII spaces, tabs and line breaks, no-break spaces,
+  and ideographic spaces. U+200B ZERO WIDTH SPACE and U+FEFF remain in the text.
+  This applies to
   redirected input, queued/steered drafts, and host `sl_submit()` calls.
   Whitespace-only submissions follow the empty-draft rules for the action.
   Set `disable_prompt_trim` or call `sl_set_prompt_trim()` to preserve edges.
@@ -159,7 +162,14 @@ reader, so queueing does not alter it. Tab moves a nonempty active editor into
 the queue and clears the editor; Tab on an ordinary empty editor does nothing.
 Submitting or requeueing an empty queued edit deletes that entry. Alt-E
 removes the most recent queue entry and restores it to the active editor for
-editing.
+editing. In the queued-turns profile, Enter saves the edit with its existing
+delivery intent and stop state. Alt-Enter saves it as a steer and releases that
+entry's stop. When idle, an eligible entry is delivered immediately. Otherwise
+it waits for execution readiness and any required approval. In the default
+profile, with no queue policy, ordinary Enter submits eligible
+recalled edits directly from `readline()` and manual `next_prompt()`. Automatic
+`next_prompt()` dispatches ordinary edits in queue order and returns eligible
+steer edits directly.
 
 `next_prompt()` is the dispatch boundary. With automatic delivery it removes
 the oldest ordinary queued entry before opening the editor and reports
@@ -192,8 +202,8 @@ hold and return the ID. `sl_prompt_queue_info()` / Lua `queue_info()` expose
 `id`, `mode`, `held`, `policy`, `stopped`, and `eligible`. Held entries appear in the approval panel/count;
 ordinary Q/S previews remain visible and use their own preview limit.
 
-Automatic delivery skips held entries while preserving FIFO order among
-eligible ordinary entries. Held entries cannot be taken or promoted. The host
+Automatic delivery preserves FIFO order among eligible ordinary entries. An
+approval hold blocks delivery, including an explicit promoted take. The host
 calls `sl_prompt_queue_approve()` or `sl_prompt_queue_reject()` by ID (Lua:
 `queue_approve` / `queue_reject`); approval releases only the hold and respects
 busy, manual delivery and steering. Approval decisions are FIFO by arrival,
@@ -211,7 +221,8 @@ edited entry, including approvals, without delivering it. Cancellation, EOF or
 read failure restores the original entry, discarding edits. The host may approve or
 reject an active edit by ID; rejection clears its draft. Clearing the queue preserves an active
 edit; disabling it during an edit fails. Every queued edit shows its Q/S/H origin
-and `Alt-N discard`. Alt-N (or Alt-Shift-N) discards that edited entry immediately
+and `Alt-N discard`. The edit also shows `Alt-RET send` when Alt-Return is bound
+to promotion. Alt-N (or Alt-Shift-N) discards that edited entry immediately
 without submitting it. Ctrl-_ can recover the discarded text and cursor as a
 fresh ordinary draft, never the removed identity, hold or earlier edit journal.
 This text-only recovery applies to keyboard discard; host rejection and empty
@@ -278,19 +289,20 @@ Only presentation is truncated: editing and delivery retain
 the full original text. Page Up/Down keep their ordinary binding behavior.
 
 `sl_last_prompt_id()` / Lua `last_prompt_id()` reports the ID delivered by the
-last read/take, including directly submitted queued edits. Ordinary direct
+last read/take, including promoted queued edits. Ordinary direct
 input and unsuccessful reads/takes report zero. Lua `next_prompt()` returns
 `line, source, id`, and `queue_take()` returns `text, id`.
 
 `sl_set_prompt_queue_policy()` (Lua `set_queue_policy`) installs an optional,
-short owner-thread classifier for deliberate interactive submission. It only
-inspects state and returns boolean `enqueue`, `independent` and `executable`
-fields. Passive enqueue never calls it. Opted-in submissions enter the visible
-native queue even while idle; callback failures and full queues preserve the
-draft. Pending keys, paste and history selection precede automatic delivery, so
+short owner-thread classifier for deliberate interactive submission and queue
+replacement. It only inspects state and returns boolean `enqueue`, `independent`
+and `executable` fields. Passive enqueue never calls it. Opted-in submissions
+enter the visible native queue even while idle. Callback failures and full
+queues preserve the draft. Pending keys, paste and history selection precede automatic delivery, so
 same-burst Alt-E can edit the admitted entry before it runs. Editing preserves
-its identity, reserved position, approval and stop state; history appends only
-once at admission. Non-TTY input remains unchanged.
+its identity, reserved position and approval; history appends only
+once at admission. A rejected replacement leaves the original entry intact.
+Non-TTY input remains unchanged.
 
 `sl_prompt_queue_set_executable()` (Lua `queue_set_executable`) updates execution
 readiness by identity, including an active edit. This is independent of approval
@@ -305,14 +317,22 @@ hold ordinary user input;
 independent feed-local queries may pass blocked work without modifying it or
 changing FIFO approval decisions. No command names are built into Softline.
 
-Cancellation marks retained entries as stopped. Fresh managed submissions can
-execute without releasing that backlog, while passive enqueues and edits retain
-the stop. Explicit Alt-Enter promotion resumes only that entry, with draft and
-empty-editor promotion both retaining execution holds. `sl_get_prompt_queue_stopped()`
-(Lua `queue_stopped`) inspects the backlog stop; `sl_prompt_queue_resume()`
-(Lua `queue_resume`) explicitly resumes it while preserving manual mode, active
-edits, approval and execution holds. An automatic delivery setter never clears
-the stop. Ordinary profiles retain their existing direct-submission behavior.
+Cancellation marks retained entries as stopped. Fresh submissions admitted
+during a turn and fresh policy-managed submissions can run while the old backlog
+stays paused. A fresh direct submission resumes the backlog. Passive enqueues
+and Enter on a queued edit preserve the pause. Alt-Enter on a queued edit releases
+that entry's stop. With an empty editor, Alt-Enter can set the newest entry to
+steering while busy. An idle empty-editor promotion returned directly by an
+editor without a queue policy also resumes the backlog.
+
+Hosts can call `sl_prompt_queue_promote()` to set one entry to steering and
+release its stop. `sl_prompt_queue_take_promoted()` takes one eligible entry
+even if stopped. Both preserve approval and execution holds, and delivery
+respects queue order. `sl_prompt_queue_promotion_ready()` reports whether a
+promoted take would succeed at this point on the owner thread. The query leaves
+the entry and last prompt ID intact. `sl_get_prompt_queue_stopped()` inspects
+the backlog stop. `sl_prompt_queue_resume()` explicitly resumes the backlog
+while preserving manual delivery, edits, approval and execution holds.
 
 ## History storage and recording
 

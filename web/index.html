@@ -36,27 +36,36 @@
   <div id="workspace">
   <div id="conversation-pane">
   <div id="chat-slot">
-  <main id="chat">
+  <main id="chat" class="welcome-state">
+    <script async src="./startup-layout.js"></script>
     <div id="scroll-frame">
       <div id="scroll" tabindex="0" aria-label="Conversation">
         <div id="messages" role="log" aria-label="Messages" aria-live="off"></div>
       </div>
+      <button id="latest" class="icon-button" aria-label="Jump to latest" title="Jump to latest" hidden inert><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></button>
     </div>
     <section id="welcome"><div id="banner"></div><div id="welcome-text"></div></section>
     <div id="composer-area">
-      <button id="latest" class="icon-button" aria-label="Jump to latest" title="Jump to latest" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></button>
-      <section id="requests" aria-label="Pending requests" hidden>
-        <div id="request-list" aria-live="polite"></div>
-        <div id="request-form" role="region" hidden>
-          <div id="request-message" class="body" tabindex="0"></div>
-          <div id="request-fields"></div>
-          <p id="request-error" role="status"></p>
-          <div class="request-footer">
-            <button id="request-back" type="button">Back to chat</button>
-            <div id="request-actions"></div>
-          </div>
+      <div id="requests-area">
+        <div class="request-clip">
+          <section id="requests" aria-label="Pending requests" hidden>
+            <div id="request-list" aria-live="polite"></div>
+            <div id="request-details">
+              <div class="request-clip">
+                <div id="request-form" role="region" hidden inert>
+                  <div id="request-message" class="body" tabindex="0"></div>
+                  <div id="request-fields"></div>
+                  <p id="request-error" role="status"></p>
+                  <div class="request-footer">
+                    <button id="request-back" type="button">Back to chat</button>
+                    <div id="request-actions"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
         </div>
-      </section>
+      </div>
       <div id="queue" role="region" aria-label="Prompt queue" tabindex="0" hidden></div>
       <div id="activity" role="status"></div>
       <form id="composer" autocomplete="off">
@@ -68,10 +77,11 @@
             <pre id="prompt-projection" aria-hidden="true" hidden><span id="projection-before"></span><span id="simulation-caret"></span><span id="completion-ghost"></span><span id="projection-after"></span></pre>
             <textarea id="prompt" rows="1" placeholder="Ask softline" aria-label="Message" aria-description="Press Escape outside other text fields or dialogs to focus the prompt." aria-keyshortcuts="Escape" aria-autocomplete="inline" spellcheck="false"></textarea>
           </div>
-          <button id="send" type="submit" aria-label="Send message" title="Send (Enter)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+          <button id="stop-response" class="icon-button" type="button" aria-label="Stop response" title="Stop response" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1"/></svg></button>
+          <button id="send" type="submit" aria-label="Send message" title="Send (Enter)" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
         </div>
       </form>
-      <div class="composer-hint"><span>Enter to send · Shift+Enter for a new line · Alt+Enter to steer</span></div>
+      <div class="composer-hint" id="composer-hint" role="status">Connecting…</div>
     </div>
   </main>
   </div>
@@ -94,9 +104,9 @@
     <form id="queue-edit-form">
       <h2 id="queue-editor-title">Edit queued message</h2>
       <textarea id="queue-edit-text" aria-label="Queued message" rows="6" spellcheck="false" required></textarea>
-      <p class="composer-hint">Enter to save · Shift+Enter for a new line</p>
+      <p class="composer-hint">Enter to save<span id="queue-edit-send-hint" hidden> · Alt+Enter to send</span> · Shift+Enter for a new line</p>
       <p id="queue-edit-error" role="status"></p>
-      <div class="queue-edit-tools"><button id="queue-edit-cancel" type="button">Cancel</button><button id="queue-edit-save" type="submit">Save</button></div>
+      <div class="queue-edit-tools"><button id="queue-edit-cancel" type="button">Cancel</button><button id="queue-edit-save" type="submit">Save</button><button id="queue-edit-send" type="button" hidden>Send</button></div>
     </form>
   </dialog>
   <div id="toast" role="status" hidden></div>

@@ -68,6 +68,9 @@ local prompt_methods = {
   "queue_append",
   "queue_replace",
   "queue_take",
+  "queue_take_promoted",
+  "queue_promote",
+  "queue_promotion_ready",
   "queue_mode",
   "queue_info",
   "queue_draft_info",
@@ -368,6 +371,21 @@ assert(not status:queue_reject(held))
 assert(not status:queue_approve(0))
 assert(not status:queue_reject(-1))
 assert(not status:queue_info(0))
+local paused = assert(status:queue_append("paused"))
+local resumed = assert(status:queue_append("resume one"))
+assert(status:queue_stop())
+assert(status:queue_promotion_ready(1) and status:queue_info(1).stopped)
+assert(status:queue_promote(2))
+assert(status:queue_info(1).stopped and not status:queue_info(2).stopped)
+delivered, delivered_id = status:queue_take(2)
+assert_eq(delivered, "resume one", "promoted queue text")
+assert_eq(delivered_id, resumed, "promoted queue identity")
+assert(status:queue_promotion_ready(1))
+assert_eq(status:last_prompt_id(), resumed, "readiness did not change last prompt")
+delivered, delivered_id = status:queue_take_promoted(1)
+assert_eq(delivered, "paused", "stopped queue text")
+assert_eq(delivered_id, paused, "stopped queue identity")
+assert(status:queue_resume())
 assert(not status:queue_info(999))
 assert_eq(status:queue_draft_info(), nil, "ordinary draft has no queued origin")
 local rejected = assert(status:queue_append("reject me", true))

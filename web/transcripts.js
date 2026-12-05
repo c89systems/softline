@@ -1,4 +1,3 @@
-import { Terminal } from './xterm.js';
 import { PaneDivider } from './pane-divider.js';
 
 const maxChunk = 16 * 1024;
@@ -89,9 +88,13 @@ function attachScrollback(terminal, screen) {
 }
 
 export class Transcripts {
-  constructor(document, window) {
+  constructor(document, window, { Terminal, requestReplay, loadRenderer = path => import(path) } = {}) {
     this.document = document;
     this.window = window;
+    this.Terminal = Terminal;
+    this.requestReplay = requestReplay;
+    this.loadRenderer = loadRenderer;
+    this.rendererRetries = 0;
     this.toggle = document.getElementById('transcript-toggle');
     this.panel = document.getElementById('transcripts');
     this.workspace = document.getElementById('workspace');
@@ -263,17 +266,66 @@ export class Transcripts {
     event.stopPropagation();
   }
 
-  createTerminal(view) {
-    view.pending = 0;
+  retryRenderer() {
+    if (!this.rendererError) return;
+    this.rendererError = null;
+    this.renderer = null;
+    ++this.rendererRetries;
+    if (this.views.size) this.startRendererLoad();
+  }
+
+  resetTerminal(id, view) {
+    view.terminal?.dispose();
+    view.terminal = null;
     view.scrollback = null;
+    view.pending = 0;
+    view.loading = { rows: view.rows, cols: view.cols, writes: [] };
+    if (this.Terminal) {
+      this.mountTerminal(id, view);
+      return;
+    }
+    view.stage.textContent = this.rendererError || 'Loading transcript…';
+    this.startRendererLoad();
+  }
+
+  startRendererLoad() {
+    if (this.renderer) return;
+    // A fresh URL avoids reusing the failed module entry in this document.
+    const path = this.rendererRetries ? `./xterm.js?retry=${this.rendererRetries}` : './xterm.js';
+    this.renderer = this.loadRenderer(path).then(({ Terminal }) => {
+      this.Terminal = Terminal;
+      let replay = false;
+      for (const [id, view] of this.views) {
+        if (!view.loading) continue;
+        if (view.loading.writes) this.mountTerminal(id, view);
+        else {
+          this.remove(id);
+          replay = true;
+        }
+      }
+      if (replay) this.requestReplay();
+    }, () => {
+      this.rendererError = 'Could not load the transcript renderer.';
+      for (const view of this.views.values()) {
+        if (view.loading) view.stage.textContent = this.rendererError;
+      }
+    });
+  }
+
+  mountTerminal(id, view) {
+    const { rows, cols, writes } = view.loading;
+    view.loading = null;
+    view.pending = 0;
     view.stage.replaceChildren();
-    view.terminal = new Terminal({
-      rows: view.rows, cols: view.cols, disableStdin: true, scrollback: 2000,
+    view.terminal = new this.Terminal({
+      rows, cols, disableStdin: true, scrollback: 2000,
       fontFamily: '"JetBrains Mono", monospace', fontSize: 13, theme: this.colors()
     });
     // Screen-local operations are handled by xterm. Ignore links and clipboard
     // commands from the producer. There is no onData/onBinary transport.
     for (const code of [8, 52]) view.terminal.parser.registerOscHandler(code, () => true);
+    for (const { bytes, parsed } of writes) this.enqueue(view, bytes, parsed);
+    if (this.active === id) this.show(id);
   }
 
   remove(id) {
@@ -293,16 +345,26 @@ export class Transcripts {
 
   enqueue(view, bytes, parsed) {
     const terminal = view.terminal;
-    if (!terminal) return;
+    if (!terminal && !view.loading?.writes) return;
     const weight = Math.max(64, bytes.length);
     if (view.pending + weight > maxPending) {
-      terminal.dispose();
-      view.terminal = null;
-      view.scrollback = null;
-      view.stage.textContent = 'Transcript fell behind. Waiting for the host to reset it.';
+      view.pending = 0;
+      if (view.loading) {
+        // Discard the partial stream and request a replacement after import.
+        view.loading.writes = null;
+      } else {
+        terminal.dispose();
+        view.terminal = null;
+        view.scrollback = null;
+        view.stage.textContent = 'Transcript fell behind. Waiting for the host to reset it.';
+      }
       return;
     }
     view.pending += weight;
+    if (view.loading) {
+      view.loading.writes.push({ bytes, parsed });
+      return;
+    }
     terminal.write(bytes, () => {
       if (terminal !== view.terminal) return;
       view.pending -= weight;
@@ -311,7 +373,7 @@ export class Transcripts {
   }
 
   write(view, event) {
-    if (!view.terminal) return;
+    if (!view.terminal && !view.loading?.writes) return;
     const vt = event.encoding === 'base64';
     let bytes;
     if (vt) {
@@ -353,10 +415,10 @@ export class Transcripts {
       tab.addEventListener('click', () => this.show(id));
       tab.addEventListener('keydown', event => this.tabKey(event, id));
       const entry = { ...geometry, stage, tab };
-      this.createTerminal(entry);
       this.screen.append(stage);
       this.tabs.append(tab);
       this.views.set(id, entry);
+      this.resetTerminal(id, entry);
       this.toggle.hidden = false;
     } else if (view) {
       switch (event.type) {
@@ -370,11 +432,7 @@ export class Transcripts {
           this.enqueue(view, '', terminal => terminal.resize(geometry.cols, geometry.rows));
           break;
         }
-        case 'transcript_reset':
-          view.terminal?.dispose();
-          this.createTerminal(view);
-          if (this.active === id) this.show(id);
-          break;
+        case 'transcript_reset': this.resetTerminal(id, view); break;
         case 'transcript_remove': this.remove(id); break;
       }
     }

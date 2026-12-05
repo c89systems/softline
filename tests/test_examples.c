@@ -944,7 +944,8 @@ static void test_chat_cancel(const char *path) {
   int fd;
   pid_t pid;
   struct terminal t;
-  TEST("chat cancel holds queue until manual promotion");
+  char empty_prompt[MAX_COLS + 1];
+  TEST("chat cancel keeps Enter edits paused and Alt-Enter sends them");
   pid = spawn(path, &fd, 80, 14);
   ASSERT_TRUE(pid > 0, "spawn failed");
   term_init(&t, fd, 80, 14);
@@ -960,8 +961,8 @@ static void test_chat_cancel(const char *path) {
     term_dump(&t);
     FAIL("operation missing");
   }
-  ASSERT_TRUE(write(fd, "queued\r", 7) == 7, "enqueue failed");
-  if (wait_screen(&t, "Q 1. queued", 3000) != 0) {
+  ASSERT_TRUE(write(fd, "older\rqueued\r", 13) == 13, "enqueue failed");
+  if (wait_screen(&t, "Q 2. queued", 3000) != 0) {
     int status = 0;
     pid_t waited = waitpid(pid, &status, WNOHANG);
     fprintf(stderr, "cancel chat child wait=%ld status=%d\n", (long)waited,
@@ -975,19 +976,42 @@ static void test_chat_cancel(const char *path) {
               "operation not cancelled");
   ASSERT_TRUE(term_row_of(&t, "Reasoning...") < 0,
               "status message was not cleared after cancellation");
-  if (wait_screen(&t, "Q 1. queued", 3000) != 0) {
+  if (wait_screen(&t, "Q 2. queued", 3000) != 0) {
     term_dump(&t);
     FAIL("cancel unexpectedly dequeued turn");
   }
+  ASSERT_TRUE(write(fd, "\033e-edited", 9) == 9, "queued edit failed");
+  ASSERT_TRUE(wait_screen(&t, "Alt-N discard / Alt-RET send", 3000) == 0 &&
+                  wait_screen(&t, "> queued-edited", 3000) == 0,
+              "queued edit or its controls were missing");
+  memset(empty_prompt, ' ', (size_t)t.cols);
+  empty_prompt[0] = '>';
+  empty_prompt[t.cols] = '\0';
+  ASSERT_TRUE(write(fd, "\r", 1) == 1, "save failed");
+  ASSERT_TRUE(wait_screen(&t, empty_prompt, 3000) == 0 &&
+                  wait_screen(&t, "Q 2. queued-edited", 3000) == 0,
+              "saving the edit did not keep the prompt queued");
+  ASSERT_TRUE(!term_contains(&t, "> queued-edited"),
+              "saving the edit sent the paused prompt");
   ASSERT_TRUE(write(fd, "\033\r", 2) == 2, "promotion failed");
-  ASSERT_TRUE(wait_screen(&t, "> queued", 3000) == 0,
-              "manual promotion missing");
+  ASSERT_TRUE(wait_screen(&t, "> queued-edited", 3000) == 0,
+              "manual promotion did not send the saved edit");
   ASSERT_TRUE(wait_screen(&t, "A longer answer", 3000) == 0,
               "promoted operation did not start");
   {
     size_t mark = t.raw_len;
     ASSERT_TRUE(wait_raw_since(&t, mark, "\033[32m+ ", 6000) == 0,
                 "promoted operation did not finish");
+  }
+  ASSERT_TRUE(term_contains(&t, "Q 1. older") && !term_contains(&t, "> older"),
+              "promotion released another paused prompt");
+  {
+    size_t mark = t.raw_len;
+    ASSERT_TRUE(write(fd, "\033e-edited\033\r", 11) == 11,
+                "Alt+Enter in the queued edit failed");
+    ASSERT_TRUE(wait_screen(&t, "> older-edited", 3000) == 0 &&
+                    wait_raw_since(&t, mark, "\033[32m+ ", 6000) == 0,
+                "Alt+Enter did not start and finish the edited turn");
   }
   ASSERT_TRUE(write(fd, "/quit\r", 6) == 6, "quit failed");
   ASSERT_TRUE(finish(pid, fd) == 0, "child failed");

@@ -139,7 +139,7 @@ int main(void) {
     h.web = sl_www_create(&config);
     CHECK(h.web && sl_www_asset(h.web, "/banner.svg", &asset) == SL_OK &&
           asset.length == 6);
-    CHECK(sl_www_asset(h.web, "/assets/vectis-logo.svg", &asset) ==
+    CHECK(sl_www_asset(h.web, "/assets/c89-cube/index.html", &asset) ==
           SL_ERROR_INVALID);
     CHECK(sl_www_asset(h.web, "/config.json", &asset) == SL_OK &&
           write_frame(&h, asset.data, asset.length) == SL_OK &&

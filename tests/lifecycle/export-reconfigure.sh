@@ -26,6 +26,7 @@ exec "$@"
 SH
 chmod +x "$work/launcher"
 export COMPILER_CALLS="$work/calls"
+export SL_VERSION_OVERRIDE=0.0.0
 build="$work/source/build"
 args=(-S "$work/source" -B "$build" -G Ninja "-DSL_TARGET_ID=$target"
   "-DCMAKE_C_COMPILER=$compiler" "-DCMAKE_LINKER=$linker" "-DCMAKE_TOOLCHAIN_FILE=$toolchain"
@@ -35,6 +36,11 @@ args=(-S "$work/source" -B "$build" -G Ninja "-DSL_TARGET_ID=$target"
   "-DCMAKE_C_LINKER_LAUNCHER=$work/launcher")
 printf 'set(SOFTLINE_ABI_VERSION "%s" CACHE STRING "stale ABI")\n' "$stale_abi" > "$work/stale-abi.cmake"
 "$cmake" -C "$work/stale-abi.cmake" "${args[@]}"
+# Model the library and alias left in an untagged build by the old ABI.
+printf 'int softline_old_abi_fixture(void) { return 0; }\n' > "$work/old.c"
+"$compiler" -shared -fPIC -nostdlib "-Wl,-soname,libsoftline.so.$stale_abi" \
+  -o "$build/libsoftline.so.0.0.0" "$work/old.c"
+ln -s libsoftline.so.0.0.0 "$build/libsoftline.so.$stale_abi"
 "$cmake" --build "$build" --parallel 4
 symbol=sl_output_stream_write_quoted_prompt
 map="$build/softline.exports.map"
@@ -50,10 +56,15 @@ if grep -q '^SOFTLINE_ABI_VERSION:' "$build/CMakeCache.txt"; then
   echo 'ERROR: shared-library ABI must not remain a cache option' >&2
   exit 1
 fi
+old_soname=$("$readelf" -d "$build/libsoftline.so.$stale_abi" | sed -n '/(SONAME)/s/.*\[\([^]]*\)\].*/\1/p')
+[[ "$old_soname" == "libsoftline.so.$stale_abi" ]] || {
+  echo "ERROR: ABI $stale_abi alias resolves to '$old_soname' after rebuild" >&2
+  exit 1
+}
 "$cmake" --install "$build" --prefix "$work/install"
 [[ -f "$work/install/share/doc/softline/docs/softline-spec.md" &&
    -f "$work/install/share/doc/softline/lua/README.md" ]]
-[[ -L "$work/install/lib/libsoftline.so.$abi" &&
+[[ -f "$work/install/lib/libsoftline.so.$abi" &&
    ! -e "$work/install/lib/libsoftline.so.$stale_abi" ]]
 grep -Fq "\"abi_version\": \"$abi\"" "$work/install/share/softline/package-metadata.json"
 : > "$COMPILER_CALLS"

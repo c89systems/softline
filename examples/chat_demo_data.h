@@ -1,8 +1,21 @@
 #ifndef SOFTLINE_CHAT_DEMO_DATA_H
 #define SOFTLINE_CHAT_DEMO_DATA_H
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DEMO_GENERATION_CAPACITY 64
+static void demo_generation(char out[DEMO_GENERATION_CAPACITY],
+                            unsigned int turn) {
+  struct timespec now = {0, 0};
+  (void)clock_gettime(CLOCK_MONOTONIC, &now);
+  (void)snprintf(out, DEMO_GENERATION_CAPACITY, "%lu-%lu-%09lu-%u",
+                 (unsigned long)getpid(), (unsigned long)now.tv_sec,
+                 (unsigned long)now.tv_nsec, turn);
+}
 
 #define DEMO_STREAM_DEFAULT_DELAY_US 20000u
 #define DEMO_STREAM_LLM_BYTES 4
@@ -47,10 +60,6 @@ static const char *const approval_details[] = {
     "11. Retain holds after editing.\n"
     "12. Report verification evidence.\n"
     "End of verification plan."};
-static int is_shell_command(const char *line) {
-  return strcmp(line, "!sh") == 0 || strcmp(line, "/shell") == 0;
-}
-
 static int command_named(const char *line, const char *name) {
   size_t length = strlen(name);
   return !strncmp(line, name, length) &&

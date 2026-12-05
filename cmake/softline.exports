@@ -76,6 +76,9 @@ sl_prompt_queue_insert
 sl_prompt_queue_peek
 sl_prompt_queue_replace
 sl_prompt_queue_take
+sl_prompt_queue_take_promoted
+sl_prompt_queue_promote
+sl_prompt_queue_promotion_ready
 sl_prompt_queue_get_mode
 sl_prompt_queue_set_mode
 sl_readline

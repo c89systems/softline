@@ -177,7 +177,7 @@ static void backend_config(lua_State *L, softline_lua_handle_t *handle,
   config->queue_backend_context = handle;
 }
 
-/** Lua editor:queue_backend_request(request): return request_id or nil, status.
+/* Lua editor:queue_backend_request(request): return request_id or nil, status.
  * The bridge receives a copied Lua table; true means handoff, not acceptance.
  * Typed BEGIN_EDIT retires on acceptance without requiring native readline;
  * END_EDIT/ABORT_EDIT still require the owned hold in the ordered mirror. */
@@ -208,7 +208,7 @@ static int softline_lua_queue_backend_request(lua_State *L) {
   lua_pushinteger(L, (lua_Integer)id);
   return 1;
 }
-/** Lua editor:queue_backend_result(result): apply a deferred acknowledgement on
+/* Lua editor:queue_backend_result(result): apply a deferred acknowledgement on
  * the owner coroutine. Never calls the outbound bridge or recreates an item.
  * Native dispatch later reconciles a missing hold before opening the editor and
  * keeps a newer ordinary draft editable while the recovered hold waits. */
@@ -266,7 +266,7 @@ static void backend_push_entry(lua_State *L, const sl_queue_entry_t *entry) {
   backend_put_boolean(L, "stopped", entry->stopped);
   backend_put_boolean(L, "action", entry->action);
 }
-/** Lua editor:queue_backend_update(change): copy one ordered snapshot/delta.
+/* Lua editor:queue_backend_update(change): copy one ordered snapshot/delta.
  * Lua entry/index arguments are one-based. Disconnect preserves accepted view
  * and draft while marking outstanding mutation outcomes unknown. Reconnect
  * supplies a snapshot and resolves original IDs; it never reoffers work. */

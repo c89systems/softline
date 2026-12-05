@@ -1,6 +1,9 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "chat_forms.h"
 #include "queue_demo_wire.h"
@@ -37,7 +40,7 @@
 typedef struct {
   demo_web_chat_t *web;
   sl_t *sl;
-  int submissions;
+  int submissions, paused_fixture, promotion_requests;
   struct rlimit file_limit;
   char *large;
   unsigned int large_revision;
@@ -63,11 +66,14 @@ static void snapshot(void *context, demo_web_chat_t *web) {
           sl_prompt_queue_peek(app->sl, index, &text) == SL_OK) {
         (void)snprintf(id, sizeof(id), "%lu", info.id);
         demo_web_queue_entry(web, id, "", text,
-                             info.mode == SL_PROMPT_QUEUE_MODE_STEER,
-                             info.held);
+                             info.mode == SL_PROMPT_QUEUE_MODE_STEER, info.held,
+                             info.stopped);
         sl_free_string(app->sl, text);
       }
     }
+    if (app->paused_fixture)
+      demo_web_queue_entry(web, "paused-fixture", "v1", "Paused prompt", 0, 0,
+                           1);
     demo_web_queue_end(web);
     return;
   }
@@ -76,7 +82,7 @@ static void snapshot(void *context, demo_web_chat_t *web) {
   for (i = 0; i < 64; ++i) {
     char id[32];
     (void)snprintf(id, sizeof(id), "large-item-%u", i);
-    demo_web_queue_entry(web, id, revision, app->large, 0, 0);
+    demo_web_queue_entry(web, id, revision, app->large, 0, 0, 0);
   }
   demo_web_queue_end(web);
 }
@@ -107,11 +113,28 @@ static int submit(void *context, const char *text, int steer,
   }
 }
 static int control(void *context, const char *action, const char *id,
-                   const char *revision) {
+                   const char *revision, sl_queue_request_id_t *out) {
   app_t *app = context;
   sl_queue_result_t result;
-  (void)id;
-  (void)revision;
+  if (!strcmp(action, "paused-fixture")) {
+    app->paused_fixture = 1;
+    return SL_OK;
+  }
+  if (!strcmp(action, "promote") && !strcmp(id, "paused-fixture") &&
+      !strcmp(revision, "v1") && out) {
+    ++app->promotion_requests;
+    *out = 78;
+    return SL_OK;
+  }
+  if (!strcmp(action, "reject-promotion") && app->promotion_requests == 1) {
+    memset(&result, 0, sizeof(result));
+    result.request_id = 78;
+    result.status = SL_QUEUE_REJECTED;
+    result.reason = "Queue revision changed at owner.";
+    app->paused_fixture = 0;
+    demo_web_result(app->web, &result);
+    return SL_OK;
+  }
   if (!strcmp(action, "trim-off") || !strcmp(action, "trim-on"))
     return sl_set_prompt_trim(app->sl, !strcmp(action, "trim-on"));
   if (!strcmp(action, "terminal-policy-on") ||
@@ -156,7 +179,7 @@ static int control(void *context, const char *action, const char *id,
   if (!strcmp(action, "queue-history")) {
     demo_web_queue_begin(app->web);
     demo_web_queue_entry(app->web, "obsolete-approval", "old", "old approval",
-                         0, 1);
+                         0, 1, 0);
     demo_web_queue_end(app->web);
     demo_web_queue_begin(app->web);
     demo_web_queue_end(app->web);
@@ -185,7 +208,8 @@ static int control(void *context, const char *action, const char *id,
 }
 static int edit(void *context, const char *id, const char *revision,
                 const char *text, const char *token,
-                sl_prompt_queue_mode_t mode, sl_queue_request_id_t *out) {
+                sl_prompt_queue_mode_t mode, int promote,
+                sl_queue_request_id_t *out) {
   app_t *app = context;
   size_t index;
   (void)revision;
@@ -200,8 +224,12 @@ static int edit(void *context, const char *id, const char *revision,
     if (sl_prompt_queue_info(app->sl, index, &info) != SL_OK)
       return SL_ERROR;
     snprintf(current, sizeof(current), "%lu", info.id);
-    if (!strcmp(current, id))
-      return sl_prompt_queue_replace(app->sl, index, text);
+    if (!strcmp(current, id)) {
+      int result = sl_prompt_queue_replace(app->sl, index, text);
+      return result == SL_OK && promote
+                 ? sl_prompt_queue_promote(app->sl, index)
+                 : result;
+    }
   }
   return SL_ERROR_CONFLICT;
 }
@@ -514,6 +542,19 @@ static int until(int fd, char *data, size_t cap, const char *needle) {
   }
   return -1;
 }
+static int empty_replay(int fd, char *data, size_t cap) {
+  int i, opcode;
+  for (i = 0; i < 200; ++i) {
+    if (ws_read(fd, data, cap, &opcode) < 0 ||
+        strstr(data, "\"type\":\"begin\"") ||
+        strstr(data, "\"type\":\"form_begin\"") ||
+        strstr(data, "\"type\":\"queue_item\""))
+      return -1;
+    if (opcode == 1 && strstr(data, "\"type\":\"replay_end\""))
+      return 0;
+  }
+  return -1;
+}
 static int terminal_until(const char *needle) {
   char data[4096];
   double deadline = read_clock_ms() + read_timeout_ms;
@@ -713,14 +754,14 @@ static int edit_turns(int fd, unsigned short port, char *data, size_t cap,
                     "text=blocking+turn") ||
         until(fd, data, cap, "\"request\":\"blocking\""))
       return -1;
-    if (ws_text(fd, "action=steer&view=edits&request=queued&request_seq=2&text="
+    if (ws_text(fd, "action=send&view=edits&request=queued&request_seq=2&text="
                     "editable+queued+text"))
       return -1;
   }
   if (queued_text(fd, data, cap,
                   fixture ? "first approval" : "editable queued text", id,
                   revision, &held, &steer, fixture ? NULL : "queued") ||
-      held != fixture || !steer)
+      held != fixture || steer != fixture)
     return -1;
   if (fixture && (ws_text(fd, "action=consume-front&request=moved") ||
                   until(fd, data, cap, "\"request\":\"moved\"")))
@@ -781,7 +822,118 @@ static int edit_turns(int fd, unsigned short port, char *data, size_t cap,
         !strstr(data, "\"type\":\"error\""))
       return -1;
   }
+  snprintf(request, sizeof(request),
+           "action=edit&view=edits&request=send-edit&request_seq=7&id=%s&"
+           "revision=%s&text=Edited+and+sent&promote=1",
+           id, new_revision);
+  if (ws_text(fd, request) ||
+      queued_text(fd, data, cap, "Edited and sent", updated, revision,
+                  &next_held, &next_steer, "send-edit") ||
+      strcmp(updated, id) || !strcmp(new_revision, revision) ||
+      next_held != held || !next_steer)
+    return -1;
+  /* A retry cannot change a save-and-send request into a save, or vice versa.
+   */
+  snprintf(request, sizeof(request),
+           "action=edit&view=edits&request=send-edit&request_seq=7&id=%s&"
+           "revision=%s&text=Edited+and+sent",
+           id, new_revision);
+  if (ws_text(fd, request) ||
+      until(fd, data, cap, "\"request\":\"send-edit\"") ||
+      !strstr(data, "\"type\":\"error\""))
+    return -1;
   return 0;
+}
+static int edit_status_during_response(int fd, char *data, size_t cap) {
+  char id[128], revision[128], request[512];
+  int held, steer, accepted = 0, status = 0, opcode;
+  double deadline;
+  if (write_all(terminal_fd, "/steer older\r", sizeof("/steer older\r") - 1) ||
+      queued_text(fd, data, cap, "/steer older", id, revision, &held, &steer,
+                  NULL) ||
+      ws_text(fd, "action=send&view=edit-status&request=queued-status&"
+                  "request_seq=1&text=Replace+with+status") ||
+      queued_text(fd, data, cap, "Replace with status", id, revision, &held,
+                  &steer, "queued-status"))
+    return -1;
+  snprintf(request, sizeof(request),
+           "action=edit&view=edit-status&request=send-status&request_seq=2&"
+           "id=%s&revision=%s&text=%%2Fstatus&promote=1",
+           id, revision);
+  if (ws_text(fd, request))
+    return -1;
+  deadline = read_clock_ms() + read_timeout_ms;
+  while (!accepted || !status) {
+    if (read_clock_ms() >= deadline || ws_read(fd, data, cap, &opcode) < 0 ||
+        strstr(data, "\"generating\":\"0\""))
+      return -1;
+    if (strstr(data, "\"request\":\"send-status\"")) {
+      if (!strstr(data, "\"type\":\"accepted\""))
+        return -1;
+      accepted = 1;
+    }
+    status |= strstr(data, "\"type\":\"status\"") &&
+              strstr(data, "\"text\":\"Status: busy");
+  }
+  return 0;
+}
+static int cancel_full_queue(int fd, char *data, size_t cap) {
+  enum { queue_capacity = 64 };
+  char request[256], accepted[96];
+  int i, opcode, snapshots = 0, entries = 0, complete = 0;
+  double deadline;
+  for (i = 1; i <= queue_capacity; ++i) {
+    int rows = 0, confirmed = 0, shown = 0;
+    snprintf(request, sizeof(request),
+             "action=send&view=full-stop&request=full-stop-%d&request_seq=%d&"
+             "text=Queue+entry+%d",
+             i, i, i);
+    snprintf(accepted, sizeof(accepted), "\"request\":\"full-stop-%d\"", i);
+    if (ws_text(fd, request))
+      return -1;
+    deadline = read_clock_ms() + read_timeout_ms;
+    while (!confirmed || !shown) {
+      if (read_clock_ms() >= deadline || ws_read(fd, data, cap, &opcode) < 0) {
+        fprintf(stderr, "full queue fill stopped at %d: %s\n", i, data);
+        return -1;
+      }
+      if (strstr(data, accepted)) {
+        if (!strstr(data, "\"type\":\"accepted\""))
+          return -1;
+        confirmed = 1;
+      }
+      if (strstr(data, "\"type\":\"queue_begin\""))
+        rows = 0;
+      rows += strstr(data, "\"type\":\"queue_item\"") != NULL;
+      shown |= rows == i && strstr(data, "\"type\":\"queue_end\"");
+    }
+  }
+  if (ws_text(fd, "action=cancel&view=full-stop"))
+    return -1;
+  deadline = read_clock_ms() + read_timeout_ms;
+  do {
+    if (read_clock_ms() >= deadline || ws_read(fd, data, cap, &opcode) < 0) {
+      fprintf(stderr, "full queue stop interrupted after %d rows: %s\n",
+              entries, data);
+      return -1;
+    }
+    if (strstr(data, "\"type\":\"queue_begin\"") && ++snapshots != 1) {
+      fprintf(stderr, "full queue stop published %d snapshots\n", snapshots);
+      return -1;
+    }
+    if (strstr(data, "\"type\":\"queue_item\"")) {
+      if (!strstr(data, "\"stopped\":\"1\"")) {
+        fprintf(stderr, "full queue stop left a runnable entry: %s\n", data);
+        return -1;
+      }
+      ++entries;
+    }
+    complete |= strstr(data, "\"type\":\"queue_end\"") != NULL;
+  } while (!strstr(data, "\"text\":\"Operation cancelled.\""));
+  if (snapshots != 1 || !complete || entries != queue_capacity)
+    fprintf(stderr, "full queue stop published %d rows in %d snapshots\n",
+            entries, snapshots);
+  return snapshots == 1 && complete && entries == queue_capacity ? 0 : -1;
 }
 #ifdef SOFTLINE_CBOR_TCP
 static int assert_no_simulation(int fd, char *data, size_t cap) {
@@ -829,6 +981,80 @@ static void inherited_gate(const int *gate) {
   if (gate[0] != 9)
     close(gate[0]);
 }
+
+static int deferred_start_failure(int client, int gate, unsigned short port,
+                                  char *data, size_t cap, int at_seam) {
+  char request[512], id[128], revision[128], retained_id[128], payload[64];
+  const char last_paragraph[] = "Before\n\nLast paragraph.\n";
+  const char edited[] = "Deferred edit";
+  int held, steer, observer = -1;
+  CHECK(!until(client, data, cap, "\"type\":\"replay_end\""));
+  CHECK(!ws_text(client, "action=send&view=deferred&request=active&"
+                         "request_seq=1&text=Start+a+turn"));
+  CHECK(!until(client, data, cap, "\"generating\":\"1\""));
+  CHECK(!ws_text(client, "action=send&view=deferred&request=queued&"
+                         "request_seq=2&text=Original+prompt"));
+  CHECK(!queued_text(client, data, cap, "Original prompt", id, revision, &held,
+                     &steer, "queued") &&
+        !held && !steer);
+  demo_www_base64((const unsigned char *)last_paragraph,
+                  sizeof(last_paragraph) - 1, payload);
+  if (!at_seam)
+    CHECK(!write_all(gate, "\n", 1) && !until(client, data, cap, payload) &&
+          strstr(data, "\"role\":\"assistant\""));
+  (void)snprintf(request, sizeof(request),
+                 "action=edit&view=deferred&request=deferred-edit&request_seq=3"
+                 "&id=%s&revision=%s&text=Deferred+edit&promote=1",
+                 id, revision);
+  CHECK(!ws_text(client, request));
+  CHECK(!until(client, data, cap, "\"request\":\"deferred-edit\"") &&
+        strstr(data, "\"type\":\"accepted\""));
+  CHECK(!write_all(gate, "\n", 1));
+  CHECK(
+      !until(client, data, cap, "Could not deliver the queued prompt") &&
+      strstr(data, at_seam ? "\"generating\":\"1\"" : "\"generating\":\"0\""));
+  if (at_seam)
+    CHECK(!write_all(gate, "\n", 1) &&
+          !until(client, data, cap, "\"generating\":\"0\""));
+
+  observer = ws_open(port);
+  CHECK(observer >= 0);
+  CHECK(!until(observer, data, cap, "\"stopped\":\"1\"") &&
+        !json_field(data, "id", retained_id, sizeof(retained_id)) &&
+        !strcmp(retained_id, id) &&
+        !json_field(data, "revision", revision, sizeof(revision)));
+  demo_www_base64((const unsigned char *)edited, sizeof(edited) - 1, payload);
+  CHECK(!until(observer, data, cap, payload) &&
+        strstr(data, "\"type\":\"queue_text\"") &&
+        !until(observer, data, cap, "\"type\":\"replay_end\""));
+  close(observer);
+  observer = -1;
+  (void)snprintf(request, sizeof(request),
+                 "action=promote&view=deferred&request=retry-edit&request_seq=4"
+                 "&id=%s&revision=%s",
+                 id, revision);
+  CHECK(!ws_text(client, request));
+  {
+    int accepted = 0, quoted = 0, opcode;
+    double deadline = read_clock_ms() + read_timeout_ms;
+    while (!accepted || !quoted) {
+      CHECK(read_clock_ms() < deadline &&
+            ws_read(client, data, cap, &opcode) >= 0);
+      if (strstr(data, "\"request\":\"retry-edit\"")) {
+        CHECK(strstr(data, "\"type\":\"accepted\""));
+        accepted = 1;
+      }
+      quoted |= strstr(data, payload) && strstr(data, "\"role\":\"user\"");
+    }
+  }
+  CHECK(!write_all(gate, "\n", 1));
+  return 0;
+cleanup:
+  if (observer >= 0)
+    close(observer);
+  return -1;
+}
+
 static int approval_edits(int fd, unsigned short port, char *data, size_t cap) {
   const char *original =
       "Demo queued request #1: Summarize the next steps before continuing.";
@@ -974,14 +1200,43 @@ static void remove_tree(const char *root) {
   closedir(d);
   rmdir(root);
 }
+static int check_owner_form_schedule(void) {
+  demo_forms_t *forms = NULL;
+  demo_form_ref_t pending[DEMO_FORM_COUNT];
+  double due;
+  int failed = 1;
+  CHECK(!setenv("SOFTLINE_CHAT_FORM_DEMO", "1", 1));
+  forms = demo_forms_open(NULL, NULL, 0, NULL, NULL, NULL);
+  unsetenv("SOFTLINE_CHAT_FORM_DEMO");
+  CHECK(forms);
+  demo_forms_owner(forms, NULL);
+  CHECK(!demo_forms_due(forms) && demo_forms_tick(forms, 500) == SL_OK &&
+        !demo_forms_snapshot(forms, pending));
+  demo_forms_start(forms, 500);
+  due = demo_forms_due(forms);
+  CHECK(due >= 510 && due <= 520);
+  demo_forms_start(forms, 501);
+  CHECK(demo_forms_due(forms) == due &&
+        demo_forms_tick(forms, due - 1) == SL_OK &&
+        !demo_forms_snapshot(forms, pending));
+  CHECK(demo_forms_tick(forms, due) == SL_OK &&
+        demo_forms_snapshot(forms, pending) == 1 &&
+        demo_forms_due(forms) > due);
+  failed = 0;
+cleanup:
+  demo_forms_close(forms);
+  return failed;
+}
+
 int main(int argc, char **argv) {
+  enum { HTTP_CAPACITY = 1024 * 1024 };
   char root[4096] = {0}, *data = malloc(SL_WWW_FRAME_MAX + 1),
-       *http = malloc(512 * 1024), path[4096] = {0};
+       *http = malloc(HTTP_CAPACITY), path[4096] = {0};
   int pipes[2] = {-1, -1}, fd = -1, one = -1, two = -1, status, opcode,
       failed = 1;
   pid_t child = -1, owner = -1;
   int slave = -1, dual = 0, charts, edits, approvals, simulation, terminal,
-      terminal_lock, handoff, failed_handoff, gate[2] = {-1, -1};
+      terminal_lock, handoff, failed_handoff, local_web, gate[2] = {-1, -1};
   int forms = argc == 3 && !strcmp(argv[2], "forms");
   int forms_remote = argc == 5 && !strcmp(argv[3], "forms-remote");
 #ifdef SOFTLINE_CBOR_TCP
@@ -989,6 +1244,12 @@ int main(int argc, char **argv) {
 #endif
   char epoch[96];
   const char *mode = argc >= 4 ? argv[3] : "";
+  int cancellation = !strncmp(mode, "cancel-", 7);
+  int quote_failure = !strcmp(mode, "cancel-quote-failure");
+  int seam_failure = !strcmp(mode, "cancel-seam-failure");
+  int deferred_failure =
+      seam_failure || !strcmp(mode, "cancel-deferred-failure");
+  int cancel_remote = argc == 5 && cancellation;
   unsigned short queue_port = 0, owner_web_port = 0;
   unsigned short port;
   static const unsigned char png[16] = {137, 80,  78, 71, 13, 10, 26, 10,
@@ -1000,6 +1261,7 @@ int main(int argc, char **argv) {
   CHECK((argc == 2 || argc == 4 || argc == 5 || forms) && data && http);
   if (argc == 2) {
     int enabled;
+    CHECK(!check_owner_form_schedule());
     unsetenv("SOFTLINE_WEB_DISABLE_PROMPT_DURING_TERMINAL");
     CHECK(!demo_www_terminal_lock_environment(&enabled) && !enabled);
     CHECK(!setenv("SOFTLINE_WEB_DISABLE_PROMPT_DURING_TERMINAL", "1", 1));
@@ -1030,6 +1292,12 @@ int main(int argc, char **argv) {
     mode += terminal_lock ? 14 : 9;
   if (handoff)
     mode += failed_handoff ? 15 : 8;
+  if (cancellation)
+    mode += 7;
+  if (quote_failure || deferred_failure)
+    mode = "local";
+  local_web = argc == 4 && !handoff &&
+              (!strcmp(mode, "local") || !strcmp(mode, "dual"));
   dual =
       forms || forms_remote || !strcmp(mode, "dual") || !strcmp(mode, "remote");
   CHECK(snprintf(root, sizeof(root), "%s/www-mock-XXXXXX", argv[1]) <
@@ -1054,7 +1322,7 @@ int main(int argc, char **argv) {
     }
   }
   CHECK(pipe(pipes) == 0);
-  if (edits)
+  if (edits || cancellation)
     CHECK(pipe(gate) == 0);
   if (argc == 5) {
     char line[1024];
@@ -1066,21 +1334,23 @@ int main(int argc, char **argv) {
       if (chdir(root) || dup2(pipes[1], STDOUT_FILENO) < 0)
         _exit(2);
       close(pipes[0]);
-      setenv("SOFTLINE_WEB", forms_remote ? "1" : "0", 1);
+      setenv("SOFTLINE_WEB", forms_remote || cancel_remote ? "1" : "0", 1);
       setenv("SOFTLINE_WEB_PORT", "0", 1);
-      setenv("SOFTLINE_CHAT_FORM_DEMO", "0", 1);
+      setenv("SOFTLINE_CHAT_FORM_DEMO", forms_remote ? "1" : "0", 1);
       if (forms_remote && setenv("SOFTLINE_CHAT_CHAR_MS", "0", 1))
+        _exit(2);
+      if (cancel_remote && setenv("SHELL", "/bin/sh", 1))
         _exit(2);
       setenv("SOFTLINE_WEB_DISABLE_PROMPT_DURING_TERMINAL", handoff ? "1" : "0",
              1);
-      if (edits)
+      if (edits || cancellation)
         inherited_gate(gate);
       execl(argv[4], argv[4], "0", (char *)NULL);
       _exit(2);
     }
     close(pipes[1]);
     pipes[1] = -1;
-    while (!parsed || (forms_remote && !web)) {
+    while (!parsed || ((forms_remote || cancel_remote) && !web)) {
       char c;
       CHECK(read_all(pipes[0], &c, 1) == 0);
       if (c == '\n') {
@@ -1142,6 +1412,11 @@ int main(int argc, char **argv) {
         _exit(2);
       if (forms_remote && setenv("SOFTLINE_CHAT_FORM_DEMO", "0", 1))
         _exit(2);
+      if (local_web &&
+          setenv("SOFTLINE_CHAT_FORM_DEMO", cancellation ? "0" : "1", 1))
+        _exit(2);
+      if (deferred_failure && setenv("SOFTLINE_TEST_DEFERRED_EDIT", "1", 1))
+        _exit(2);
       if (dual) {
         close(terminal_fd);
         if (dup2(slave, STDIN_FILENO) < 0 || dup2(slave, STDOUT_FILENO) < 0)
@@ -1151,7 +1426,7 @@ int main(int argc, char **argv) {
       unsetenv("SOFTLINE_CHAT_IMAGE_DIR");
       unsetenv("SOFTLINE_CHAT_IMAGE_MAX_BYTES");
       unsetenv("SOFTLINE_WEB_TERMINAL_ISOLATION");
-      if (edits)
+      if (edits || cancellation)
         inherited_gate(gate);
       if (argc == 5) {
         char number[16];
@@ -1252,6 +1527,7 @@ int main(int argc, char **argv) {
     one = ws_open(port);
     two = ws_open(owner_web_port);
     CHECK(one >= 0 && two >= 0);
+    CHECK(!empty_replay(two, data, cap));
     CHECK(!ws_text(two, "action=send&view=forms-owner&request=approval&"
                         "request_seq=1&text=%2Fform+approval"));
     CHECK(!until_form(one, data, cap, "form_end", NULL));
@@ -1334,7 +1610,7 @@ int main(int argc, char **argv) {
                    other);
     CHECK(!check_http_host(port, authority, "HTTP/1.1 400"));
   }
-  CHECK(http_get(port, "/", http, 512 * 1024) == 0);
+  CHECK(http_get(port, "/", http, HTTP_CAPACITY) == 0);
   CHECK(strstr(http, "200 OK") &&
         strstr(http, "<div id=\"welcome-text\"></div>") &&
         strstr(http, "id=\"send\""));
@@ -1344,24 +1620,392 @@ int main(int argc, char **argv) {
     CHECK(!!strstr(http, "./motion.css") == expected &&
           !!strstr(http, "./motion.js") == expected);
   }
-  CHECK(http_get(port, "/config.json", http, 512 * 1024) == 0 &&
+  CHECK(http_get(port, "/config.json", http, HTTP_CAPACITY) == 0 &&
         strstr(http, "200 OK"));
   if (argc == 2)
     CHECK(strstr(http, "\"welcome\":\"\"") &&
           strstr(http, "\"banner\":\"<svg aria-label='host banner'></svg>\""));
   else
     CHECK(strstr(http, "\"welcome\":\"Welcome to softline\"") &&
-          strstr(http, "./assets/vectis-logo.svg"));
-  CHECK(http_get(port, "/assets/vectis-logo.svg", http, 512 * 1024) == 0 &&
-        strstr(http, "200 OK") && strstr(http, "image/svg+xml") &&
-        strstr(http, "<svg") && strstr(http, "aria-label=\"Vectis logo\""));
+          strstr(http, "./assets/c89-cube/index.html") &&
+          strstr(http, "sandbox=\\\"allow-scripts\\\""));
+  if (argc == 2 || !strcmp(mode, "owner")) {
+    static const char *const cube_assets[][3] = {
+        {"/assets/c89-cube/index.html", "text/html", "data-cube-stage"},
+        {"/assets/c89-cube/cube.css", "text/css", ".cube-stage.is-live canvas"},
+        {"/assets/c89-cube/c89-cube.js", "text/javascript", "WebGLRenderer"},
+        {"/assets/c89-cube/c89-cube-model.js", "text/javascript",
+         "C89CubeModel"},
+        {"/assets/c89-cube/c89-mark-clear.svg", "image/svg+xml", "<svg"},
+        {"/assets/c89-cube/three.min.js", "text/javascript",
+         "Three.js Authors"},
+        {"/licenses/c89-cube.txt", "text/plain", "C89 Systems AB"},
+        {"/licenses/three.js.txt", "text/plain", "The MIT License"}};
+    size_t i;
+    for (i = 0; i < sizeof(cube_assets) / sizeof(cube_assets[0]); ++i) {
+      CHECK(!http_get(port, cube_assets[i][0], http, HTTP_CAPACITY));
+      CHECK(strstr(http, "200 OK") && strstr(http, cube_assets[i][1]) &&
+            strstr(http, cube_assets[i][2]));
+    }
+  }
   one = ws_open(port);
   two = ws_open(port);
   CHECK(one >= 0 && two >= 0);
+  if (deferred_failure) {
+    CHECK(!deferred_start_failure(one, gate[1], port, data,
+                                  SL_WWW_FRAME_MAX + 1, seam_failure));
+    failed = 0;
+    goto cleanup;
+  }
+  if (cancellation) {
+    static const char cancelled[] = "\"text\":\"Operation cancelled.\"";
+    size_t cap = SL_WWW_FRAME_MAX + 1;
+    char first[128], queued[128], revision[128], command[512], busy_send[512];
+    char first_generation[64], generation[64];
+    int worker_failure = 0;
+#ifdef __linux__
+    worker_failure = local_web && !dual && !quote_failure && geteuid() != 0;
+#endif
+    read_timeout_ms = 3000;
+    CHECK(!until(one, data, cap, "\"type\":\"replay_end\""));
+    CHECK(!until(two, data, cap, "\"type\":\"replay_end\""));
+    CHECK(!ws_text(one, "action=send&view=cancel&request=active&request_seq=1"
+                        "&text=Start+a+turn"));
+    CHECK(!until(one, data, cap, "\"busy\":\"1\"") &&
+          strstr(data, "\"generating\":\"1\"") &&
+          !json_field(data, "generation", first_generation,
+                      sizeof(first_generation)) &&
+          *first_generation);
+    CHECK(!until(two, data, cap, "\"busy\":\"1\""));
+    CHECK(!ws_text(one, "action=send&view=cancel&request=older&request_seq=2"
+                        "&text=Older+prompt"));
+    CHECK(!until(one, data, cap, "\"request\":\"older\"") &&
+          strstr(data, "\"type\":\"accepted\""));
+    CHECK(!ws_text(one, "action=send&view=cancel&request=queued&request_seq=3"
+                        "&text=Queued+prompt"));
+    CHECK(!until(one, data, cap, "\"request\":\"queued\"") &&
+          strstr(data, "\"type\":\"accepted\""));
+    if (local_web && dual) {
+      CHECK(!ws_text(one,
+                     "action=send&view=terminal-edit&request=terminal-edit&"
+                     "request_seq=1&text=Terminal+edit"));
+      CHECK(!until(one, data, cap, "\"request\":\"terminal-edit\"") &&
+            strstr(data, "\"type\":\"accepted\""));
+    }
+    /* Leave the response waiting at the gate during cancellation. */
+    (void)snprintf(command, sizeof(command),
+                   "action=cancel&request=stop-first&generation=%s",
+                   first_generation);
+    if (cancel_remote) {
+      int paused, sent, early;
+      CHECK(!kill(owner, SIGSTOP));
+      paused =
+          waitpid(owner, &status, WUNTRACED) == owner && WIFSTOPPED(status);
+      sent = !ws_text(one, command);
+      read_timeout_ms = 250;
+      early = sent && !until(one, data, cap, "\"request\":\"stop-first\"");
+      read_timeout_ms = 3000;
+      CHECK(!kill(owner, SIGCONT) && paused && sent && !early);
+      {
+        int accepted = 0, stopped = 0;
+        double deadline = read_clock_ms() + read_timeout_ms;
+        while (!accepted || !stopped) {
+          CHECK(read_clock_ms() < deadline &&
+                ws_read(one, data, cap, &opcode) >= 0);
+          if (strstr(data, "\"request\":\"stop-first\"")) {
+            CHECK(strstr(data, "\"type\":\"accepted\""));
+            accepted = 1;
+          }
+          stopped |= strstr(data, cancelled) && strstr(data, "\"busy\":\"0\"");
+        }
+      }
+    } else {
+      CHECK(!ws_text(one, command));
+      CHECK(!until(one, data, cap, cancelled) &&
+            strstr(data, "\"type\":\"status\"") &&
+            strstr(data, "\"busy\":\"0\""));
+    }
+    CHECK(!until(two, data, cap, cancelled) &&
+          strstr(data, "\"type\":\"status\"") &&
+          strstr(data, "\"busy\":\"0\""));
+    close(two);
+    two = ws_open(port);
+    CHECK(two >= 0);
+    CHECK(!until(two, data, cap, "\"stopped\":\"1\"") &&
+          !json_field(data, "id", first, sizeof(first)));
+    CHECK(!until(two, data, cap, "\"stopped\":\"1\"") &&
+          !json_field(data, "id", queued, sizeof(queued)) &&
+          strcmp(first, queued) &&
+          !json_field(data, "revision", revision, sizeof(revision)));
+    CHECK(!until(two, data, cap, "\"type\":\"replay_end\""));
+    (void)snprintf(command, sizeof(command),
+                   "action=edit&view=cancel&request=edit-paused&request_seq=4"
+                   "&id=%s&revision=%s&text=Edited+prompt",
+                   queued, revision);
+    CHECK(!ws_text(one, command));
+    CHECK(!until(one, data, cap, "\"request\":\"edit-paused\"") &&
+          strstr(data, "\"type\":\"accepted\""));
+    (void)snprintf(command, sizeof(command),
+                   "action=promote&view=cancel&request=stale-send&request_seq=5"
+                   "&id=%s&revision=%s",
+                   queued, revision);
+    CHECK(!ws_text(one, command));
+    CHECK(!until(one, data, cap, "\"request\":\"stale-send\"") &&
+          strstr(data, "\"type\":\"error\""));
+    close(two);
+    two = ws_open(port);
+    CHECK(two >= 0);
+    CHECK(!until(two, data, cap, "\"stopped\":\"1\"") &&
+          !json_field(data, "id", revision, sizeof(revision)) &&
+          !strcmp(revision, first));
+    CHECK(!until(two, data, cap, "\"stopped\":\"1\"") &&
+          !json_field(data, "id", revision, sizeof(revision)) &&
+          !strcmp(revision, queued) &&
+          !json_field(data, "revision", revision, sizeof(revision)));
+    CHECK(!until(two, data, cap, "\"type\":\"replay_end\""));
+#ifdef __linux__
+    if (worker_failure || quote_failure) {
+      struct rlimit original, no_workers;
+      char edit[512], saved_revision[128];
+      int rejected;
+      (void)snprintf(command, sizeof(command),
+                     "action=promote&view=start-failure&request=failed-start&"
+                     "request_seq=1&id=%s&revision=%s",
+                     queued, revision);
+      (void)snprintf(
+          edit, sizeof(edit),
+          "action=edit&view=start-failure&request=edit-failed-start&"
+          "request_seq=2&id=%s&revision=%s&text=Retry+prompt&promote=1",
+          queued, revision);
+      /* Fail worker creation without disturbing the live WebSocket. */
+      if (worker_failure) {
+        CHECK(prlimit(child, RLIMIT_NPROC, NULL, &original) == 0);
+        no_workers = original;
+        no_workers.rlim_cur = 0;
+        CHECK(prlimit(child, RLIMIT_NPROC, &no_workers, NULL) == 0);
+      }
+      rejected = !ws_text(two, command) &&
+                 !until(two, data, cap, "\"request\":\"failed-start\"") &&
+                 strstr(data, "\"type\":\"error\"") && !ws_text(two, edit) &&
+                 !until(two, data, cap, "\"request\":\"edit-failed-start\"") &&
+                 strstr(data, "\"type\":\"error\"") &&
+                 !json_field(data, "revision", saved_revision,
+                             sizeof(saved_revision)) &&
+                 *saved_revision && strcmp(saved_revision, revision);
+      if (worker_failure)
+        CHECK(prlimit(child, RLIMIT_NPROC, &original, NULL) == 0);
+      CHECK(rejected);
+      CHECK(!ws_text(two, edit) &&
+            !until(two, data, cap, "\"request\":\"edit-failed-start\"") &&
+            strstr(data, "\"type\":\"error\"") &&
+            !json_field(data, "revision", revision, sizeof(revision)) &&
+            !strcmp(revision, saved_revision));
+    }
+#endif
+    if (worker_failure || quote_failure)
+      (void)snprintf(command, sizeof(command),
+                     "action=edit&view=cancel&request=send-paused&request_seq=6"
+                     "&id=%s&revision=%s&text=Retry+prompt&promote=1",
+                     queued, revision);
+    else
+      (void)snprintf(
+          command, sizeof(command),
+          "action=promote&view=cancel&request=send-paused&request_seq=6"
+          "&id=%s&revision=%s",
+          queued, revision);
+    CHECK(!ws_text(two, command));
+    {
+      int accepted = 0, quoted = 0, busy = 0;
+      const char *quote = worker_failure || quote_failure
+                              ? "\"data\":\"UmV0cnkgcHJvbXB0\""
+                              : "\"data\":\"RWRpdGVkIHByb21wdA==\"";
+      while (!accepted || !quoted || !busy) {
+        CHECK(ws_read(two, data, cap, &opcode) >= 0);
+        if (strstr(data, "\"request\":\"send-paused\"")) {
+          CHECK(strstr(data, "\"type\":\"accepted\""));
+          accepted = 1;
+        }
+        quoted |= strstr(data, quote) != NULL;
+        busy |= strstr(data, "\"generating\":\"1\"") != NULL;
+      }
+    }
+    close(two);
+    two = ws_open(port);
+    CHECK(two >= 0);
+    CHECK(!until(two, data, cap, "\"stopped\":\"1\"") &&
+          !json_field(data, "id", revision, sizeof(revision)) &&
+          !strcmp(revision, first) &&
+          !json_field(data, "revision", revision, sizeof(revision)));
+    (void)snprintf(busy_send, sizeof(busy_send),
+                   "action=promote&view=cancel-retry&request=send-while-busy&"
+                   "request_seq=1&id=%s&revision=%s",
+                   first, revision);
+    CHECK(!ws_text(two, busy_send));
+    CHECK(!until(two, data, cap, "\"request\":\"send-while-busy\"") &&
+          strstr(data, "\"type\":\"error\""));
+    {
+      int held, steer;
+      char fresh_revision[128];
+      const char *request = "fresh-send";
+      if (local_web && dual) {
+        static const char fresh[] = "Fresh ordinary prompt\r";
+        CHECK(!write_all(terminal_fd, fresh, sizeof(fresh) - 1));
+        request = NULL;
+      } else {
+        CHECK(!ws_text(two, "action=send&view=cancel-fresh&request=fresh-send&"
+                            "request_seq=1&text=Fresh+ordinary+prompt"));
+      }
+      CHECK(!queued_text(two, data, cap, "Fresh ordinary prompt", queued,
+                         fresh_revision, &held, &steer, request) &&
+            !held && !steer);
+    }
+    if (local_web && !dual) {
+      int steered = 0;
+      CHECK(!ws_text(two, "action=steer&view=cancel-steer&request=fresh-steer&"
+                          "request_seq=1&text=Fresh+steer"));
+      CHECK(!until(two, data, cap, "\"request\":\"fresh-steer\"") &&
+            strstr(data, "\"type\":\"accepted\""));
+      CHECK(!write_all(gate[1], "\n", 1));
+      /* The paused row ahead of the steer must not prevent seam delivery. */
+      do {
+        CHECK(ws_read(two, data, cap, &opcode) >= 0);
+        steered |= strstr(data, "\"role\":\"user\"") &&
+                   strstr(data, "\"data\":\"RnJlc2ggc3RlZXI=\"");
+      } while (!strstr(data, "\"busy\":\"0\""));
+      CHECK(steered);
+    } else {
+      CHECK(!write_all(gate[1], "\n", 1));
+    }
+    /* A fresh ordinary prompt runs after the promoted turn. Older rows are
+     * still paused, so they cannot take the next turn. */
+    do {
+      CHECK(
+          !until(two, data, cap, "\"data\":\"RnJlc2ggb3JkaW5hcnkgcHJvbXB0\""));
+    } while (!strstr(data, "\"role\":\"user\""));
+    CHECK(!until(two, data, cap, "\"generating\":\"1\"") &&
+          !json_field(data, "generation", generation, sizeof(generation)) &&
+          *generation && strcmp(first_generation, generation));
+    (void)snprintf(command, sizeof(command),
+                   "action=cancel&request=stale-stop&generation=%s",
+                   first_generation);
+    CHECK(!ws_text(two, command));
+    CHECK(!until(two, data, cap, "\"request\":\"stale-stop\"") &&
+          strstr(data, "\"type\":\"error\""));
+    if (dual) {
+      CHECK(!until(one, data, cap, "\"busy\":\"1\""));
+      CHECK(!write_all(terminal_fd, "\033", 1));
+      CHECK(!until(one, data, cap, cancelled) &&
+            strstr(data, "\"type\":\"status\"") &&
+            strstr(data, "\"busy\":\"0\""));
+    } else {
+      (void)snprintf(command, sizeof(command),
+                     "action=cancel&request=stop-current&generation=%s",
+                     generation);
+      CHECK(!ws_text(two, command));
+      CHECK(!until(two, data, cap, cancelled) &&
+            strstr(data, "\"busy\":\"0\""));
+    }
+    close(two);
+    two = ws_open(port);
+    CHECK(two >= 0 && !until(two, data, cap, "\"stopped\":\"1\"") &&
+          !json_field(data, "id", queued, sizeof(queued)) &&
+          !strcmp(queued, first) &&
+          !json_field(data, "revision", queued, sizeof(queued)) &&
+          !strcmp(queued, revision));
+    CHECK(!until(two, data, cap, "\"type\":\"replay_end\""));
+    CHECK(!ws_text(two, busy_send));
+    CHECK(!until(two, data, cap, "\"request\":\"send-while-busy\"") &&
+          strstr(data, "\"type\":\"error\""));
+    if (local_web && dual) {
+      static const char recall[] = "\033e keep this draft";
+      CHECK(!write_all(terminal_fd, recall, sizeof(recall) - 1));
+      CHECK(!terminal_until("keep this draft"));
+    }
+    (void)snprintf(command, sizeof(command),
+                   "action=edit&view=cancel&request=edit-send&request_seq=7"
+                   "&id=%s&revision=%s&text=%s&promote=1",
+                   first, revision,
+                   local_web && dual ? "%2Fform+approval" : "Older+edited");
+    CHECK(!ws_text(two, command));
+    if (local_web && dual) {
+      int accepted = 0, form = 0, held, steer;
+      double deadline = read_clock_ms() + read_timeout_ms;
+      do {
+        CHECK(read_clock_ms() < deadline &&
+              ws_read(two, data, cap, &opcode) >= 0);
+        CHECK(!strstr(data, "\"generating\":\"1\""));
+        if (strstr(data, "\"request\":\"edit-send\"")) {
+          CHECK(strstr(data, "\"type\":\"accepted\""));
+          accepted = 1;
+        }
+        form |= strstr(data, "\"type\":\"form_end\"") != NULL;
+      } while (!accepted || !form);
+      CHECK(!write_all(terminal_fd, "\r", 1));
+      CHECK(!queued_text(two, data, cap, "Terminal edit keep this draft",
+                         queued, revision, &held, &steer, NULL) &&
+            !held && !steer);
+    } else {
+      CHECK(!until(two, data, cap, "\"data\":\"T2xkZXIgZWRpdGVk\""));
+      CHECK(!until(two, data, cap, "\"busy\":\"1\""));
+    }
+    if (!strcmp(mode, "owner"))
+      CHECK(!cancel_full_queue(two, data, cap));
+    if (cancel_remote) {
+      int held, steer, i;
+      int browsers[2];
+      /* Pause a real terminal-originated handoff while the response is gated.
+       */
+      CHECK(!write_all(terminal_fd, "!sh\r", 4));
+      CHECK(!queued_text(two, data, cap, "!sh", queued, revision, &held, &steer,
+                         NULL) &&
+            !held && !steer);
+      CHECK(!ws_text(two, "action=cancel&view=cancel"));
+      CHECK(!until(two, data, cap, cancelled));
+      close(two);
+      two = ws_open(port);
+      fd = ws_open(owner_web_port);
+      CHECK(two >= 0 && fd >= 0);
+      browsers[0] = fd;
+      browsers[1] = two;
+      for (i = 0; i < 2; ++i) {
+        int browser = browsers[i];
+        CHECK(!until(browser, data, cap, "\"type\":\"queue_item\"") &&
+              !json_field(data, "id", first, sizeof(first)) &&
+              !strcmp(first, queued) && strstr(data, "\"stopped\":\"0\"") &&
+              !json_field(data, "revision", revision, sizeof(revision)));
+        CHECK(!until(browser, data, cap, "\"type\":\"replay_end\""));
+        (void)snprintf(command, sizeof(command),
+                       "action=promote&view=shell-test&request=shell-promote&"
+                       "request_seq=1&id=%s&revision=%s",
+                       queued, revision);
+        CHECK(!ws_text(browser, command));
+        CHECK(!until(browser, data, cap, "\"request\":\"shell-promote\"") &&
+              strstr(data, "\"type\":\"error\""));
+      }
+      /* The same paused entry remains eligible for promotion from the TUI. */
+      close(two);
+      two = ws_open(port);
+      CHECK(two >= 0 && !until(two, data, cap, "\"type\":\"queue_item\"") &&
+            !json_field(data, "id", first, sizeof(first)) &&
+            !strcmp(first, queued) && strstr(data, "\"stopped\":\"0\"") &&
+            !json_field(data, "revision", first, sizeof(first)) &&
+            !strcmp(first, revision));
+      CHECK(!until(two, data, cap, "\"type\":\"replay_end\""));
+      CHECK(!write_all(terminal_fd, "\033\r", 2));
+      CHECK(!terminal_state_wait(two, data, cap, 1, 0));
+      CHECK(!write_all(terminal_fd, "exit\n", 5));
+      CHECK(!terminal_state_wait(two, data, cap, 0, 0));
+    }
+    failed = 0;
+    goto cleanup;
+  }
+  if (local_web)
+    CHECK(!empty_replay(two, data, SL_WWW_FRAME_MAX + 1));
   CHECK(ws_read(one, data, SL_WWW_FRAME_MAX + 1, &opcode) >= 0 &&
         strstr(data, "\"type\":\"replay_begin\""));
   CHECK(until(one, data, SL_WWW_FRAME_MAX + 1, "\"type\":\"session\"") == 0);
   CHECK(!json_field(data, "id", epoch, sizeof(epoch)));
+  CHECK(strstr(data, "\"image_bytes\":\"33554432\""));
   CHECK(
       !until(one, data, SL_WWW_FRAME_MAX + 1, "\"type\":\"transcript_open\"") &&
       strstr(data, "\"id\":\"run-log\""));
@@ -1485,7 +2129,11 @@ int main(int argc, char **argv) {
     goto cleanup;
   }
   if (approvals) {
-    int edited = approval_edits(one, port, data, SL_WWW_FRAME_MAX + 1);
+    int edited;
+    if (local_web)
+      CHECK(!ws_text(one, "action=send&view=warmup&request=start&request_seq=1"
+                          "&text=Start+the+chat"));
+    edited = approval_edits(one, port, data, SL_WWW_FRAME_MAX + 1);
     if (edited)
       fprintf(stderr, "approval edit last frame: %s\n", data);
     CHECK(!edited);
@@ -1497,6 +2145,15 @@ int main(int argc, char **argv) {
     if (edited)
       fprintf(stderr, "edit test last frame: %s\n", data);
     CHECK(!edited);
+    if (local_web && dual) {
+      int classified =
+          edit_status_during_response(one, data, SL_WWW_FRAME_MAX + 1);
+      if (classified)
+        fprintf(stderr, "edited status last frame: %s\n", data);
+      CHECK(!ws_text(one, "action=cancel&view=edit-status"));
+      CHECK(!until(one, data, SL_WWW_FRAME_MAX + 1, "Operation cancelled."));
+      CHECK(!classified);
+    }
     failed = 0;
     goto cleanup;
   }
@@ -1565,6 +2222,25 @@ int main(int argc, char **argv) {
   CHECK(until(one, data, SL_WWW_FRAME_MAX + 1, "\"type\":\"error\"") == 0 &&
         strstr(data, "\"request\":\"invalid\""));
   if (argc == 2) {
+    static const char promotion[] =
+        "action=promote&view=promotion&request=promoted&request_seq=1"
+        "&id=paused-fixture&revision=v1";
+    CHECK(!ws_text(one, "action=paused-fixture"));
+    CHECK(
+        !until(one, data, SL_WWW_FRAME_MAX + 1, "\"id\":\"paused-fixture\"") &&
+        strstr(data, "\"stopped\":\"1\""));
+    CHECK(!ws_text(one, promotion) && !ws_text(one, promotion));
+    CHECK(!ws_send(one, 9, 1, "barrier", 7));
+    do {
+      CHECK(ws_read(one, data, SL_WWW_FRAME_MAX + 1, &opcode) >= 0);
+      CHECK(!strstr(data, "\"request\":\"promoted\""));
+    } while (opcode != 10);
+    CHECK(!ws_text(one, "action=reject-promotion"));
+    CHECK(!until(one, data, SL_WWW_FRAME_MAX + 1,
+                 "Queue revision changed at owner.") &&
+          strstr(data, "\"type\":\"error\"") &&
+          strstr(data, "\"request\":\"promoted\"") &&
+          strstr(data, "\"view\":\"promotion\""));
     CHECK(!edit_turns(one, port, data, SL_WWW_FRAME_MAX + 1, 1));
     CHECK(ws_text(one, "action=send&request=deferred&text=deferred+rejection&"
                        "view=test&request_seq=2") == 0);
@@ -1761,8 +2437,16 @@ int main(int argc, char **argv) {
       CHECK(event < 250 && policy_frames == 1);
     }
   }
+  if (argc == 5 && !strcmp(mode, "remote")) {
+    CHECK(!until(two, data, SL_WWW_FRAME_MAX + 1, "\"generating\":\"1\""));
+    CHECK(!until(two, data, SL_WWW_FRAME_MAX + 1, "\"generating\":\"0\""));
+  }
   CHECK(ws_text(one, "action=image_begin&id=upload&media_type=image%2Fpng&"
                      "filename=x.png&size=16") == 0);
+  if (argc == 5 && !strcmp(mode, "remote"))
+    CHECK(!until(two, data, SL_WWW_FRAME_MAX + 1, "Uploading image...") &&
+          strstr(data, "\"busy\":\"1\"") &&
+          strstr(data, "\"generating\":\"0\""));
   CHECK(until(one, data, SL_WWW_FRAME_MAX + 1, "\"type\":\"image_credit\"") ==
         0);
   CHECK(ws_send(one, 2, 1, png, 1) == 0 &&

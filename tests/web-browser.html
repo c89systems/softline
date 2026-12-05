@@ -37,17 +37,94 @@ check('chart row bound',()=>{const root=render('```mdf-bar-chart\n'+Array.from({
 check('bounded unfinished constructs keep source text',()=>{const root=render('['+'a'.repeat(100000),64);assert(root.textContent.includes('a'.repeat(10000)),'fallback lost text')});
 async function uiCheck(name,fn){const row=document.createElement('li');try{await fn();row.className='pass';row.textContent=`PASS ${name}`}catch(error){++failures;row.className='fail';row.textContent=`FAIL ${name}: ${error.message}`}results.append(row)}
 async function waitFor(fn){const until=Date.now()+5000;while(!fn()){if(Date.now()>until)throw new Error('UI fixture timed out');await new Promise(resolve=>setTimeout(resolve,10))}}
+await uiCheck('cube keeps its static mark until a successful draw', async () => {
+  const frame = document.createElement('iframe');
+  frame.style.cssText = 'position:absolute;left:-1000px;width:180px;height:180px;border:0';
+  frame.srcdoc = (await (await fetch('/assets/c89-cube/index.html')).text())
+    .replace('<head>', '<head><base href="/assets/c89-cube/">')
+    .replace('<script src="./c89-cube.js" defer><\/script>', '');
+  fixtures.append(frame);
+  try {
+    await waitFor(() => frame.contentWindow.C89CubeModel && frame.contentWindow.THREE);
+    const w = frame.contentWindow, doc = frame.contentDocument;
+    const stage = doc.querySelector('[data-cube-stage]');
+    const canvas = stage.querySelector('canvas'), mark = stage.querySelector('img');
+    stage.style.width = '0px';
+    let draws = 0, failure = 'shader', animation, frameId, nextId = 0, time = 0;
+    const pending = new Map();
+    const request = callback => { pending.set(++nextId, callback); return nextId; };
+    const advanceFrame = async () => {
+      const callbacks = [...pending.values()];
+      pending.clear();
+      time += 16;
+      for (const callback of callbacks) callback(time);
+      await Promise.resolve();
+    };
+    // Three.js schedules the next frame after the app's callback returns.
+    const tick = now => { animation?.(now); frameId = request(tick); };
+    w.IntersectionObserver = class {
+      constructor(callback) { this.callback = callback; }
+      observe() { this.callback([{isIntersecting:true}]); }
+    };
+    w.matchMedia = () => Object.assign(new w.EventTarget(), {matches:false});
+    Object.defineProperty(doc, 'hidden', {value:false});
+    w.THREE.WebGLRenderer = class {
+      debug = {};
+      setClearColor() {}
+      setPixelRatio() {}
+      setSize() {}
+      setAnimationLoop(callback) {
+        if (callback && !animation) frameId = request(tick);
+        if (!callback && animation) pending.delete(frameId);
+        animation = callback;
+      }
+      render() {
+        ++draws;
+        if (failure === 'draw') throw new Error('injected WebGL draw failure');
+        if (failure === 'shader') this.debug.onShaderError();
+      }
+    };
+    const script = doc.createElement('script');
+    script.src = '/assets/c89-cube/c89-cube.js';
+    doc.head.append(script);
+    await waitFor(() => animation !== undefined);
+    const fallback = () => w.getComputedStyle(mark).visibility === 'visible' &&
+      w.getComputedStyle(canvas).opacity === '0';
+    await waitFor(() => mark.naturalWidth > 0);
+    const idleFallback = !draws && fallback() && pending.size === 0;
+    stage.style.width = '100%';
+    await waitFor(() => draws > 0);
+    assert(fallback() && pending.size === 0, 'deferred shader failure hid the static mark');
+    assert(idleFallback, 'zero-width mount hid the static mark');
+    const restore = async () => {
+      failure = '';
+      canvas.dispatchEvent(new w.Event('webglcontextlost'));
+      canvas.dispatchEvent(new w.Event('webglcontextrestored'));
+      await waitFor(() => stage.classList.contains('is-live'));
+      assert(!fallback() && pending.size === 1, 'context restoration did not start a single loop');
+    };
+    await restore();
+    await advanceFrame();
+    failure = 'draw';
+    await advanceFrame();
+    assert(fallback(), 'a failed animation draw hid the static mark');
+    assert(pending.size === 0, 'a callback survived a failed animation draw');
+    await restore();
+    await advanceFrame();
+    const previous = draws;
+    await advanceFrame();
+    assert(draws === previous + 1 && pending.size === 1, 'restored loop drew more than once per frame');
+  } finally { frame.remove(); }
+});
 const frame=document.createElement('iframe');frame.title='Actual Softline UI regression fixture';frame.style.cssText='width:100%;height:500px;border:1px solid var(--line)';fixtures.append(frame);
 const bootstrap=`<script>
 window.softlineTestCopied=[];
 window.softlineTestImages=[];
 const hostFetch=window.fetch.bind(window);
 window.fetch=async(...args)=>{
-  const response=await hostFetch(...args);
-  if(typeof args[0]==='string'&&args[0].endsWith('config.json')){
-    const config=await response.json();return new Response(JSON.stringify({...config,images:'1'}),{headers:{'Content-Type':'application/json'}});
-  }
-  return response;
+  if(args[0]==='./config.json'&&window.softlineTestStartupStall==='config')
+    await new Promise(resolve=>{window.softlineResumeStartup=resolve});
+  return hostFetch(...args);
 };
 Object.defineProperty(navigator,'clipboard',{value:{
   writeText:async text=>{window.softlineTestCopied.push(text)},
@@ -55,12 +132,17 @@ Object.defineProperty(navigator,'clipboard',{value:{
 }});
 window.WebSocket=class extends EventTarget {
   static OPEN=1;
-  constructor(){super();this.readyState=1;this.sent=[];window.softlineTestSocket=this;setTimeout(()=>{
+  constructor(url){super();this.url=url;this.readyState=0;this.sent=[];window.softlineTestSocket=this;const open=()=>{
+    this.readyState=1;
     this.dispatchEvent(new Event('open'));
-    this.reply({type:'session',id:'browser-fixture'});
+    this.reply({type:'replay_begin'});
+    this.reply({type:'session',id:'browser-fixture',image_bytes:'33554432'});
     for(const [trigger,scope,strip,expand] of [['@','word','1','1'],['/','start','0','1'],['h','start','0','0'],['v','word','0','0'],['n','word','0','0']])
       this.reply({type:'completion_provider',trigger,scope,strip,expand});
-  },0)}
+  };
+    if(window.softlineTestStartupStall==='upgrade')window.softlineResumeStartup=open;
+    else setTimeout(open,0);
+  }
   reply(value){this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(value)}))}
   send(value){
     if(typeof value!=='string'){queueMicrotask(()=>this.reply({type:'image_credit',id:this.upload}));return}
@@ -87,9 +169,263 @@ window.WebSocket=class extends EventTarget {
   } close(){}
 };
 <\/script>`;
-frame.srcdoc=(await (await fetch('/')).text()).replace('<head>','<head>'+bootstrap);
-await uiCheck('actual frontend starts with mock host',async()=>{await waitFor(()=>frame.contentWindow.softlineTestSocket&&frame.contentDocument.querySelector('#connection')?.textContent==='Connected')});
+const startupPage=(await (await fetch('/')).text()).replace('<head>','<head>'+bootstrap);
+function startupFrame(html, width = 820, height = 540) {
+  const frame = document.createElement('iframe');
+  frame.style.cssText = `position:absolute;left:-1000px;width:${width}px;height:${height}px;border:0`;
+  frame.srcdoc = html;
+  fixtures.append(frame);
+  return frame;
+}
+frame.srcdoc=startupPage;
+await uiCheck('actual frontend starts with mock host',async()=>{await waitFor(()=>frame.contentWindow.softlineTestSocket?.readyState===1)});
 function event(value){const w=frame.contentWindow;w.softlineTestSocket.dispatchEvent(new w.MessageEvent('message',{data:JSON.stringify(value)}))}
+await uiCheck('empty startup keeps the composer in its welcome position', async () => {
+  const w = frame.contentWindow, doc = frame.contentDocument;
+  const composer = doc.querySelector('#composer-area'), chat = doc.querySelector('#chat');
+  const expectedTop = chat.getBoundingClientRect().top + chat.getBoundingClientRect().height * .4;
+  const before = composer.getBoundingClientRect().top;
+  assert(w.getComputedStyle(composer).visibility === 'visible' &&
+    Math.abs(before - expectedTop) < 1, 'initial replay did not show the centered composer');
+  assert(doc.querySelector('#connection').textContent === 'Synchronizing', 'replay displayed Connected prematurely');
+  event({type:'replay_end'});
+  assert(doc.querySelector('#connection').textContent === 'Connected', 'replay completion did not display Connected');
+  assert(w.getComputedStyle(composer).visibility === 'visible' &&
+    Math.abs(composer.getBoundingClientRect().top - before) < 1, 'empty replay moved the composer');
+  assert(doc.activeElement === doc.querySelector('#prompt'), 'startup did not focus the prompt');
+});
+await uiCheck('Stop appears beside Send without moving it at phone width', async () => {
+  const narrow = startupFrame(startupPage, 390);
+  try {
+    const w = narrow.contentWindow;
+    await waitFor(() => w.softlineTestSocket?.readyState === 1);
+    const doc = w.document, socket = w.softlineTestSocket;
+    const prompt = doc.querySelector('#prompt'), send = doc.querySelector('#send');
+    const stop = doc.querySelector('#stop-response');
+    socket.reply({type:'replay_end'});
+    const sendX = send.getBoundingClientRect().left;
+    assert(stop?.hidden, 'Stop was missing or visible while idle');
+    socket.reply({type:'status',busy:'1',generating:'0',text:'Uploading image…'});
+    assert(stop.hidden, 'upload-only activity exposed Stop');
+    socket.reply({type:'status',busy:'1',generating:'1',text:'Thinking…'});
+    assert(!stop.hidden && stop.nextElementSibling === send &&
+      stop.getBoundingClientRect().right <= sendX && send.getBoundingClientRect().left === sendX,
+      'Stop did not appear directly to the left of the anchored Send button');
+    prompt.value = 'Draft to keep';
+    prompt.dispatchEvent(new w.Event('input', {bubbles:true}));
+    assert(!send.disabled && !stop.disabled, 'Stop and Send were not both available with a draft');
+    stop.focus(); stop.click();
+    const actions = socket.sent.map(frame => new URLSearchParams(frame).get('action'));
+    assert(actions.filter(action => action === 'cancel').length === 1 && !actions.includes('send'),
+      'Stop sent the draft or failed to cancel');
+    socket.reply({type:'status',busy:'0',text:'Operation cancelled.'});
+    assert(stop.hidden && prompt.value === 'Draft to keep' && doc.activeElement === prompt &&
+      send.getBoundingClientRect().left === sendX &&
+      doc.querySelector('#activity').textContent === 'Operation cancelled.',
+      'stopping lost the draft, focus, position or host confirmation');
+  } finally { narrow.remove(); }
+});
+await uiCheck('first Enter submits while the configuration request is stalled', async () => {
+  const stall = "<script>window.softlineTestStartupStall='config';<\/script>";
+  const stalled = startupFrame(startupPage.replace('<head>', '<head>' + stall));
+  const w = stalled.contentWindow;
+  try {
+    await waitFor(() => w.softlineResumeStartup && w.softlineTestSocket?.readyState === 1);
+    const doc = w.document, socket = w.softlineTestSocket;
+    const prompt = doc.querySelector('#prompt'), send = doc.querySelector('#send');
+    const text = 'First message while configuration loads';
+    socket.reply({type:'replay_end'});
+    assert(doc.activeElement === prompt, 'configuration delayed prompt focus');
+    prompt.value = text;
+    prompt.dispatchEvent(new w.Event('input', {bubbles:true}));
+    assert(!send.disabled, 'configuration kept Send disabled after replay');
+    prompt.dispatchEvent(new w.KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true}));
+    await waitFor(() => doc.querySelector('#messages').textContent === text);
+    const sends = socket.sent.map(frame => new URLSearchParams(frame)).filter(frame => frame.get('action') === 'send');
+    assert(sends.length === 1 && sends[0].get('text') === text && !prompt.value,
+      'the first Enter did not deliver the draft exactly once');
+  } finally { w.softlineResumeStartup?.(); stalled.remove(); }
+});
+await uiCheck('draft upload works during replay while configuration is stalled', async () => {
+  const stall = "<script>window.softlineTestStartupStall='config';<\/script>";
+  const stalled = startupFrame(startupPage.replace('<head>', '<head>' + stall));
+  const w = stalled.contentWindow;
+  try {
+    await waitFor(() => w.softlineResumeStartup && w.softlineTestSocket?.readyState === 1);
+    const doc = w.document;
+    const transfer = new w.DataTransfer();
+    transfer.items.add(new w.File([new Uint8Array([255,216,255])], 'draft.jpg', {type:'image/jpeg'}));
+    const prompt = doc.querySelector('#prompt');
+    prompt.dispatchEvent(new w.ClipboardEvent('paste', {clipboardData:transfer,bubbles:true,cancelable:true}));
+    await waitFor(() => prompt.value === '/backend/softline-image-preview.png');
+    assert(doc.querySelector('#send').disabled, 'draft upload bypassed replay');
+  } finally { w.softlineResumeStartup?.(); stalled.remove(); }
+});
+await uiCheck('chat sends while the transcript renderer is still loading', async () => {
+  const renderer = URL.createObjectURL(new Blob([`
+    export { Terminal } from '${location.origin}/xterm.js?unblocked';
+    await new Promise(resolve => { window.softlineResumeRenderer = resolve; });
+  `], {type:'text/javascript'}));
+  const mapping = JSON.stringify({imports:{[`${location.origin}/xterm.js`]:renderer}});
+  const stalled = startupFrame(startupPage.replace('<head>', `<head><script type="importmap">${mapping}<\/script>`));
+  const w = stalled.contentWindow;
+  try {
+    await waitFor(() => w.softlineTestSocket?.readyState === 1);
+    const doc = w.document, socket = w.softlineTestSocket;
+    socket.reply({type:'transcript_open',id:'pending-renderer',title:'Restored log',rows:'24',columns:'80'});
+    socket.reply({type:'transcript_data',id:'pending-renderer',text:'Superseded transcript'});
+    socket.reply({type:'transcript_reset',id:'pending-renderer'});
+    socket.reply({type:'transcript_data',id:'pending-renderer',text:'Transcript before renderer'});
+    socket.reply({type:'replay_end'});
+    const prompt = doc.querySelector('#prompt');
+    prompt.value = 'Send before terminal loads';
+    prompt.dispatchEvent(new w.Event('input', {bubbles:true}));
+    assert(!doc.querySelector('#send').disabled, 'the transcript renderer delayed Send');
+    prompt.dispatchEvent(new w.KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true}));
+    await waitFor(() => doc.querySelector('#messages').textContent === 'Send before terminal loads' && w.softlineResumeRenderer);
+    doc.querySelector('#transcript-toggle').click();
+    w.softlineResumeRenderer();
+    await waitFor(() => doc.querySelector('#transcript-screen .xterm')?.textContent.includes('Transcript before renderer'));
+    assert(!doc.querySelector('#transcript-screen').textContent.includes('Superseded transcript'),
+      'renderer startup replayed data from before the host reset');
+  } finally { w.softlineResumeRenderer?.(); stalled.remove(); URL.revokeObjectURL(renderer); }
+});
+for (const phase of ['upgrade', 'replay']) await uiCheck(`stalled startup ${phase} allows drafting`, async () => {
+  const stall = `<script>window.softlineTestStartupStall='${phase}';<\/script>`;
+  const stalled = startupFrame(startupPage.replace('<head>', '<head>' + stall), 390);
+  try {
+    const w = stalled.contentWindow;
+    await waitFor(() => phase === 'replay' ? w.softlineTestSocket?.readyState === 1 : w.softlineResumeStartup);
+    const doc = w.document, composer = doc.querySelector('#composer-area');
+    const prompt = doc.querySelector('#prompt');
+    assert(w.getComputedStyle(composer).visibility === 'visible' &&
+      doc.activeElement === prompt && doc.querySelector('#send').disabled,
+      'the offline composer was unavailable');
+    const top = composer.getBoundingClientRect().top;
+    prompt.value = 'Draft during startup';
+    prompt.dispatchEvent(new w.Event('input', {bubbles:true}));
+    const hint = doc.querySelector('#composer-hint');
+    assert(doc.querySelector('#send').disabled && /^(Connecting|Synchronizing)/.test(hint.textContent),
+      'the composer did not explain why Send was unavailable');
+    prompt.dispatchEvent(new w.KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true}));
+    w.softlineResumeStartup?.();
+    await waitFor(() => w.softlineTestSocket?.readyState === 1);
+    w.softlineTestSocket.reply({type:'transcript_open',id:'restored',title:'Restored transcript',rows:'24',columns:'80'});
+    w.softlineTestSocket.reply({type:'replay_end'});
+    assert(prompt.value === 'Draft during startup' && !doc.querySelector('#send').disabled &&
+      hint.textContent.startsWith('Enter to send') &&
+      !w.softlineTestSocket.sent.some(frame => new URLSearchParams(frame).get('action') === 'send'),
+      'startup recovery lost the draft or kept sending disabled');
+    assert(Math.abs(composer.getBoundingClientRect().top - top) < 1, 'startup recovery moved the composer');
+  } finally { stalled.remove(); }
+});
+for (const missing of [false, true]) await uiCheck(`populated reload stays docked under a self-only script policy (${missing ? 'missing layout asset' : 'layout asset available'})`, async () => {
+  const script = "history.replaceState({softlineDocked:true},'');" + bootstrap.slice(8, -9);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(script));
+  const hash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+  const csp = `<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'sha256-${hash}'">`;
+  // Allow the fixture's mock host, while keeping the page's inline scripts blocked.
+  const page = missing ? startupPage.replace('./startup-layout.js', './missing-layout.js') : startupPage;
+  const reloaded = startupFrame(page.replace(bootstrap, () => `${csp}<script>${script}<\/script>`));
+  try {
+    const w = reloaded.contentWindow;
+    await waitFor(() => w.softlineTestSocket?.readyState === 1);
+    const doc = w.document, chat = doc.querySelector('#chat'), composer = doc.querySelector('#composer-area');
+    assert(!chat.classList.contains('welcome-state') && w.getComputedStyle(composer).visibility === 'visible',
+      'the composer did not start docked');
+    const top = composer.getBoundingClientRect().top;
+    w.softlineTestSocket.reply({type:'reset'});
+    w.softlineTestSocket.reply({type:'delta',id:'earlier',role:'user',text:'Earlier message'});
+    w.softlineTestSocket.reply({type:'replay_end'});
+    assert(Math.abs(composer.getBoundingClientRect().top - top) < 1 &&
+      doc.querySelector('#messages').textContent.includes('Earlier message'), 'the composer moved or history was lost');
+  } finally { reloaded.remove(); }
+});
+await uiCheck('interrupted startup reveals the composer and preserves selected focus', async () => {
+  const interrupted = startupFrame(startupPage, 480, 340);
+  try {
+    const w = interrupted.contentWindow;
+    await waitFor(() => w.softlineTestSocket?.readyState === 1);
+    const doc = w.document, theme = doc.querySelector('#theme'), composer = doc.querySelector('#composer-area');
+    theme.focus({preventScroll:true});
+    w.softlineTestSocket.dispatchEvent(new w.Event('close'));
+    assert(w.getComputedStyle(composer).visibility === 'visible' &&
+      doc.querySelector('#connection').textContent === 'Reconnecting', 'interrupted replay kept the composer hidden');
+    assert(doc.activeElement === theme, 'revealing the composer stole focus from the theme control');
+  } finally { interrupted.remove(); }
+});
+await uiCheck('startup retry replaces partial output and keeps the draft', async () => {
+  const interrupted = startupFrame(startupPage);
+  try {
+    const w = interrupted.contentWindow;
+    await waitFor(() => w.softlineTestSocket?.readyState === 1);
+    const doc = w.document, socket = w.softlineTestSocket;
+    const prompt = doc.querySelector('#prompt'), send = doc.querySelector('#send');
+    const delta = {type:'delta',id:'partial',role:'user',text:'Earlier message',seq:'browser-fixture.1'};
+    socket.reply(delta);
+    socket.reply({type:'simulate_begin',id:'early',start:'0',pace:'0',submit:'0',mode:'q'});
+    socket.reply({type:'simulate_text',id:'early',text:'Early simulated prompt'});
+    socket.reply({type:'simulate_end',id:'early'});
+    await waitFor(() => socket.sent.some(frame => new URLSearchParams(frame).get('reason') === 'synchronizing'));
+    assert(!prompt.value && send.disabled && doc.querySelector('#connection').textContent === 'Synchronizing',
+      'partial replay changed the draft or appeared ready');
+    prompt.value = 'Draft during replay';
+    prompt.dispatchEvent(new w.Event('input', {bubbles:true}));
+    socket.dispatchEvent(new w.Event('close'));
+    await waitFor(() => w.softlineTestSocket !== socket && w.softlineTestSocket.readyState === 1);
+    const retry = w.softlineTestSocket;
+    assert(retry.url.searchParams.get('after') === '', 'retry kept the partial cursor');
+    retry.reply(delta);
+    retry.reply({type:'replay_end'});
+    assert(doc.querySelector('#messages').textContent === delta.text, 'reset-free retry duplicated the message');
+    assert(prompt.value === 'Draft during replay' && !send.disabled &&
+      doc.querySelector('#connection').textContent === 'Connected', 'replay lost the draft or did not become ready');
+  } finally { interrupted.remove(); }
+});
+await uiCheck('framed welcome uses the idle gap before shrinking', async () => {
+  const doc = frame.contentDocument;
+  const chat = doc.querySelector('#chat'), banner = doc.querySelector('#banner');
+  const welcomeText = doc.querySelector('#welcome-text');
+  const composer = doc.querySelector('#composer'), activity = doc.querySelector('#activity');
+  const mark = doc.createElement('iframe');
+  mark.className = 'welcome-banner-frame';
+  mark.width = mark.height = '248';
+  const previousWidth = frame.style.width, previousHeight = frame.style.height;
+  const near = (a, b) => Math.abs(a - b) < 1;
+  try {
+    frame.style.width = '900px';
+    banner.append(mark);
+    const overhead = frame.getBoundingClientRect().height - chat.getBoundingClientRect().height;
+    for (const [height, size, gap] of [[710, 248, 29], [580, 248, 13], [510, 233, 0]]) {
+      frame.style.height = `${height + overhead}px`;
+      await waitFor(() => near(chat.getBoundingClientRect().height, height));
+      const box = mark.getBoundingClientRect();
+      assert(near(box.width, size) && near(box.height, size), `incorrect frame size at ${height}px`);
+      assert(near(composer.getBoundingClientRect().top - box.bottom, gap), `incorrect gap at ${height}px`);
+    }
+    const promptTop = composer.getBoundingClientRect().top;
+    event({type:'status',text:'Preparing…',busy:'1'});
+    assert(activity.textContent === 'Preparing…' && near(composer.getBoundingClientRect().top, promptTop) &&
+      near(mark.getBoundingClientRect().bottom, activity.getBoundingClientRect().top),
+      'host status and framed welcome overlap');
+    event({type:'status',text:'',busy:'0'});
+    const caption = doc.createElement('p');
+    caption.textContent = 'Welcome to softline';
+    welcomeText.append(caption);
+    for (const height of [710, 510]) {
+      frame.style.height = `${height + overhead}px`;
+      await waitFor(() => near(chat.getBoundingClientRect().height, height));
+      assert(near(caption.getBoundingClientRect().top, mark.getBoundingClientRect().bottom),
+        `extra space before the framed welcome caption at ${height}px`);
+    }
+  } finally {
+    event({type:'status',text:'',busy:'0'});
+    mark.remove();
+    welcomeText.replaceChildren();
+    frame.style.width = previousWidth;
+    frame.style.height = previousHeight;
+  }
+});
 await uiCheck('toolbar toggle reclaims layout space and margins only inset chat', async () => {
   const w = frame.contentWindow, doc = frame.contentDocument;
   const toolbar = doc.querySelector('#toolbar'), workspace = doc.querySelector('#workspace');
@@ -221,6 +557,86 @@ function checkSplit(panel, neighbor, size, edge, contents, closing = false) {
 }
 const motionEnabled = frame.contentDocument.querySelector('link[href="./motion.css"]') &&
   frame.contentWindow.matchMedia('(prefers-reduced-motion: no-preference)').matches;
+{
+  function transitionFor(element, property) {
+    return element.getAnimations().find(animation => animation.transitionProperty === property);
+  }
+  function checkMotion(element, property, measure, entering) {
+    const animations = element.getAnimations();
+    const transition = animations.find(animation => animation.transitionProperty === property);
+    if (!motionEnabled) {
+      assert(!transition, `unexpected ${property} transition`);
+      return;
+    }
+    assert(transition, `missing ${property} transition`);
+    const duration = transition.effect.getTiming().duration;
+    try {
+      for (const animation of animations) animation.pause();
+      const sample = fraction => {
+        for (const animation of animations) animation.currentTime = duration * fraction;
+        return measure();
+      };
+      const start = sample(0), middle = sample(.5), end = sample(1);
+      assert(entering ? start < middle && middle < end : start > middle && middle > end,
+        `${property} jumped (${start}, ${middle}, ${end})`);
+    } finally { for (const animation of animations) animation.finish(); }
+  }
+  await uiCheck('jump arrow stays at the feed edge and respects the motion setting', async () => {
+    const w = frame.contentWindow, doc = frame.contentDocument;
+    const scroll = doc.querySelector('#scroll'), feed = doc.querySelector('#scroll-frame');
+    const arrow = doc.querySelector('#latest');
+    const opacity = () => Number(w.getComputedStyle(arrow).opacity);
+    try {
+      event({type:'delta',id:'arrow-motion',role:'assistant',text:'Scrollable output.\n\n'.repeat(85)});
+      event({type:'end',id:'arrow-motion'});
+      await waitFor(() => scroll.scrollHeight > scroll.clientHeight + 200);
+      scroll.scrollTop = scroll.scrollHeight;
+      await waitFor(() => arrow.hidden && w.getComputedStyle(arrow).display === 'none');
+      scroll.scrollTop = 100;
+      await waitFor(() => !arrow.hidden);
+      if (motionEnabled) await waitFor(() => transitionFor(arrow, 'opacity'));
+      checkMotion(arrow, 'opacity', opacity, true);
+      assert(Math.abs(feed.getBoundingClientRect().bottom - arrow.getBoundingClientRect().bottom - 14) < 1,
+        'the arrow is outside its feed anchor');
+      const start = scroll.scrollTop, end = scroll.scrollHeight - scroll.clientHeight;
+      arrow.click();
+      assert(arrow.hidden && arrow.inert, 'the exiting arrow stayed actionable');
+      checkMotion(arrow, 'opacity', opacity, false);
+      if (motionEnabled) await waitFor(() => scroll.scrollTop > start && scroll.scrollTop < end);
+      else assert(scroll.scrollTop >= end - 1, 'jump waited');
+      await waitFor(() => scroll.scrollTop >= end - 1 && !arrow.offsetHeight);
+    } finally { event({type:'reset'}); }
+  });
+  await uiCheck('approval layout stays anchored and respects the motion setting', async () => {
+    const doc = frame.contentDocument, id = 'approval-motion';
+    const area = doc.querySelector('#requests-area'), details = doc.querySelector('#request-details');
+    const panel = doc.querySelector('#request-form'), composer = doc.querySelector('#composer');
+    const height = element => () => element.getBoundingClientRect().height;
+    try {
+      event({type:'delta',id:'approval-motion-feed',role:'assistant',text:'Working.'});
+      const top = composer.getBoundingClientRect().top;
+      area.getBoundingClientRect();
+      event({type:'form_begin',id,source:'Test host'});
+      event({type:'form_text',id,text:'Review this example approval.'});
+      event({type:'form_action',id,choice:'accept',label:'Approve',kind:'collect'});
+      event({type:'form_end',id});
+      checkMotion(area, 'grid-template-rows', height(area), true);
+      doc.querySelector('#request-list button').click();
+      checkMotion(details, 'grid-template-rows', height(details), true);
+      assert(!panel.inert && details.getBoundingClientRect().height > 0 &&
+        Math.abs(composer.getBoundingClientRect().top - top) < 1,
+        'opening the approval displaced the composer');
+      doc.querySelector('#request-back').click();
+      assert(panel.hidden && panel.inert && doc.activeElement === doc.querySelector('#prompt'),
+        'the outgoing approval kept focus or stayed actionable');
+      checkMotion(details, 'grid-template-rows', height(details), false);
+      event({type:'form_dismiss',id});
+      checkMotion(area, 'grid-template-rows', height(area), false);
+      assert(area.getBoundingClientRect().height < 1 && Math.abs(composer.getBoundingClientRect().top - top) < 1,
+        'the collapsed approval left space or moved the composer');
+    } finally { event({type:'form_dismiss',id}); event({type:'reset'}); }
+  });
+}
 if (motionEnabled) await uiCheck('streamed lines ease the feed without moving the draft', async () => {
   const w = frame.contentWindow, doc = frame.contentDocument;
   const scroll = doc.querySelector('#scroll'), prompt = doc.querySelector('#prompt'), latest = doc.querySelector('#latest');

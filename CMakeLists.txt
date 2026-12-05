@@ -31,7 +31,7 @@ set(SL_TARGET_ID "" CACHE STRING "Release target identifier")
 # The shared-library ABI belongs to the source, not to build configuration.
 # Discard cache entries left by older configurations before selecting it.
 unset(SOFTLINE_ABI_VERSION CACHE)
-set(SOFTLINE_ABI_VERSION "6")
+set(SOFTLINE_ABI_VERSION "7")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -140,7 +140,8 @@ set(_sl_web_assets "${CMAKE_CURRENT_BINARY_DIR}/softline_www_assets.h")
 add_custom_command(OUTPUT "${_sl_web_assets}"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed-web-assets.py"
     "${CMAKE_CURRENT_SOURCE_DIR}" "${_sl_web_assets}"
-  DEPENDS scripts/embed-web-assets.py web/index.html web/softline.css web/softline.js
+  DEPENDS scripts/embed-web-assets.py web/index.html web/startup-layout.js
+          web/softline.css web/softline.js
           web/motion.css web/motion.js
           web/completion.js web/prompt.js web/forms.js web/images.js web/image-viewer.js web/transcripts.js
           web/terminal.html web/terminal.js web/terminal-panel.js web/pane-divider.js web/terminal.css vendor/xterm/xterm.mjs
@@ -229,6 +230,10 @@ if(SL_BUILD_SHARED)
     MACOSX_RPATH ON
     INSTALL_NAME_DIR "@rpath"
   )
+  # Keep older ABI links valid when untagged builds share a project version.
+  if(PROJECT_VERSION STREQUAL "0.0.0")
+    set_property(TARGET softline_shared PROPERTY VERSION "${SOFTLINE_ABI_VERSION}")
+  endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(softline_shared PRIVATE
       "LINKER:--version-script,${_softline_export_map}")
@@ -244,7 +249,13 @@ if(SL_BUILD_SHARED)
 endif()
 
 include(cmake/softline_local_runtime.cmake)
-include(cmake/softline_test_libmdf.cmake)
+if(SL_BUILD_EXAMPLES OR SL_BUILD_TESTS)
+  include(cmake/softline_test_libmdf.cmake)
+  softline_test_libmdf_supported(SOFTLINE_TEST_LIBMDF_SUPPORTED)
+  if(SOFTLINE_TEST_LIBMDF_SUPPORTED)
+    softline_find_test_libmdf("${PROJECT_SOURCE_DIR}")
+  endif()
+endif()
 
 if(UNIX AND (SL_BUILD_EXAMPLES OR SL_BUILD_TESTS))
   include(cmake/softline_queue_demo.cmake)

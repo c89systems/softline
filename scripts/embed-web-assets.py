@@ -6,6 +6,7 @@ root = pathlib.Path(sys.argv[1])
 output = pathlib.Path(sys.argv[2])
 assets = [
     ("/", "text/html; charset=utf-8", "web/index.html"),
+    ("/startup-layout.js", "text/javascript; charset=utf-8", "web/startup-layout.js"),
     ("/softline.css", "text/css; charset=utf-8", "web/softline.css"),
     ("/softline.js", "text/javascript; charset=utf-8", "web/softline.js"),
     ("/completion.js", "text/javascript; charset=utf-8", "web/completion.js"),
@@ -49,8 +50,14 @@ def read_assets(entries):
 
 if sys.argv[3:] == ["--demo"]:
     demo_assets = [
-        ("/assets/vectis-logo.svg", "image/svg+xml", "assets/vectis-logo.svg"),
-        ("/licenses/vectis-logo.txt", "text/plain; charset=utf-8", "assets/vectis-logo.LICENSE"),
+        ("/assets/c89-cube/index.html", "text/html; charset=utf-8", "assets/c89-cube/index.html"),
+        ("/assets/c89-cube/cube.css", "text/css; charset=utf-8", "assets/c89-cube/cube.css"),
+        ("/assets/c89-cube/c89-cube.js", "text/javascript; charset=utf-8", "assets/c89-cube/c89-cube.js"),
+        ("/assets/c89-cube/c89-cube-model.js", "text/javascript; charset=utf-8", "assets/c89-cube/c89-cube-model.js"),
+        ("/assets/c89-cube/c89-mark-clear.svg", "image/svg+xml", "assets/c89-cube/c89-mark-clear.svg"),
+        ("/assets/c89-cube/three.min.js", "text/javascript; charset=utf-8", "vendor/three.js/three.min.js"),
+        ("/licenses/c89-cube.txt", "text/plain; charset=utf-8", "assets/c89-cube/NOTICE"),
+        ("/licenses/three.js.txt", "text/plain; charset=utf-8", "vendor/three.js/LICENSE"),
     ]
     with output.open("w") as stream:
         stream.write("/* Generated: do not edit. */\n")

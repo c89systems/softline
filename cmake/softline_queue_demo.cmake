@@ -18,7 +18,10 @@ set(demo_assets "${PROJECT_BINARY_DIR}/softline_demo_assets.h")
 add_custom_command(OUTPUT "${demo_assets}"
   COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/embed-web-assets.py"
     "${PROJECT_SOURCE_DIR}" "${demo_assets}" --demo
-  DEPENDS scripts/embed-web-assets.py assets/vectis-logo.svg assets/vectis-logo.LICENSE
+  DEPENDS scripts/embed-web-assets.py
+    assets/c89-cube/index.html assets/c89-cube/cube.css assets/c89-cube/c89-cube.js
+    assets/c89-cube/c89-cube-model.js assets/c89-cube/c89-mark-clear.svg assets/c89-cube/NOTICE
+    vendor/three.js/three.min.js vendor/three.js/LICENSE
   VERBATIM)
 target_sources(web_chat PRIVATE "${demo_assets}")
 target_include_directories(web_chat PRIVATE "${PROJECT_BINARY_DIR}")

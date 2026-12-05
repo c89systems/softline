@@ -7,12 +7,21 @@ const numberPattern = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/u;
 const integerPattern = /^-?(?:0|[1-9]\d*)$/u;
 const encoder = new TextEncoder();
 
+function formSignature(form) {
+  return JSON.stringify([form.source, form.message,
+    [...form.fields.values()].map(({ field, kind, label, required, initial, options }) =>
+      [field, kind, label, required, initial, options]),
+    form.actions]);
+}
+
 export class FormPanel {
-  constructor(document, send, focusPrompt) {
+  constructor(document, send, focusPrompt, isReady) {
     this.document = document;
     this.send = send;
     this.focusPrompt = focusPrompt;
+    this.isReady = isReady;
     this.requests = new Map();
+    this.drafts = new Map();
     this.buttons = new Map();
     this.section = document.getElementById('requests');
     this.list = document.getElementById('request-list');
@@ -61,7 +70,7 @@ export class FormPanel {
     document.addEventListener('keydown', event => {
       if (event.defaultPrevented || event.isComposing || event.repeat || !event.altKey ||
           event.ctrlKey || event.shiftKey || event.metaKey || event.key.toLowerCase() !== 'a' ||
-          !this.requests.size) return;
+          !this.isReady() || !this.hasRequests) return;
       const forms = [...this.requests.values()];
       const next = (forms.indexOf(this.active) + 1) % forms.length;
       event.preventDefault();
@@ -69,8 +78,24 @@ export class FormPanel {
     });
   }
 
-  reset() {
+  get hasRequests() { return this.requests.size > 0; }
+
+  finishReplay() {
+    // The host has finished announcing its pending requests.
+    this.drafts.clear();
+  }
+
+  reset({ preserveDrafts = false, captureDrafts = false } = {}) {
     this.leave(this.panel.contains(this.document.activeElement));
+    if (!preserveDrafts) this.drafts.clear();
+    if (captureDrafts) {
+      for (const form of this.requests.values()) {
+        const entries = [...form.fields];
+        if (form.pending || (!form.restoredDraft && !entries.some(([, field]) => field.read))) continue;
+        const fields = entries.map(([id, field]) => [id, field.initial, field.selection]);
+        this.drafts.set(form.id, { signature: form.signature, fields });
+      }
+    }
     this.staging = null;
     this.requests.clear();
     this.updateList();
@@ -87,6 +112,7 @@ export class FormPanel {
       this.active.errorText = this.error.textContent;
     }
     this.active = null;
+    this.panel.inert = true;
     this.panel.hidden = true;
     this.panel.removeAttribute('aria-labelledby');
     this.updateList();
@@ -94,14 +120,17 @@ export class FormPanel {
   }
 
   updateList() {
-    this.section.hidden = !this.requests.size;
+    this.section.hidden = !this.isReady() || !this.hasRequests;
     for (const [id, button] of this.buttons) {
       if (this.requests.has(id)) continue;
       if (this.document.activeElement === button) this.focusPrompt();
       button.remove();
       this.buttons.delete(id);
     }
+    if (this.section.hidden) return;
     for (const form of this.requests.values()) {
+      // The completed, available form now owns its restored field values.
+      this.drafts.delete(form.id);
       let button = this.buttons.get(form.id);
       if (!button) {
         button = this.document.createElement('button');
@@ -125,6 +154,7 @@ export class FormPanel {
       return;
     }
     if (event.type === 'form_dismiss') {
+      this.drafts.delete(event.id);
       this.requests.delete(event.id);
       if (this.active?.id === event.id)
         this.leave(this.panel.contains(this.document.activeElement));
@@ -179,6 +209,13 @@ export class FormPanel {
         if (form.actions.length && !this.requests.has(form.id)) {
           form.kind = form.actions.some(action => action.kind === 'answer')
             ? 'Question' : form.fields.size ? 'Form' : 'Approval';
+          form.signature = formSignature(form);
+          const draft = this.drafts.get(form.id);
+          if (draft && draft.signature === form.signature) {
+            for (const [id, initial, selection] of draft.fields)
+              Object.assign(form.fields.get(id), { initial, selection });
+            form.restoredDraft = true;
+          } else this.drafts.delete(form.id);
           this.requests.set(form.id, form);
           this.updateList();
           return true;
@@ -188,7 +225,7 @@ export class FormPanel {
   }
 
   show(form) {
-    if (this.requests.get(form.id) !== form) return;
+    if (!this.isReady() || this.requests.get(form.id) !== form) return;
     if (this.active !== form) this.leave();
     else {
       if (!this.panel.contains(this.document.activeElement)) {
@@ -225,6 +262,7 @@ export class FormPanel {
     }
     this.wait(!!form.pending);
     this.panel.hidden = false;
+    this.panel.inert = false;
     this.panel.scrollTop = 0;
     this.updateList();
     const field = form.fields.values().next().value;

@@ -321,7 +321,7 @@ export class Prompt {
         if (item?.action) this.choose(item);
         else this.enqueue(() => this.choose(item));
       }
-      else this.enqueue(() => this.options.submit(event.altKey));
+      else this.options.requestSubmit(event.altKey, event.repeat);
       return;
     }
     if (key === 'Tab' && this.model.active()) { event.preventDefault(); this.enqueue(() => this.model.tab()); return; }

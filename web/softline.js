@@ -10,22 +10,53 @@ function randomId() {
 }
 const $ = id => document.getElementById(id);
 const prompt = $('prompt'), scroll = $('scroll'), messages = $('messages'), toolbar = $('toolbar');
-const chat = $('chat');
+const chat = $('chat'), stopResponse = $('stop-response');
+if (window.history?.state?.softlineDocked) chat.classList.remove('welcome-state');
 const previews = new ImagePreviews(document, window, { notice: toast });
 const requestLimit = 32;
-const state = { socket: null, online: false, follow: true, messages: new Map(),
-  replaying: false, started: false,
+const syncIdleMs = 10000;
+const settingsTimeoutMs = 2000;
+const state = { socket: null, sessionReceived: false, follow: true, messages: new Map(),
+  replaying: false, started: false, busy: false, generating: null, generation: '', stopRequest: null,
   queue: new Map(), seq: '', upload: null,
-  view: randomId(), generation: 0, imageLimit: 32 * 1024 * 1024,
-  queueDelay: 500, queueTimer: null, pending: new Map(), recovery: [], epoch: null,
-  images: true, attachments: [], requestSeq: 0, approval: null, edit: null,
-  editPending: null, canEdit: false, terminal: '', promptDisabled: false, restorePromptAfterTerminal: false,
+  view: randomId(), sessionImageLimit: null, configImageLimit: null,
+  queueDelay: null, queueTimer: null, pending: new Map(), recovery: [], epoch: null,
+  attachments: [], requestSeq: 0, approval: null, edit: null,
+  editPending: null, canEdit: false, canPromoteEdit: false, terminal: '', promptDisabled: false, restorePromptAfterTerminal: false,
   promptExplicitDisabled: false, promptReason: '', terminalPromptLock: false, terminalHandoffs: 0,
   terminalUnlockCommand: '', promptTrim: true };
 const hasPromptText = text => state.promptTrim ? /\P{White_Space}/u.test(text) : !!text;
+const isReady = () => !!sessionSocket() && !state.replaying;
+const imageLimit = () => state.sessionImageLimit ?? state.configImageLimit;
+function readImageLimit(value) {
+  const limit = Number(value);
+  return value != null && Number.isSafeInteger(limit) && limit >= 0 ? limit : null;
+}
 const icon = () => $('copy-icon').content.cloneNode(true);
-let toastTimer, simulation = null, simulationInput = null;
-function toast(text) { $('toast').textContent = text; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3500); }
+let toastTimer, connectionToast = false, simulation = null, simulationInput = null;
+function hideToast() {
+  clearTimeout(toastTimer);
+  $('toast').hidden = true;
+  connectionToast = false;
+}
+function toast(text, untilConnected = false) {
+  clearTimeout(toastTimer);
+  $('toast').textContent = text;
+  $('toast').hidden = false;
+  connectionToast = untilConnected;
+  toastTimer = setTimeout(hideToast, 3500);
+}
+function notifyUnavailableConnection() {
+  const status = $('connection').textContent;
+  const message = status === 'Connecting' || status === 'Synchronizing' ? status : 'Disconnected';
+  toast(`${message}. Your draft is kept.`, true);
+}
+function setConnectionStatus(status) {
+  $('connection').textContent = status;
+  $('composer-hint').textContent = status === 'Connected'
+    ? 'Enter to send · Shift+Enter for a new line · Alt+Enter to steer'
+    : `${status}…`;
+}
 function preference(id, fallback) {
   let value = fallback;
   try { value = localStorage.getItem(`softline.${id}`) || fallback; } catch {}
@@ -51,14 +82,47 @@ function toggleToolbar() {
   if (restoreFocus && !editor.focus()) scroll.focus({ preventScroll: true });
   editor.showMenu();
 }
-function send(action, fields = {}) {
-  if (state.online && state.socket?.readyState === WebSocket.OPEN) {
-    try { state.socket.send(new URLSearchParams({ action, view: state.view, ...fields }).toString()); return true; } catch {}
-  }
-  toast('Disconnected. Your draft is kept.'); return false;
+const draftActions = new Set(['complete', 'image_begin', 'image_end', 'image_cancel']);
+function sessionSocket() {
+  return state.sessionReceived && state.socket?.readyState === WebSocket.OPEN ? state.socket : null;
 }
-const formPanel = new FormPanel(document, send, () => prompt.focus({ preventScroll: true }));
+function send(action, fields = {}) {
+  const socket = sessionSocket();
+  if (socket && (isReady() || draftActions.has(action))) {
+    try { socket.send(new URLSearchParams({ action, view: state.view, ...fields }).toString()); return true; } catch {}
+  }
+  notifyUnavailableConnection();
+  return false;
+}
+function cancelResponse(active = state.generating) {
+  if (!active || state.stopRequest || !isReady()) return;
+  const request = randomId();
+  if (!send('cancel', state.generation ? { request, generation: state.generation } : { request })) return;
+  state.stopRequest = request;
+  renderStopResponse();
+}
+function renderStopResponse() {
+  stopResponse.setAttribute('aria-disabled', String(!!state.stopRequest));
+  const hidden = !state.generating || !isReady();
+  if (stopResponse.hidden === hidden) return;
+  const restoreFocus = hidden && document.activeElement === stopResponse;
+  stopResponse.hidden = hidden;
+  if (restoreFocus && !editor.focus()) scroll.focus({ preventScroll: true });
+}
+function setActivity(busy, text = '', generating = null, generation = '') {
+  const changed = busy !== state.busy;
+  state.busy = busy;
+  state.generating = generating;
+  if (!(generating ?? busy) || generation !== state.generation) state.stopRequest = null;
+  state.generation = generation;
+  const label = $('activity');
+  label.textContent = label.title = text;
+  renderStopResponse();
+  if (changed) updateQueueSendButtons();
+}
+const formPanel = new FormPanel(document, send, () => prompt.focus({ preventScroll: true }), isReady);
 function resizePrompt() {
+  renderStopResponse();
   // Simulated input only appends, so it can measure growth at the current height.
   if (!simulation) prompt.style.height = 'auto';
   const projection = $('prompt-projection');
@@ -66,36 +130,71 @@ function resizePrompt() {
   const height = `${Math.min(Math.max(prompt.scrollHeight, projection.hidden ? 0 : projection.scrollHeight), 200)}px`;
   if (prompt.style.height !== height) prompt.style.height = height;
   if (prompt.clientWidth) projection.style.width = `${prompt.clientWidth}px`;
-  $('send').disabled = state.promptDisabled || !state.online || !hasPromptText(prompt.value) || !!state.attachments.length;
+  $('send').disabled = state.promptDisabled || !isReady() || !hasPromptText(prompt.value) || !!state.attachments.length;
   previews.draft();
 }
-function follow(immediate = false) {
-  if (state.follow && scroll.dispatchEvent(new CustomEvent('softline:feed-follow', { cancelable: true, detail: immediate })))
+function follow(reason = 'stream') {
+  if (state.follow && scroll.dispatchEvent(new CustomEvent('softline:feed-follow', { cancelable: true, detail: reason })))
     scroll.scrollTop = scroll.scrollHeight;
+}
+const latest = $('latest');
+function showLatest(show) {
+  latest.inert = latest.hidden = !show;
 }
 scroll.addEventListener('scroll', () => {
   if (!scroll.dispatchEvent(new Event('softline:feed-scroll', { cancelable: true }))) return;
   state.follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 65;
-  $('latest').hidden = state.follow;
+  showLatest(!state.follow);
 }, { passive: true });
-$('latest').addEventListener('click', () => { state.follow = true; follow(true); $('latest').hidden = true; });
+latest.addEventListener('click', () => { state.follow = true; follow('latest'); showLatest(false); });
 let promptWidth = prompt.clientWidth;
 const followResize = new ResizeObserver(entries => {
   if (prompt.clientWidth !== promptWidth) {
     promptWidth = prompt.clientWidth;
     resizePrompt();
   }
-  follow(entries.some(entry => entry.target === scroll));
+  follow(entries.some(entry => entry.target === scroll) ? 'resize' : 'stream');
 });
 followResize.observe(messages); followResize.observe(scroll); followResize.observe(prompt);
-function showWelcome() {
-  if (!state.replaying && !state.started) chat.classList.add('welcome-state');
+function updateWelcome(animate = false, remember = true) {
+  if (state.started) {
+    if (animate && chat.classList.contains('welcome-state')) chat.dispatchEvent(new Event('softline:composer-dock'));
+    chat.classList.remove('welcome-state');
+  } else {
+    chat.classList.add('welcome-state');
+  }
+  // A reload can put the composer in its last known position before replay.
+  if (remember) {
+    const history = window.history;
+    try {
+      if (!!history?.state?.softlineDocked !== state.started)
+        history.replaceState({ ...history.state, softlineDocked: state.started }, '');
+    } catch {}
+  }
 }
 function leaveWelcome() {
+  if (state.started) return;
   state.started = true;
-  if (!chat.classList.contains('welcome-state')) return;
-  if (!state.replaying) chat.dispatchEvent(new Event('softline:composer-dock'));
-  chat.classList.remove('welcome-state');
+  if (!state.replaying) updateWelcome(true);
+}
+function finishSynchronization() {
+  if (!isReady()) return;
+  setConnectionStatus('Connected');
+  if (connectionToast) hideToast();
+  formPanel.updateList();
+  for (const item of state.pending.values()) send(item.action, item.fields);
+}
+function finishReplay(complete) {
+  if (!state.replaying) return;
+  if (state.queue.size || (complete && formPanel.hasRequests)) state.started = true;
+  state.replaying = false;
+  if (complete || state.started) updateWelcome(false, complete);
+  resizePrompt();
+  queue();
+  if (complete) {
+    formPanel.finishReplay();
+    finishSynchronization();
+  }
 }
 function feedTimestamp(text) {
   const stamp = document.createElement('div');
@@ -170,29 +269,77 @@ function appendMessage(m, text, kind, final = false) {
     if (text) m.block.append(text);
   } else previews.append(m.body, text, m, final);
 }
+function focusedApproval() {
+  const focus = state.approval;
+  const item = focus && state.queue.get(focus.id);
+  return item?.held === '1' && item.revision === focus.revision ? item : null;
+}
+function isPromotable(item) {
+  return item?.waitingSince === null && item.stopped === '1' &&
+    item.held !== '1' && item.mode !== 'pending';
+}
+function canPromoteQueueItem() {
+  return isReady() && !state.busy && !state.promptDisabled;
+}
+function visibleQueueSend(item) {
+  if (!isPromotable(item) || !canPromoteQueueItem()) return false;
+  const list = $('queue');
+  const row = [...list.children].find(entry => entry.dataset.id === item.id);
+  const button = row && [...row.children].find(control => control.dataset.action === 'promote');
+  if (list.hidden || !button || button.disabled) return false;
+  const bounds = list.getBoundingClientRect(), rect = button.getBoundingClientRect();
+  return rect.bottom > rect.top && rect.right > rect.left &&
+    rect.top >= Math.max(0, bounds.top) && rect.bottom <= Math.min(window.innerHeight, bounds.bottom) &&
+    rect.left >= Math.max(0, bounds.left) && rect.right <= Math.min(window.innerWidth, bounds.right);
+}
+function updateQueueSendButtons() {
+  const disabled = !canPromoteQueueItem();
+  for (const row of $('queue').children)
+    for (const control of row.children)
+      if (control.dataset.action === 'promote') control.disabled = disabled;
+}
 function queue() {
   clearTimeout(state.queueTimer);
+  if (state.replaying) return;
   const restoreFocus = $('queue').contains(document.activeElement);
-  const focused = state.approval && state.queue.get(state.approval.id);
-  if (!focused || focused.revision !== state.approval.revision || focused.held !== '1') state.approval = null;
+  if (!focusedApproval()) state.approval = null;
   $('queue').replaceChildren();
   const oldest = [...state.queue.values()].find(item => item.held === '1');
   if (state.approval?.id !== oldest?.id) state.approval = null;
+  const now = performance.now();
   let due = Infinity;
   for (const item of state.queue.values()) {
-    if (item.held !== '1' && item.visibleAt > performance.now()) { due = Math.min(due, item.visibleAt); continue; }
+    if (item.held !== '1' && item.waitingSince !== null) {
+      if (state.queueDelay === null) continue;
+      const visibleAt = item.waitingSince + state.queueDelay;
+      if (visibleAt > now) { due = Math.min(due, visibleAt); continue; }
+    }
+    item.waitingSince = null;
     const row = document.createElement('div'), label = document.createElement('b'), text = document.createElement('span');
     row.className = `queue-item${state.approval?.id === item.id ? ' approval-focused' : ''}`; label.className = 'queue-badge';
     row.tabIndex = -1;
     row.dataset.id = item.id;
-    row.addEventListener('keydown', event => editor.key(event));
+    row.addEventListener('keydown', event => {
+      if ((event.key === 'Enter' || event.key === ' ') && !event.altKey && !event.ctrlKey &&
+          !event.metaKey && !event.shiftKey && event.target.closest('button')) return;
+      editor.key(event);
+    });
     label.textContent = item.held === '1' ? 'A' : item.mode === 'steer' ? 'S' : item.mode === 'pending' ? 'P' : 'Q';
     text.textContent = item.text; row.append(label, text);
-    for (const action of item.held === '1' ? ['approve', 'edit', 'reject'] : ['edit']) {
+    const actions = item.held === '1' ? ['approve', 'edit', 'reject'] : ['edit'];
+    if (isPromotable(item)) actions.unshift('promote');
+    for (const action of actions) {
       if (action === 'edit' && !state.canEdit) continue;
-      const button = document.createElement('button'); button.type = 'button'; button.textContent = { approve: 'Approve', edit: 'Edit', reject: 'Reject' }[action];
-      button.disabled = !state.online || item.mode === 'pending' || (item.held === '1' && oldest !== item);
-      button.addEventListener('click', () => action === 'edit' ? editQueue(item) : decide(action, item)); row.append(button);
+      const button = document.createElement('button'); button.type = 'button'; button.textContent = { approve: 'Approve', edit: 'Edit', reject: 'Reject', promote: 'Send' }[action];
+      button.dataset.action = action;
+      button.disabled = action === 'promote' ? !canPromoteQueueItem() :
+        !isReady() || item.mode === 'pending' || (item.held === '1' && oldest !== item);
+      button.addEventListener('click', () => {
+        if (action === 'edit') editQueue(item);
+        else if (action === 'promote') promoteQueueItem(item);
+        else decide(action, item);
+      });
+      row.append(button);
     }
     $('queue').append(row);
   }
@@ -207,15 +354,31 @@ function queue() {
   editor?.showMenu();
 }
 function decide(action, item) {
+  if (!isReady()) return;
   const oldest = [...state.queue.values()].find(candidate => candidate.held === '1');
   if (!item || item !== oldest) { toast('Focus the oldest approval first.'); return; }
   if (send(action, { id: item.id, revision: item.revision })) { state.approval = null; queue(); prompt.focus(); }
 }
+function promoteQueueItem(selected) {
+  if (!canPromoteQueueItem() || !isPromotable(selected)) return;
+  const item = state.queue.get(selected.id);
+  if (!isPromotable(item) || item.revision !== selected.revision) return;
+  if ([...state.pending.values()].some(entry => entry.action === 'promote' &&
+      entry.fields.id === item.id && entry.fields.revision === item.revision)) return;
+  if (sendRequest('promote', { id: item.id, revision: item.revision })) editor.focus();
+}
+function updateEditSend() {
+  $('queue-edit-send').hidden = $('queue-edit-send-hint').hidden = !state.canPromoteEdit;
+  $('queue-edit-send').disabled = !state.edit || !!state.editPending || state.promptDisabled;
+}
 function editQueue(item) {
-  if (!state.canEdit || !state.online || !item || item.mode === 'pending') { toast('No editable queued message is available.'); return; }
+  if (!isReady() || !state.canEdit || !item || item.mode === 'pending' || state.queue.get(item.id) !== item) {
+    toast('No editable queued message is available.'); return;
+  }
   if (state.edit) { $('queue-editor').showModal(); $('queue-edit-text').focus(); return; }
   state.edit = { id: item.id, revision: item.revision, original: item.text };
   $('queue-edit-save').disabled = $('queue-edit-cancel').disabled = $('queue-edit-text').disabled = false;
+  updateEditSend();
   $('queue-edit-text').value = item.text; $('queue-edit-error').textContent = '';
   $('queue-editor').showModal(); $('queue-edit-text').focus();
 }
@@ -224,15 +387,15 @@ function toolbarAction() {
 }
 function actionItems() {
   const oldest = [...state.queue.values()].find(item => item.held === '1');
-  const focused = state.approval && state.queue.get(state.approval.id);
+  const focused = focusedApproval(), ready = isReady();
   return [
     { id: 'focus', label: 'Focus prompt', description: 'Esc' },
     toolbarAction(),
-    { id: 'terminal', label: terminalPanel.frame ? 'Close terminal' : 'Open terminal', description: state.terminal ? 'Ctrl+`' : 'Ctrl+` · host terminal unavailable', disabled: !terminalPanel.frame && (!state.online || !state.terminal) },
-    { id: 'edit', label: 'Edit queued message', description: 'Ctrl+Shift+Enter', disabled: !state.online || !state.canEdit || ![...state.queue.values()].some(item => item.mode !== 'pending') },
-    { id: 'approvals', label: 'Focus approvals', description: 'Ctrl+Shift+1', disabled: !oldest },
-    { id: 'approve', label: 'Approve focused request', description: 'Ctrl+Shift+2', disabled: !state.online || !focused },
-    { id: 'reject', label: 'Reject focused request', description: 'Ctrl+Shift+3', disabled: !state.online || !focused },
+    { id: 'terminal', label: terminalPanel.frame ? 'Close terminal' : 'Open terminal', description: state.terminal ? 'Ctrl+`' : 'Ctrl+` · host terminal unavailable', disabled: !terminalPanel.frame && (!ready || !state.terminal) },
+    { id: 'edit', label: 'Edit queued message', description: 'Ctrl+Shift+Enter', disabled: !ready || !state.canEdit || ![...state.queue.values()].some(item => item.mode !== 'pending') },
+    { id: 'approvals', label: 'Focus approvals', description: 'Ctrl+Shift+1', disabled: state.replaying || !oldest },
+    { id: 'approve', label: 'Approve focused request', description: 'Ctrl+Shift+2', disabled: !ready || !focused },
+    { id: 'reject', label: 'Reject focused request', description: 'Ctrl+Shift+3', disabled: !ready || !focused },
     { id: 'stash', label: 'Stash draft', description: 'Ctrl+Shift+7', disabled: !editor.canStashDraft },
     { id: 'append-stash', label: 'Append stashed draft', description: 'Ctrl+Shift+8', disabled: !editor.stashedDraft }
   ];
@@ -245,14 +408,15 @@ function promptAction(action) {
   } else if (action === 'toolbar') {
     toggleToolbar();
   } else if (action === 'approvals') {
+    if (state.replaying) return;
     const item = [...state.queue.values()].find(candidate => candidate.held === '1');
     if (!item) { toast('No approvals are waiting.'); return; }
     state.approval = { id: item.id, revision: item.revision }; queue();
     [...$('queue').children].find(row => row.dataset.id === item.id)?.focus();
   } else if (action === 'approve' || action === 'reject') {
-    decide(action, state.approval && state.queue.get(state.approval.id));
+    decide(action, focusedApproval());
   } else if (action === 'edit') {
-    editQueue(state.approval ? state.queue.get(state.approval.id) : [...state.queue.values()].filter(item => item.mode !== 'pending').at(-1));
+    editQueue(state.approval ? focusedApproval() : [...state.queue.values()].filter(item => item.mode !== 'pending').at(-1));
   } else if (action === 'stash' || action === 'append-stash') {
     editor.enqueue(() => {
       if (!editor.focus()) return;
@@ -262,50 +426,67 @@ function promptAction(action) {
     });
   } else if (action === 'terminal') {
     if (terminalPanel.frame) terminalPanel.close();
-    else if (state.online && state.terminal) terminalPanel.open(state.terminal);
+    else if (isReady() && state.terminal) terminalPanel.open(state.terminal);
     else toast('The host has not enabled a browser terminal.');
   }
 }
 $('queue-edit-cancel').addEventListener('click', () => { if (!state.editPending) $('queue-editor').close(); });
 $('queue-editor').addEventListener('cancel', event => { if (state.editPending) event.preventDefault(); });
 $('queue-editor').addEventListener('close', () => { state.edit = null; prompt.focus(); });
-function saveEdit() {
+function saveEdit(promote = false) {
   if (!state.edit || state.editPending) return;
+  if (promote && (!state.canPromoteEdit || state.promptDisabled)) return;
   const text = $('queue-edit-text').value;
-  if (text === state.edit.original) { $('queue-editor').close(); return; }
+  if (!promote && text === state.edit.original) { $('queue-editor').close(); return; }
+  if (!isReady()) {
+    $('queue-edit-error').textContent = state.replaying ? 'The queue is synchronizing. Your edit is kept.' : 'Disconnected. Your edit is kept.';
+    return;
+  }
   if (!hasPromptText(text) || new TextEncoder().encode(text).length > 128 * 1024) { $('queue-edit-error').textContent = 'Use nonempty text within 128 KiB.'; return; }
   if (state.pending.size >= requestLimit) { $('queue-edit-error').textContent = 'Wait for the host to confirm pending requests.'; return; }
-  const request = randomId(), fields = { id: state.edit.id, revision: state.edit.revision, text, request, request_seq: ++state.requestSeq };
-  if (send('edit', fields)) {
-    state.editPending = request; state.pending.set(request, { action: 'edit', fields, text });
+  const fields = { id: state.edit.id, revision: state.edit.revision, text };
+  if (promote) fields.promote = '1';
+  const request = sendRequest('edit', fields);
+  if (request) {
+    state.editPending = request;
     $('queue-edit-save').disabled = $('queue-edit-cancel').disabled = $('queue-edit-text').disabled = true;
-    $('queue-edit-error').textContent = 'Saving…';
+    updateEditSend();
+    $('queue-edit-error').textContent = promote ? 'Sending…' : 'Saving…';
   }
 }
 $('queue-edit-form').addEventListener('submit', event => { event.preventDefault(); saveEdit(); });
+$('queue-edit-send').addEventListener('click', () => saveEdit(true));
 $('queue-edit-text').addEventListener('keydown', event => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing) {
-    event.preventDefault(); saveEdit();
+  if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey &&
+      !event.isComposing && (!event.altKey || state.canPromoteEdit)) {
+    event.preventDefault();
+    if (!event.repeat) saveEdit(event.altKey);
   }
 });
-function editResult(request, error) {
+function editResult(request, error, savedRevision, item) {
   if (request !== state.editPending) return;
   state.editPending = null;
   $('queue-edit-save').disabled = $('queue-edit-cancel').disabled = $('queue-edit-text').disabled = false;
-  if (error) $('queue-edit-error').textContent = error;
-  else $('queue-editor').close();
+  updateEditSend();
+  if (error) {
+    if (savedRevision && item?.action === 'edit' && state.edit) {
+      state.edit.revision = savedRevision;
+      state.edit.original = item.fields.text;
+    }
+    $('queue-edit-error').textContent = error;
+  } else $('queue-editor').close();
 }
 function keepForRecovery(items) {
   state.recovery = state.recovery.concat(items).slice(-requestLimit);
   editor.showMenu();
 }
-function requestResult(request, error) {
-  editResult(request, error);
+function requestResult(request, error, savedRevision) {
   let item = state.pending.get(request);
   state.pending.delete(request);
   const index = state.recovery.findIndex(entry => entry.unconfirmedEpoch === state.epoch && entry.fields.request === request);
   if (index >= 0) [item] = state.recovery.splice(index, 1);
-  if (error && item) keepForRecovery({ action: item.action, fields: item.fields, text: item.text });
+  editResult(request, error, savedRevision, item);
+  if (error && item?.text) keepForRecovery({ action: item.action, fields: item.fields, text: item.text });
   else if (index >= 0) editor.showMenu();
 }
 // Keep in-flight image insertion points attached to edits, including the
@@ -320,7 +501,7 @@ function adjustAnchors({ at, removed, inserted, syntax }) {
   }
 }
 const editor = new Prompt({
-  document, send, resize: resizePrompt, toast, submit,
+  document, send, resize: resizePrompt, toast, requestSubmit,
   mutate: (before, after, edit) => {
     if (before === after) return;
     stopSimulation('manual_input');
@@ -330,10 +511,10 @@ const editor = new Prompt({
   actions: actionItems, action: promptAction,
   lockedActions: () => [
     ...(canUnlockPrompt() ? [{ id: 'terminal-unlock', label: state.terminalUnlockCommand,
-      description: 'Allow typing while terminals are open', disabled: !state.online }] : []),
+      description: 'Allow typing while terminals are open', disabled: !isReady() }] : []),
     ...(toolbar.hidden ? [toolbarAction()] : [])
   ],
-  images: () => state.images, recovery: () => state.recovery,
+  images: () => imageLimit() > 0, recovery: () => state.recovery,
   recovered: item => { state.recovery = state.recovery.filter(candidate => candidate !== item); },
   imagePicker: () => $('image-input').click(),
   cancelImages: () => {
@@ -343,8 +524,12 @@ const editor = new Prompt({
   cancel: () => {
     if (state.approval) { state.approval = null; queue(); prompt.focus(); return; }
     if (state.attachments.length) cancelUploads('Image uploads cancelled.');
-    else if (state.busy) send('cancel');
+    else cancelResponse(state.generating ?? state.busy);
   }
+});
+stopResponse.addEventListener('click', () => cancelResponse());
+stopResponse.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && event.repeat) event.preventDefault();
 });
 window.addEventListener('focus', () => editor.focus(true));
 window.addEventListener('keydown', event => {
@@ -357,7 +542,8 @@ const terminalPanel = new TerminalPanel({ document, window, toggleToolbar, openi
   state.restorePromptAfterTerminal = !editor.focus();
   if (state.restorePromptAfterTerminal) scroll.focus({ preventScroll: true });
 } });
-const transcripts = new Transcripts(document, window);
+let restartReplay;
+const transcripts = new Transcripts(document, window, { requestReplay: () => restartReplay() });
 function promptState(disabled, text = '') {
   state.promptExplicitDisabled = disabled; state.promptReason = text;
   updatePromptState();
@@ -372,6 +558,7 @@ function updatePromptState() {
   const disabled = state.promptExplicitDisabled || (state.terminalPromptLock && state.terminalHandoffs > 0);
   const wasDisabled = state.promptDisabled;
   state.promptDisabled = disabled; prompt.readOnly = disabled;
+  updateEditSend();
   prompt.setAttribute('aria-disabled', String(disabled));
   prompt.title = disabled ? state.promptExplicitDisabled ? state.promptReason || 'The host has paused prompt input.' : 'A terminal handoff is active.' : '';
   $('composer').dataset.disabled = disabled ? '1' : '0';
@@ -380,29 +567,35 @@ function updatePromptState() {
   if (disabled && !wasDisabled) { stopSimulation('prompt_locked'); editor.suspend(); }
   else if (!disabled && wasDisabled) {
     editor.hideMenu();
-    if (state.online) editor.connected();
+    if (state.sessionReceived) editor.connected();
     editor.focus(!(state.restorePromptAfterTerminal && document.activeElement === scroll));
     state.restorePromptAfterTerminal = false;
   }
   if (disabled) editor.showMenu();
   resizePrompt();
+  if (disabled !== wasDisabled) updateQueueSendButtons();
 }
-function sendPrompt(text, action) {
+function sendRequest(action, fields) {
   if (state.pending.size >= requestLimit) {
-    toast('Wait for the host to confirm pending prompts.');
+    toast('Wait for the host to confirm pending requests.');
     return false;
   }
-  const request = randomId(), fields = { text, request, request_seq: ++state.requestSeq };
+  const request = randomId();
+  fields = { ...fields, request, request_seq: ++state.requestSeq };
   if (!send(action, fields)) return false;
-  state.pending.set(request, { action, fields, text });
-  leaveWelcome();
+  state.pending.set(request, { action, fields, text: fields.text });
+  return request;
+}
+function sendPrompt(text, action) {
+  const request = sendRequest(action, { text });
+  if (request) leaveWelcome();
   return request;
 }
 function reportSimulation(id, status, details = {}) {
   if (id === undefined) return;
   const socket = state.socket, epoch = state.epoch;
   queueMicrotask(() => {
-    if (!state.online || state.socket !== socket || state.epoch !== epoch ||
+    if (!state.sessionReceived || state.socket !== socket || state.epoch !== epoch ||
         socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount >= 64 * 1024) return;
     try {
       socket.send(new URLSearchParams({ action: 'simulation_status', view: state.view, id, status, ...details }).toString());
@@ -419,7 +612,7 @@ function stopSimulation(reason) {
   if (reason && job) reportSimulation(job.id, 'cancelled', { reason });
 }
 function simulationUnavailable() {
-  if (!state.online) return 'offline';
+  if (!isReady()) return state.sessionReceived ? 'synchronizing' : 'offline';
   if (state.promptDisabled) return 'prompt_locked';
   if (state.attachments.length) return 'image_pending';
   return '';
@@ -442,7 +635,8 @@ function simulationEvent(event) {
     }
     const reason = simulation ? 'busy' : hasPromptText(prompt.value) ? 'draft_present' : simulationUnavailable();
     if (reason) {
-      toast('The prompt is busy. Simulated input was skipped.');
+      toast(reason === 'synchronizing' ? 'The chat is synchronizing. Simulated input was skipped.' :
+        'The prompt is busy. Simulated input was skipped.');
       reportSimulation(id, 'declined', { reason });
       return;
     }
@@ -511,7 +705,7 @@ prompt.addEventListener('keydown', event => {
   editor.reset();
 }, true);
 function submit(steer = false, automatic = false) {
-  if (state.promptDisabled || state.attachments.length) return;
+  if (state.promptDisabled || !isReady() || state.attachments.length) return;
   editor.finish();
   if (!hasPromptText(prompt.value)) return;
   if (new TextEncoder().encode(prompt.value).length > 128 * 1024) { toast('The prompt exceeds 128 KiB. Your draft is kept.'); return; }
@@ -525,7 +719,21 @@ function submit(steer = false, automatic = false) {
   }
   return request;
 }
-$('composer').addEventListener('submit', event => { event.preventDefault(); editor.enqueue(() => submit()); });
+function requestSubmit(steer = false, repeat = false) {
+  if (repeat) return;
+  if (!isReady()) {
+    if (!state.replaying && hasPromptText(prompt.value)) notifyUnavailableConnection();
+    return;
+  }
+  const canPromote = steer && !hasPromptText(prompt.value) && !state.attachments.length;
+  const newest = canPromote ? [...state.queue.values()].at(-1) : null;
+  const target = visibleQueueSend(newest) ? newest : null;
+  editor.enqueue(() => {
+    if (steer && !hasPromptText(prompt.value) && !state.attachments.length) promoteQueueItem(target);
+    else submit(steer);
+  });
+}
+$('composer').addEventListener('submit', event => { event.preventDefault(); requestSubmit(); });
 function credit(kind) {
   const upload = state.upload;
   if (!upload) return;
@@ -558,7 +766,8 @@ function cancelUploads(reason) {
 async function uploadFile(upload) {
   const { file } = upload;
   if (upload.cancelled) return;
-  if (file.size > state.imageLimit) throw new Error(`Image exceeds ${state.imageLimit / 1048576} MiB.`);
+  const limit = imageLimit();
+  if (file.size > limit) throw new Error(`Image exceeds ${limit / 1048576} MiB.`);
   const prefix = new Uint8Array(await file.slice(0, 8).arrayBuffer());
   const png = [137,80,78,71,13,10,26,10].every((b, i) => prefix[i] === b);
   const jpeg = prefix[0] === 255 && prefix[1] === 216 && prefix[2] === 255;
@@ -580,8 +789,9 @@ async function uploadFile(upload) {
     if (state.upload !== upload || upload.cancelled) throw new Error('Image upload cancelled.');
     if (done) break;
     for (let at = 0; at < value.byteLength; at += 8192) {
-      if (state.upload !== upload || upload.cancelled || !state.online) throw new Error('Image upload cancelled.');
-      state.socket.send(value.subarray(at, Math.min(at + 8192, value.byteLength)));
+      const socket = sessionSocket();
+      if (state.upload !== upload || upload.cancelled || !socket) throw new Error('Image upload cancelled.');
+      socket.send(value.subarray(at, Math.min(at + 8192, value.byteLength)));
       await waitCredit(upload);
     }
   }
@@ -604,7 +814,10 @@ async function uploadFile(upload) {
 let uploadChain = Promise.resolve();
 function addImages(files) {
   if (state.promptDisabled) return;
-  if (!state.images) { toast('This host does not accept images.'); return; }
+  if (!files.length) return;
+  if (!sessionSocket()) { notifyUnavailableConnection(); return; }
+  const limit = imageLimit();
+  if (!limit) { toast(limit === null ? 'Image upload settings are unavailable.' : 'This host does not accept images.'); return; }
   editor.finish();
   for (const file of files) {
     if (state.attachments.length >= 16) { toast('Attach at most 16 images at a time.'); break; }
@@ -620,32 +833,35 @@ $('composer').addEventListener('dragover', event => { event.preventDefault(); $(
 $('composer').addEventListener('dragleave', event => { if (!$('composer').contains(event.relatedTarget)) $('composer').classList.remove('dragging'); });
 $('composer').addEventListener('drop', event => { event.preventDefault(); $('composer').classList.remove('dragging'); addImages(event.dataTransfer.files); });
 prompt.addEventListener('paste', event => { const files = [...(event.clipboardData?.files || [])]; if (files.length) { event.preventDefault(); addImages(files); } });
-function clearConversation() {
-  formPanel.reset();
+function clearConversation(preserveFormDrafts = false) {
+  formPanel.reset({ preserveDrafts: preserveFormDrafts });
   transcripts.clear();
   previews.hide(); previews.viewer.close();
   for (const m of state.messages.values()) m.stream?.end();
   state.messages.clear(); messages.replaceChildren(); state.queue.clear(); state.stagingQueue = null;
   chat.dispatchEvent(new Event('softline:welcome-reset'));
   state.started = false;
-  showWelcome();
-  state.approval = null; state.busy = false; $('activity').textContent = ''; queue();
+  if (!state.replaying) updateWelcome();
+  state.approval = null;
+  setActivity(false);
+  queue();
 }
-function receive(event) {
+function receive(event, after) {
   const e = JSON.parse(event.data);
   if (e.seq) state.seq = e.seq;
   if (e.view && e.view !== state.view) return;
   switch (e.type) {
-    case 'replay_begin': state.replaying = true; break;
-    case 'replay_end':
-      if (state.replaying) {
-        if (state.queue.size) leaveWelcome();
-        state.replaying = false;
-        showWelcome();
-      }
+    case 'replay_begin':
+      state.replaying = true;
+      setConnectionStatus('Synchronizing');
+      // An empty cursor requests replacement, even if the host omits reset.
+      if (!after) clearConversation(true);
+      resizePrompt();
       break;
+    case 'replay_end': finishReplay(true); break;
     case 'reset':
-      clearConversation();
+      state.seq = e.seq || '';
+      clearConversation(state.replaying);
       if (e.text) toast(e.text); break;
     case 'begin': message(e); break;
     case 'delta': {
@@ -671,20 +887,21 @@ function receive(event) {
     }
     case 'queue_end': {
       if (!state.stagingQueue) break;
-      const visibleAt = $('queue').hidden ? performance.now() + state.queueDelay : 0;
+      const waitingSince = $('queue').hidden ? performance.now() : null;
       for (const item of state.stagingQueue.values()) {
         item.text += item.decoder.decode();
-        item.visibleAt = state.queue.get(item.id)?.visibleAt ?? (item.held === '1' ? 0 : visibleAt);
+        const previous = state.queue.get(item.id);
+        item.waitingSince = previous ? previous.waitingSince : waitingSince;
       }
       state.queue = state.stagingQueue; state.stagingQueue = null; queue(); break;
     }
-    case 'status': state.busy = e.busy === '1'; $('activity').textContent = e.text || ''; $('activity').title = e.text || ''; break;
+    case 'status': setActivity(e.busy === '1', e.text || '', e.generating == null ? null : e.generating === '1', e.generation); break;
     case 'prompt_state': promptState(e.disabled === '1', e.text); break;
     case 'simulate_begin': case 'simulate_text': case 'simulate_end': case 'simulate_cancel':
       simulationEvent(e); break;
     case 'form_begin': case 'form_text': case 'form_field': case 'form_option':
     case 'form_action': case 'form_end': case 'form_error': case 'form_dismiss':
-      if (formPanel.receive(e)) leaveWelcome();
+      if (formPanel.receive(e) && isReady()) leaveWelcome();
       break;
     case 'terminal_state': {
       if (typeof e.active !== 'string' || !/^(0|[1-9]\d*)$/u.test(e.active) || !Number.isSafeInteger(Number(e.active)) || !['0', '1'].includes(e.disable_prompt)) break;
@@ -693,7 +910,6 @@ function receive(event) {
     }
     case 'transcript_open': case 'transcript_data': case 'transcript_resize':
     case 'transcript_reset': case 'transcript_remove': transcripts.receive(e); break;
-    case 'limits': if (Number(e.image_bytes) > 0) state.imageLimit = Number(e.image_bytes); break;
     case 'completion_provider': case 'complete': case 'complete_end': editor.receive(e); break;
     case 'draft': {
       const before = prompt.value, text = e.text || '';
@@ -718,24 +934,29 @@ function receive(event) {
         state.seq = ''; clearConversation();
         editResult(state.editPending, 'The host restarted. This edit was not sent again.');
         state.edit = null; $('queue-edit-save').disabled = true;
-        state.canEdit = false; state.terminal = '';
+        state.canEdit = state.canPromoteEdit = false; state.terminal = '';
+        updateEditSend();
       }
       state.epoch = e.id;
-      state.online = true; $('connection').textContent = 'Connected';
-      showWelcome();
+      state.sessionImageLimit = readImageLimit(e.image_bytes);
+      if (!state.sessionReceived) transcripts.retryRenderer();
+      state.sessionReceived = true;
+      if (!state.replaying) updateWelcome();
       updatePromptState(); queue();
-      if (!restarted && e.disable_auto_resend !== '1') {
-        for (const item of state.pending.values()) send(item.action, item.fields);
-      } else if (state.pending.size) {
-        keepForRecovery([...state.pending.values()].map(item => ({ ...item, unconfirmedEpoch: previousEpoch })));
+      if ((restarted || e.disable_auto_resend === '1') && state.pending.size) {
+        const recoverable = [...state.pending.values()].filter(item => item.text);
+        if (recoverable.length)
+          keepForRecovery(recoverable.map(item => ({ ...item, unconfirmedEpoch: previousEpoch })));
         state.pending.clear();
         if (state.editPending) editResult(state.editPending);
-        toast('Delivery unconfirmed. Recover the text under +.');
+        toast(recoverable.length ? 'Delivery unconfirmed. Recover the text under +.' : 'The queued send could not be confirmed.');
       }
+      finishSynchronization();
       break;
     }
     case 'capabilities': {
       state.canEdit = e.edit === '1';
+      state.canPromoteEdit = state.canEdit && e.edit_promote === '1';
       const command = e.terminal_unlock_command;
       state.terminalUnlockCommand = typeof command === 'string' && command.trim() &&
         !/[\u0000-\u001f\u007f\u2028\u2029]/u.test(command) ? command : '';
@@ -747,35 +968,79 @@ function receive(event) {
     case 'prompt_trim': state.promptTrim = e.enabled !== '0'; resizePrompt(); break;
     case 'accepted': requestResult(e.request); break;
     case 'error':
-      requestResult(e.request, e.text || 'The entry changed or was consumed. Your edit is kept.');
+      if (state.stopRequest && state.stopRequest === e.request) {
+        state.stopRequest = null;
+        renderStopResponse();
+      }
+      requestResult(e.request, e.text || 'The entry changed or was consumed. Your edit is kept.', e.revision);
       toast(e.text || 'The action failed. Unsent prompts can be recovered under +.'); break;
   }
 }
 function connect() {
-  const generation = ++state.generation;
   state.replaying = false;
+  const after = state.seq;
   const url = new URL('./events', document.baseURI || location.href); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.searchParams.set('after', state.seq); url.searchParams.set('view', state.view);
+  url.searchParams.set('after', after); url.searchParams.set('view', state.view);
   const socket = state.socket = new WebSocket(url);
-  socket.addEventListener('open', () => { $('connection').textContent = 'Synchronizing'; });
-  socket.addEventListener('message', event => { try { receive(event); } catch { toast('Invalid conversation event. Reconnecting…'); socket.close(); } });
-  socket.addEventListener('close', () => {
-    if (generation !== state.generation) return;
-    state.online = false; $('connection').textContent = 'Reconnecting'; resizePrompt(); queue();
-    formPanel.reset();
+  let syncTimer;
+  function disconnect() {
+    if (state.socket !== socket) return;
+    const captureDrafts = state.sessionReceived && !state.replaying;
+    state.socket = null;
+    clearTimeout(syncTimer);
+    if (state.replaying) state.seq = '';
+    setActivity(false);
+    state.sessionReceived = false; setConnectionStatus('Reconnecting'); resizePrompt();
+    state.sessionImageLimit = null;
+    formPanel.reset({ preserveDrafts: true, captureDrafts });
     stopSimulation();
     editor.disconnected();
     if (state.attachments.length) cancelUploads('Disconnected. Image uploads cancelled; draft kept.');
+    if (state.replaying) finishReplay(false);
+    else queue();
     setTimeout(connect, 1000);
+  }
+  function restart() {
+    state.seq = '';
+    if (state.socket !== socket) return;
+    disconnect();
+    socket.close();
+  }
+  restartReplay = restart;
+  function watchSynchronization() {
+    clearTimeout(syncTimer);
+    syncTimer = undefined;
+    if (!isReady()) syncTimer = setTimeout(restart, syncIdleMs);
+  }
+  socket.addEventListener('open', () => {
+    if (state.socket !== socket) return;
+    setConnectionStatus('Synchronizing');
+    watchSynchronization();
   });
+  socket.addEventListener('message', event => {
+    if (state.socket !== socket) return;
+    try { receive(event, after); } catch {
+      toast('Invalid conversation event. Reconnecting…');
+      socket.close();
+      return;
+    }
+    watchSynchronization();
+  });
+  socket.addEventListener('close', disconnect);
+  watchSynchronization();
 }
+resizePrompt();
+connect();
+let queueDelay = 500;
+const settings = new AbortController();
+const settingsTimer = setTimeout(() => settings.abort(), settingsTimeoutMs);
 try {
-  const response = await fetch('./config.json');
-  if (!response.ok) throw new Error('The web handler is not enabled.');
+  const response = await fetch('./config.json', { signal: settings.signal });
+  if (!response.ok) throw new Error('Could not load chat settings.');
   const config = await response.json(); document.title = config.title || 'softline';
-  state.images = config.images === '1';
-  if (Number(config.image_bytes) > 0) state.imageLimit = Number(config.image_bytes);
-  if (Number(config.queue_delay) >= 0) state.queueDelay = Number(config.queue_delay);
+  state.configImageLimit = config.images === '1' ? readImageLimit(config.image_bytes) ?? 32 * 1024 * 1024 : 0;
+  const delay = Number(config.queue_delay);
+  if (Number.isFinite(delay) && delay >= 0) queueDelay = delay;
   if (config.welcome) {
     const welcome = new MarkdownStream($('welcome-text'));
     welcome.write(config.welcome);
@@ -785,6 +1050,8 @@ try {
   $('banner').innerHTML = config.banner || '';
   $('brand').innerHTML = config.header || '';
   $('brand').hidden = !config.header?.trim();
-  connect();
-} catch (error) { $('connection').textContent = 'Unavailable'; toast(error.message); }
-resizePrompt();
+  editor.showMenu();
+} catch { toast('Could not load chat settings.'); }
+finally { clearTimeout(settingsTimer); }
+state.queueDelay = queueDelay;
+if ([...state.queue.values()].some(item => item.waitingSince !== null)) queue();

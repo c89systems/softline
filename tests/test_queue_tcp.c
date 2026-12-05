@@ -42,6 +42,8 @@ typedef struct peer {
   sl_queue_result_status_t watched_status;
   sl_queue_result_status_t status;
   int active, shells;
+  char generation[64];
+  unsigned long cancel_token, cancel_accepted;
   int barrier_steered;
   size_t source_bytes;
   char last_source[3];
@@ -150,6 +152,9 @@ static int receive(peer_t *p) {
     copy(p->result_id, sizeof(p->result_id), r.item_id);
     copy(p->result_revision, sizeof(p->result_revision), r.item_revision);
     copy(p->result_token, sizeof(p->result_token), r.edit_token);
+  } else if (kind == DEMO_CANCEL_RESULT) {
+    p->cancel_token = demo_number(&packet);
+    p->cancel_accepted = demo_number(&packet);
   } else if (kind == DEMO_PROMPT || kind == DEMO_OUTPUT ||
              kind == DEMO_OUTPUT_END || kind == DEMO_RESPONSE_BEGIN ||
              kind == DEMO_SEGMENT_END || kind == DEMO_MESSAGE ||
@@ -159,6 +164,7 @@ static int receive(peer_t *p) {
     const char *text = kind == DEMO_OUTPUT ? demo_bytes(&packet, &length)
                                            : demo_string(&packet);
     if (kind == DEMO_RESPONSE_BEGIN) {
+      copy(p->generation, sizeof(p->generation), text);
       p->active = 1;
       p->turn_start = now();
       p->turn_deltas = p->largest_delta = 0;
@@ -343,7 +349,7 @@ static int stream_case(peer_t *p, unsigned short port) {
  * With dispatch gated, a later snapshot must not reveal a duplicate refresh. */
 static int readiness_case(peer_t *p, unsigned short port) {
   sl_queue_request_t r;
-  char revision[128];
+  char revision[128], item[128], item_revision[128];
   int i;
   CHECK(!attach(p, port, "readiness-controller"));
   for (i = 0; i < 4; ++i) {
@@ -358,6 +364,21 @@ static int readiness_case(peer_t *p, unsigned short port) {
     CHECK(!strcmp(revision, p->revision));
     CHECK(p->count == (size_t)(i / 2 + 1) && p->stopped == i % 2);
   }
+  copy(item, sizeof(item), p->entries[1].id);
+  copy(item_revision, sizeof(item_revision), p->entries[1].revision);
+  memset(&r, 0, sizeof(r));
+  r.operation = SL_QUEUE_RESUME;
+  CHECK(!call(p, &r) && p->status == SL_QUEUE_ACCEPTED && !p->stopped);
+  CHECK(!strcmp(p->entries[1].revision, item_revision));
+  r.operation = SL_QUEUE_SET_INTENT;
+  r.item_id = item;
+  r.item_revision = item_revision;
+  r.mode = SL_PROMPT_QUEUE_MODE_STEER;
+  r.enabled = DEMO_SET_INTENT_IF_PAUSED;
+  CHECK(!call(p, &r) && p->status == SL_QUEUE_REJECTED);
+  CHECK(!strcmp(p->entries[1].revision, item_revision));
+  r.enabled = 0;
+  CHECK(!call(p, &r) && p->status == SL_QUEUE_ACCEPTED);
   demo_link_close(&p->link);
   return 0;
 }
@@ -747,11 +768,14 @@ static int closed_peer(void) {
 static int command_barrier(peer_t *p, unsigned short port, pid_t owner) {
   sl_queue_request_t request;
   demo_packet_t packet = {0};
+  char prior[64];
+  int stopped;
   p->serial = 0;
   p->delay_us = 2000;
   CHECK(!attach(p, port, "barrier-controller"));
   while (p->active)
     CHECK(!receive(p));
+  copy(prior, sizeof(prior), p->generation);
   CHECK(!kill(owner, SIGUSR1));
   memset(&request, 0, sizeof(request));
   request.operation = SL_QUEUE_CLEAR;
@@ -764,8 +788,18 @@ static int command_barrier(peer_t *p, unsigned short port, pid_t owner) {
   CHECK(!demo_link_queue(&p->link, &packet) && !flush(p));
   while (!p->active)
     CHECK(!receive(p));
+  CHECK(*prior && *p->generation && strcmp(prior, p->generation));
+  stopped = p->stopped;
+  demo_put_number(&packet, DEMO_CANCEL);
+  demo_put_string(&packet, prior);
+  demo_put_number(&packet, 37);
+  CHECK(!demo_link_queue(&p->link, &packet) && !flush(p));
+  while (!p->cancel_token)
+    CHECK(!receive(p));
+  CHECK(p->cancel_token == 37 && !p->cancel_accepted);
   request.text = "/shell";
   CHECK(!call(p, &request) && p->status == SL_QUEUE_ACCEPTED);
+  CHECK(p->active && stopped == p->stopped);
   request.text = "/steer barrier";
   request.mode = SL_PROMPT_QUEUE_MODE_STEER;
   CHECK(!call(p, &request) && p->status == SL_QUEUE_ACCEPTED);

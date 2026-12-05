@@ -1,7 +1,7 @@
 #ifndef SOFTLINE_CBOR_H
 #define SOFTLINE_CBOR_H
 
-/** Optional libcbor integration for application-owned transports.
+/* Optional libcbor integration for application-owned transports.
  *
  * A consumer that includes this header supplies libcbor. Use
  * `sl_queue_backend_pin_request()` inside the active request callback

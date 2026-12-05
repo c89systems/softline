@@ -33,9 +33,13 @@ output, a completion receipt, and a diff on replies 1, 4, 7, and so on. See
 
 `SOFTLINE_WEB_TITLE`, `SOFTLINE_WEB_WELCOME` (Markdown), and
 `SOFTLINE_WEB_BANNER` (trusted host HTML/SVG in the welcome area) customize the
-examples. The demos show the Vectis logo above “Welcome to softline” by
-default. Set `SOFTLINE_WEB_WELCOME=''` to leave the text empty or
-`SOFTLINE_WEB_BANNER=''` to hide the logo.
+examples. The demos show the rotating C89 Systems cube above “Welcome to
+softline” by default. The cube holds still with reduced motion and uses a
+static mark when WebGL is unavailable. Set `SOFTLINE_WEB_WELCOME=''` to leave
+the text empty or `SOFTLINE_WEB_BANNER=''` to hide the logo.
+Local web demos keep startup tips in the terminal. Automatic requests in the
+local web demos and automatic forms on the remote queue server start after the
+first chat response finishes. Use `/form` to request a sample immediately.
 `SOFTLINE_WEB_HEADER` optionally supplies trusted HTML, SVG or image
 markup in the upper-left toolbar; that area is hidden and unbranded by default.
 Use F9 or **Hide toolbar** and **Show toolbar** in the `+` menu to toggle the
@@ -103,9 +107,11 @@ Both splits collapse toward the same edge when closed. The shell is asked to
 stop as soon as its pane begins closing.
 The conversation fades and blurs at the top once scrolled away from the start,
 and at the bottom while the jump-to-latest arrow is visible.
+The arrow fades in and out at the bottom of the feed. The approval list and
+its details expand and collapse above the composer.
 While following a streamed response, the viewport eases into the extra space
 as each line appears. Scrolling back lets you read earlier output. The
-jump-to-latest arrow moves straight to the bottom.
+jump-to-latest arrow scrolls smoothly to the bottom when animations are enabled.
 The motion respects the browser’s reduced-motion preference. Sending and paced
 typing keep their usual timing.
 
@@ -129,9 +135,15 @@ available toolbar width.
 
 Header and banner HTML are trusted host input; Markdown/model output is rendered as text
 and safe DOM elements. Optional graphics are custom assets registered in
-`config.assets`. Configuration text is bounded by the event encoder's 8192-byte
+`config.assets`. To run a scripted banner, serve its HTML and scripts as
+custom assets and reference the page with a sandboxed iframe in
+`config.banner`. Use the `welcome-banner-frame` class and equal width and
+height attributes for a square banner that shrinks to fit above the composer.
+Configuration text is bounded by the event encoder's 8192-byte
 aggregate limit. Constructor failure returns NULL. The `images` configuration
-hint is enabled only when a binary callback exists; the host enforces limits.
+hint is enabled only when a binary callback exists. The handler also serves
+`image_bytes` from the public upload settings. Hosts enforce their limit on
+every upload.
 
 Action callbacks borrow decoded UTF-8 form fields for the call. Field names
 are ASCII identifiers. Duplicate fields, malformed escapes, NUL, invalid UTF-8,
@@ -158,7 +170,8 @@ preserves drafts with content by declining the simulation. After the final
 delay it uses the normal send action. A draft edit or successful manual send
 takes over the composer. Escape cancels and clears simulated text. Navigation,
 queue editing, and terminal handoffs can run while typing when the host allows
-concurrent prompt input. A host prompt lock, a replaced draft, or an image
+concurrent prompt input. The browser declines simulations during replay with
+reason `synchronizing`. A host prompt lock, a replaced draft, or an image
 attachment in progress stops automatic submission. Delivery is transient and
 a disconnect or session change cancels unfinished automation.
 
@@ -202,24 +215,45 @@ an empty conversation. Deliver later live feed and queue events after that
 boundary. Emit both markers with `sl_www_emit()` and zero fields. The browser
 uses the boundary to select its initial layout without animating restored
 content. A host that provides live events only can send `session` directly.
+The composer is available for drafting from the first render. On reload the
+client restores the last known position before requesting replay. Replay
+updates that position if the conversation changed. Drafting remains available
+during replay. The WebSocket connects independently of the page settings in
+`config.json` and the transcript renderer. The composer shows the connection
+status until submission is available.
+Completion is available once the browser receives `session`. Draft image uploads
+also become available at that point when the session announces a positive
+upload limit. For ID-only sessions, the browser uses the limit and upload
+support from `config.json` once they load. The configured queue delay is measured
+from each pending row's first complete snapshot, including snapshots received
+before the settings load. Rows subject to the delay wait up to two seconds
+for the settings result. If the request fails or times out, the browser uses
+the 500 ms default from the original arrival. Restored forms become available at `replay_end`,
+together with prompt submission, queue actions and automatic retries. Live-only
+connections become ready at `session`.
+The browser starts a 10-second timeout when it starts a WebSocket connection.
+Opening the socket and receiving each event renew the timeout until
+synchronization completes.
+An interrupted replay or timeout retries with an empty cursor. A replay
+requested with an empty cursor replaces retained output and keeps the draft.
 
 See [read-only terminal transcripts](transcripts.md#web-handler) for
 `transcript_*` event fields, source geometry, and reconnect behavior.
 
 | Event | Fields and behavior |
 | --- | --- |
-| `session` | `id`: host epoch. `disable_auto_resend=1` disables automatic retries on same-epoch reconnects. The field defaults to `0`. |
+| `session` | `id`: host epoch. Optional `image_bytes` overrides the page's upload settings. A positive value enables uploads with that byte limit. Zero disables uploads. `disable_auto_resend=1` disables automatic retries on same-epoch reconnects. |
 | `replay_begin`, `replay_end` | Peer-scoped replay boundaries with no fields. |
-| `capabilities` | `edit=1` enables revision-checked queue edits. Optional `terminal` is a same-origin absolute path to a terminal page. Optional `terminal_unlock_command` is a single-line host command. During an automatic terminal lock, the `+` menu sends that command through the normal prompt handler and preserves the draft. |
+| `capabilities` | `edit=1` enables revision-checked queue edits. Announce `edit_promote=1` to also support saving and sending an edit in one action. Optional `terminal` is a same-origin absolute path to a terminal page. Optional `terminal_unlock_command` is a single-line host command. During an automatic terminal lock, the `+` menu sends that command through the normal prompt handler and preserves the draft. |
 | `prompt_trim` | `enabled=1` selects trimming of Unicode whitespace at both ends of submissions. `enabled=0` preserves it. The host announces the policy on connect and when it changes. |
 | `reset` | Optional `text`; clear the retained transcript and queue before replay |
 | `begin` | `id`, `role` (`user`, `assistant`, `note`), optional `format`, `copy=0/1`, `timestamp`, `label`, and `tone` |
 | `delta` | `id`, `role`, `text` or `encoding=base64` plus `data`; append incrementally. Diff messages can set the row `kind`. Carry the message settings when a delta can open a message during replay. |
 | `end` | `id`; finish the content renderer and UTF-8 decoder |
 | `queue_begin`, `queue_end` | Atomic queue projection boundaries |
-| `queue_item` | `id`, `revision`, `mode=queued/steer/pending`, `held=0/1` |
+| `queue_item` | `id`, `revision`, `mode=queued/steer/pending`, `held=0/1`. Set `stopped=1` to offer explicit promotion of a paused entry. |
 | `queue_text` | `id`, `encoding=base64`, `data`; bounded text chunks |
-| `status` | Host-owned `text`, `busy=0/1`; a reserved single-line slot keeps layout stable, with long text ellipsized and available in its title |
+| `status` | Host-owned `text`, `busy=0/1`, and `generating=0/1`. Set `generating=1` to offer **Stop response** during an active response. Include an opaque `generation` token that stays constant throughout that response and changes on each new response. The reserved status line ellipsizes long text and exposes its full value in the title. |
 | `prompt_state` | Host-owned `disabled=0/1`, optional tooltip `text`; dim/lock the composer while retaining the draft, scrolling and feed. Send current state during reconnect/replay; optional `view` targets one browser |
 | `terminal_state` | Atomic host snapshot: `active` is the conversation-wide active/initializing handoff count, `disable_prompt=0/1` selects automatic prompt locking (default `0`). Count both TUI and browser sessions; publish on lifecycle or policy changes and replay current state |
 | `completion_provider` | Host registration: one-character `trigger`, `scope=start/word`, `strip=0/1`, `expand=0/1`. Send the current registrations after `session` on each connection. |
@@ -227,7 +261,7 @@ See [read-only terminal transcripts](transcripts.md#web-handler) for
 | `complete_end` | `request`, `status=ok/declined/error`; ends a provider request with its candidates, a silent decline, or an error |
 | `simulate_begin`, `simulate_text`, `simulate_end` | Timing, text chunks, and commit boundary for a prompt simulation. Tracked requests carry the same `id` on all three events. |
 | `simulate_cancel` | `id` identifies the pending or active tracked simulation to stop. |
-| `accepted`, `error` | `request`, optional `text`; optional `view` targets one draft owner |
+| `accepted`, `error` | `request` and optional `text`. An optional `view` targets one draft owner. An edit error can include the saved `revision` when the edit succeeded but the response could not start. |
 | `image_credit` | `id`; one more bounded binary chunk may be sent |
 | `image_done` | `id`, absolute backend `path`; insert only into the originating draft |
 | `image_error` | `id`, `text`; cancel the operation and keep the draft |
@@ -263,10 +297,26 @@ Browser text frames are URL-encoded actions:
   `all=1` by enumerating candidates from the same registrations used by the TUI.
   A lazy provider can offer its root with `continue=1` and resolve children when
   selected, as the examples do for filename completion.
-- `approve`/`reject`: `id`, `revision`; `cancel` stops current generation/backlog.
+- `approve`/`reject` use `id` and `revision`. `cancel` stops current generation
+  and pauses the backlog. If a host supplies a `generation` token in `status`,
+  the browser includes it in `cancel`. The response owner checks the token
+  against its active generation before stopping or pausing. Report the owner's
+  outcome under the same `request` ID. A remote frontend waits for the owner
+  before acknowledging Stop.
+- `promote`: `view`, unique `request`, monotonic `request_seq`, and the paused
+  entry's `id` and `revision`. The queue owner checks that the entry is still
+  paused and available, and keeps the remaining backlog paused. Reusing the
+  request identity after reconnect reports the original outcome, including a
+  rejection. A deliberate new attempt uses a new identity.
 - `edit`: `view`, unique `request`, monotonic `request_seq`, `id`, `revision`,
-  replacement `text`. Preserve identity, position, Q/S intent and approval hold;
-  acknowledge only after the backend accepts the replacement.
+  replacement `text`. Preserve identity, position and approval hold. Preserve
+  Q/S intent and stopped state on save. With `promote=1`, set steering intent
+  and release this entry's stop when the send succeeds or is scheduled.
+  Acknowledge only after the backend accepts the edit. If the edit was saved
+  but the response could not start, report the saved revision in the error so
+  the open dialog can retry. If the local demo later fails to deliver an
+  acknowledged edit at a response seam or start a new response for it, it
+  pauses the queue and keeps the edit available for a deliberate retry.
 - `image_begin`: unique `id`, `media_type=image/png` or `image/jpeg`, `filename`,
   exact `size`; wait for credit, send bounded binary chunks, then `image_end`.
   `image_cancel` carries the same `id` and is valid before BEGIN is delivered.
@@ -300,8 +350,10 @@ business validation in the host. On acceptance, retire the pending request
 and call `sl_www_dismiss_form()` for its viewers. On rejection,
 `sl_www_form_error()` restores the controls and preserves entered values.
 Pass a field ID to focus its error. Check for stale, expired or duplicate
-responses before performing a side effect. A disconnect clears the browser's
-local form without submitting an action.
+responses before performing a side effect. A disconnect hides the local form.
+When the same host session re-announces the same request, the browser restores
+unsent field values. A completed replay drops drafts for requests the host no
+longer lists. The operator opens the form again to review or submit its values.
 
 ### Completion and prompt actions
 
@@ -342,25 +394,43 @@ draft with content and replaces the saved text in this browser tab. A
 whitespace-only draft leaves the stash intact. Appending adds the saved text
 directly to the end of the current draft and keeps it available for reuse.
 
-The prompt focuses on startup, before configuration or connection completes,
-and after sending. Returning to the window restores prompt focus only when
+The prompt receives focus when the chat first becomes visible and after
+sending. Returning to the window restores prompt focus only when
 the page body has focus; theme/font controls, text fields and open dialogs
 retain their focus. Esc elsewhere on the page closes the action menu and focuses
 the prompt without changing the draft, selection or conversation scroll position,
 and without cancelling generation. Inside the prompt, Esc keeps its existing
 completion/cancellation behavior. The `+` menu also includes **Focus prompt**.
+During an active response, **Stop response** appears to the left of Send.
+Activate it by clicking or by tabbing to it and pressing Enter or Space.
+Stopping uses the same host action as Esc in the prompt and keeps the draft.
+The button uses `generating` from the host status. If the host omits it,
+Esc in the prompt uses `busy` to decide whether to cancel.
+The chat examples show **Operation cancelled.** above the composer after the
+host stops an active response.
+After a stop, each available paused row has **Edit** and **Send**. From an
+empty composer, Alt+Enter sends the newest queued entry if its **Send** button
+is fully visible and enabled at the time of the keypress.
+Terminal-only commands can be sent from the terminal.
+A fresh prompt submitted during a response waits for the next turn. A fresh
+steer can be delivered at a response seam. Older paused entries stay paused.
 
 Keyboard approval decisions require explicit focus; Escape leaves that focus, decisions
 clear it, and key repeat cannot approve or reject subsequent requests. Approval
 rows have **Approve · Edit · Reject** buttons; later approval rows stay disabled
-until the oldest is decided. Controls and the menu remain responsive while a
-completion provider is pending. Ordinary textarea arrows, selections and native
-modifier navigation remain browser-owned when completion does not handle them.
+until the oldest is decided. Queue decisions and edits wait for replay to finish.
+A changed approval revision requires fresh keyboard focus. Controls and the menu
+remain responsive while a completion provider is pending. Ordinary textarea
+arrows, selections and native modifier navigation remain browser-owned when
+completion does not handle them.
 
 Queue edits open a separate form, preserving the view's unsent prompt. The
-form uses Enter to save and Shift+Enter for a newline. Saving unchanged text
+form uses Enter to save and Shift+Enter for a newline. With host support,
+Alt+Enter or **Send** saves the edit and requests delivery at the next
+available opportunity, preserving any approval hold. Saving unchanged text
 simply closes the form without a queue mutation. Local revisions follow entry
 identity, so consuming an earlier row does not invalidate an untouched target.
+Command handling uses the replacement text when the entry is delivered.
 The queue continues normally while the form is open. Saving compares the captured
 revision; a changed/consumed entry rejects the save and retains the edited text
 for inspection or copying. Remote saves acquire and release a backend edit token

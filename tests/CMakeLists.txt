@@ -158,7 +158,10 @@ if(UNIX)
   add_test(NAME softline_www_terminal_adapter COMMAND test_web_terminal)
   set_tests_properties(softline_www_terminal_adapter PROPERTIES LABELS "unit;integration;terminal;web;memcheck" TIMEOUT 10)
   add_executable(www_browser_fixture www_browser_fixture.c)
-  target_include_directories(www_browser_fixture PRIVATE "${PROJECT_SOURCE_DIR}/examples")
+  # web_chat produces the demo asset header shared by both targets.
+  add_dependencies(www_browser_fixture web_chat)
+  target_include_directories(www_browser_fixture PRIVATE
+    "${PROJECT_SOURCE_DIR}/examples" "${PROJECT_BINARY_DIR}")
   target_link_libraries(www_browser_fixture PRIVATE www_mock)
   softline_apply_warnings(www_browser_fixture)
   softline_local_runtime(www_browser_fixture)
@@ -184,6 +187,9 @@ if(UNIX)
   add_test(NAME softline_www_forms_dual COMMAND test_www_mock "${PROJECT_BINARY_DIR}" forms)
   set_tests_properties(softline_www_forms_dual PROPERTIES LABELS "integration;web;terminal;memcheck" TIMEOUT 15)
   if(TARGET example_queue_owner)
+    add_test(NAME softline_www_cancel_owner COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+      "$<TARGET_FILE:example_queue_owner>" cancel-owner)
+    set_tests_properties(softline_www_cancel_owner PROPERTIES LABELS "integration;web" TIMEOUT 15)
     add_test(NAME softline_www_prompt_simulation COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
       "$<TARGET_FILE:example_queue_owner>" simulation-owner)
     set_tests_properties(softline_www_prompt_simulation PROPERTIES LABELS "integration;queue;web;memcheck" TIMEOUT 15)
@@ -207,6 +213,29 @@ if(UNIX)
     set_tests_properties(softline_www_queue_owner PROPERTIES LABELS "integration;web;clipboard;example-smoke;memcheck" TIMEOUT 30)
   endif()
   if(TARGET example_chat)
+    add_test(NAME softline_www_cancel_local COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+      "$<TARGET_FILE:example_chat>" cancel-local)
+    set_tests_properties(softline_www_cancel_local PROPERTIES LABELS "integration;web" TIMEOUT 15)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(fixture_chat_quote_failure
+        "${PROJECT_SOURCE_DIR}/examples/chat.c" fixture_chat_quote_failure.c)
+      target_link_options(fixture_chat_quote_failure PRIVATE
+        "LINKER:--wrap=sl_output_stream_write_quoted_prompt" "LINKER:--wrap=write")
+      target_link_libraries(fixture_chat_quote_failure PRIVATE softline web_chat libmdf::mdf_shared)
+      softline_apply_warnings(fixture_chat_quote_failure)
+      softline_local_runtime(fixture_chat_quote_failure)
+      add_test(NAME softline_www_cancel_quote_failure COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+        "$<TARGET_FILE:fixture_chat_quote_failure>" cancel-quote-failure)
+      set_tests_properties(softline_www_cancel_quote_failure PROPERTIES LABELS "integration;web" TIMEOUT 15)
+      add_test(NAME softline_www_deferred_quote_failure COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+        "$<TARGET_FILE:fixture_chat_quote_failure>" cancel-deferred-failure)
+      add_test(NAME softline_www_seam_quote_failure COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+        "$<TARGET_FILE:fixture_chat_quote_failure>" cancel-seam-failure)
+      set_tests_properties(softline_www_deferred_quote_failure softline_www_seam_quote_failure PROPERTIES LABELS "integration;web" TIMEOUT 15)
+    endif()
+    add_test(NAME softline_www_cancel_dual COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+      "$<TARGET_FILE:example_chat>" cancel-dual)
+    set_tests_properties(softline_www_cancel_dual PROPERTIES LABELS "integration;web;terminal" TIMEOUT 15)
     add_test(NAME softline_www_terminal_local_handoff COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
       "$<TARGET_FILE:example_chat>" handoff-dual)
     add_test(NAME softline_www_terminal_failed_handoff COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
@@ -224,6 +253,9 @@ if(UNIX)
       set_tests_properties(softline_www_charts_${mode} PROPERTIES LABELS "integration;web;libmdf" TIMEOUT 30)
     endforeach()
     if(TARGET example_chat_remote)
+      add_test(NAME softline_www_cancel_remote COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
+        "$<TARGET_FILE:example_chat_remote>" cancel-remote "$<TARGET_FILE:example_queue_owner>")
+      set_tests_properties(softline_www_cancel_remote PROPERTIES LABELS "integration;web;terminal" TIMEOUT 15)
       add_test(NAME softline_www_forms_remote COMMAND test_www_mock "${PROJECT_BINARY_DIR}"
         "$<TARGET_FILE:example_chat_remote>" forms-remote "$<TARGET_FILE:example_queue_owner>")
       set_tests_properties(softline_www_forms_remote PROPERTIES LABELS "integration;web;terminal" TIMEOUT 20)
@@ -634,20 +666,25 @@ if(TARGET softline_shared AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "${CMAKE_LINKER}" "${CMAKE_READELF}" "${SOFTLINE_ABI_VERSION}")
   set_tests_properties(softline_export_reconfigure PROPERTIES
     LABELS "integration;abi" TIMEOUT 90)
+elseif(TARGET softline_shared AND APPLE)
+  add_test(NAME softline_darwin_abi_upgrade COMMAND bash
+    "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle/darwin-abi-upgrade.sh"
+    "${PROJECT_SOURCE_DIR}" "${CMAKE_COMMAND}" "${CMAKE_C_COMPILER}"
+    "${CMAKE_OTOOL}" "${SOFTLINE_ABI_VERSION}" "${CMAKE_TOOLCHAIN_FILE}")
+  set_tests_properties(softline_darwin_abi_upgrade PROPERTIES
+    LABELS "integration;abi" TIMEOUT 90)
 endif()
 
-softline_test_libmdf_supported(_softline_test_libmdf_supported)
-if(_softline_test_libmdf_supported)
+if(SOFTLINE_TEST_LIBMDF_SUPPORTED)
   find_package(Threads REQUIRED)
   add_executable(test_chat_charts test_chat_charts.c)
-  softline_enable_dev_libmdf(test_chat_charts)
+  target_link_libraries(test_chat_charts PRIVATE libmdf::mdf_shared)
   softline_apply_warnings(test_chat_charts)
   softline_local_runtime(test_chat_charts)
   add_test(NAME softline_chat_charts COMMAND test_chat_charts)
   set_tests_properties(softline_chat_charts PROPERTIES LABELS "unit;libmdf;web;memcheck" TIMEOUT 15)
   add_executable(test_libmdf_stream test_libmdf_stream.c)
-  target_link_libraries(test_libmdf_stream PRIVATE softline Threads::Threads)
-  softline_enable_dev_libmdf(test_libmdf_stream)
+  target_link_libraries(test_libmdf_stream PRIVATE softline Threads::Threads libmdf::mdf_shared)
   softline_apply_warnings(test_libmdf_stream)
   softline_local_runtime(test_libmdf_stream)
   add_test(NAME softline_libmdf_stream COMMAND test_libmdf_stream)
@@ -930,10 +967,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET example_chat)
       set_tests_properties(softline_terminal_input_viewport PROPERTIES
         ENVIRONMENT "${terminal_test_environment}" LABELS "integration;editing" TIMEOUT 20)
     endif()
-    if(_softline_test_libmdf_supported)
+    if(SOFTLINE_TEST_LIBMDF_SUPPORTED)
       add_executable(unicode_output_fixture unicode_output_fixture.c)
-      target_link_libraries(unicode_output_fixture PRIVATE softline)
-      softline_enable_dev_libmdf(unicode_output_fixture)
+      target_link_libraries(unicode_output_fixture PRIVATE softline libmdf::mdf_shared)
       softline_apply_warnings(unicode_output_fixture)
       softline_local_runtime(unicode_output_fixture)
       add_test(NAME softline_terminal_unicode_output COMMAND "${SOFTLINE_TEST_XVFB_RUN}" -a
@@ -1079,8 +1115,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET example_chat)
     set_tests_properties(softline_terminal_native_output_tmux PROPERTIES
       LABELS "integration;streaming" TIMEOUT 30)
     add_executable(terminal_resize_fixture terminal_resize_fixture.c)
-    target_link_libraries(terminal_resize_fixture PRIVATE softline)
-    softline_enable_dev_libmdf(terminal_resize_fixture)
+    target_link_libraries(terminal_resize_fixture PRIVATE softline libmdf::mdf_shared)
     softline_apply_warnings(terminal_resize_fixture)
     softline_local_runtime(terminal_resize_fixture)
     add_executable(test_tmux_resize test_tmux_resize.c)

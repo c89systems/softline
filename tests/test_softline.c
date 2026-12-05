@@ -4775,16 +4775,16 @@ static void test_prompt_queue_alt_e_recalls_newest(void) {
   char result[512];
   int status;
 
-  TEST("Alt-E recalls the newest queued prompt into the editor");
-  ASSERT_TRUE(run_pty_prompt_queue_case("first\tsecond\t\033e\r",
+  TEST("Alt-E recalls the newest queued prompt and Enter saves it in place");
+  ASSERT_TRUE(run_pty_prompt_queue_case("first\tsecond\t\033e!\r",
                                         SL_PROMPT_THEME_PLAIN, 1, 0, 2,
                                         terminal, sizeof(terminal), result,
                                         sizeof(result), &status) == 0,
               "Alt-E prompt queue pty case failed");
   ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0,
               "Alt-E prompt queue child failed");
-  ASSERT_TRUE(strcmp(result, "1:second|2:first") == 0,
-              "Alt-E did not restore queue tail");
+  ASSERT_TRUE(strcmp(result, "2:first|2:second!") == 0,
+              "saving the queue tail changed automatic delivery order");
   ASSERT_TRUE(contains_bytes(terminal, "Q 1. first"),
               "Alt-E did not redraw the remaining queued preview");
   PASS();
@@ -5815,12 +5815,12 @@ static void test_readline_edit_commands(void) {
               "Ctrl-X binding was bypassed");
   PASS();
   TEST("Alt-E retains priority over an unfinished Ctrl-X prefix");
-  ASSERT_TRUE(run_pty_prompt_queue_case("first\tsecond\t\030\033e\r",
+  ASSERT_TRUE(run_pty_prompt_queue_case("first\tsecond\t\030\033e!\r",
                                         SL_PROMPT_THEME_PLAIN, 1, 0, 2,
                                         terminal, sizeof(terminal), result,
                                         sizeof(result), &status) == 0 &&
                   WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-                  !strcmp(result, "1:second|2:first"),
+                  !strcmp(result, "2:first|2:second!"),
               "prefix swallowed the reserved queue edit shortcut");
   PASS();
 }

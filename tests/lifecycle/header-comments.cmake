@@ -8,9 +8,11 @@ set(declaration_patterns
   "^void[ \t]*\\*[ \t]*impl\\;"
   "\\(\\*[a-z][a-z0-9_]*\\)[ \t]*\\("
   "^(char[ \t]*\\*|const char[ \t]*\\*|void|int|size_t|sl_[a-z0-9_]*_t[ \t]*\\*|sl_t[ \t]*\\*|sl_readline_status_t)[ \t]*sl_[a-z0-9_]+\\("
+  "^#include <c89cbor/io[.]h>$"
   "^#define (SOFTLINE_VERSION(_[A-Z]+)?|SL_[A-Z0-9_]+)([ \t]|$)")
 foreach(relative include/softline/softline.h include/softline/www.h
     include/softline/terminal.h include/softline/transcript.h include/softline/form.h
+    include/softline/cbor.h
     cmake/softline_version.h.in)
   file(STRINGS "${ROOT}/${relative}" lines ENCODING UTF-8)
   set(in_comment FALSE)
@@ -21,22 +23,25 @@ foreach(relative include/softline/softline.h include/softline/www.h
       continue()
     endif()
     if(in_comment)
+      if(line MATCHES "[^ \t*/]")
+        set(documented TRUE)
+      endif()
       if(line MATCHES "\\*/")
         set(in_comment FALSE)
       endif()
       continue()
     endif()
+    if(line MATCHES "^(/\\*[*!]|//[/!])")
+      message(FATAL_ERROR "${relative}: use ordinary block comments for API hover text")
+    endif()
     if(line MATCHES "^/\\*")
       set(documented FALSE)
-      if(line MATCHES "^/\\*\\*")
+      if(line MATCHES "[^ \t*/]")
         set(documented TRUE)
       endif()
       if(NOT line MATCHES "\\*/")
         set(in_comment TRUE)
       endif()
-      continue()
-    elseif(line MATCHES "^///")
-      set(documented TRUE)
       continue()
     endif()
     if(line STREQUAL "#define SOFTLINE_VERSION_H")
@@ -54,7 +59,3 @@ foreach(relative include/softline/softline.h include/softline/www.h
     message(FATAL_ERROR "${relative}: unterminated documentation comment")
   endif()
 endforeach()
-file(STRINGS "${ROOT}/include/softline/cbor.h" cbor_doc REGEX "^/\\*\\*")
-if(NOT cbor_doc)
-  message(FATAL_ERROR "include/softline/cbor.h: missing API comment")
-endif()

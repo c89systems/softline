@@ -34,6 +34,10 @@ fields are:
 - `disable_image_paste` (default `false`; disables built-in Ctrl-V image capture)
 - `disable_prompt_trim` (default `false`; preserves whitespace at either end of a submitted prompt when `true`)
 - `image_paste_path_template` (default `nil`; XDG cache path)
+- `image_paste_callback` and `image_paste_context` (optional host handover)
+- `image_paste_max_bytes`, `image_paste_source_timeout_ms`,
+  `image_paste_host_timeout_ms`, and `image_paste_total_timeout_ms` (see
+  [streaming image paste](#streaming-image-paste))
 - `clear_prompt_on_exit` (default `false`: clear input rows, keep queue and
   status rows, and return at column zero on the current input row; `true` clears
   the whole prompt area and returns below the transcript)
@@ -65,7 +69,8 @@ live scroll regions, status lines, and spinners are off; the theme is
 ## Methods
 
 - `sl:readline([prompt])` returns a submitted string, or `nil, status` for EOF,
-  cancellation, interrupt, suspension, or error. Ctrl-C restores terminal state before
+  cancellation, interrupt, suspension, or error. A history callback error can
+  add its Lua error message as a third result. Ctrl-C restores terminal state before
   raising SIGINT; if a handler returns, an existing native output session
   remains available.
   Ctrl-R searches history. Enter accepts the displayed match into the normal
@@ -82,7 +87,8 @@ live scroll regions, status lines, and spinners are off; the theme is
   `PROMPT_SOURCE_QUEUED`, `PROMPT_SOURCE_DIRECT`, or
   `PROMPT_SOURCE_PROMOTED`. On interactive handles it retains terminal input
   ownership between results; `close()` restores the terminal. On no result it
-  returns `nil, status`. With a configured queue backend it keeps editing across
+  returns `nil, status`, with a third result for a history callback error.
+  With a configured queue backend it keeps editing across
   submissions; accepted backend work never returns as local model input.
 - `sl:history_add(line)` adds one history entry and synchronously calls the
   attached append hook; empty and consecutive duplicate entries are ignored.
@@ -115,9 +121,11 @@ live scroll regions, status lines, and spinners are off; the theme is
   remain immediate and refresh ownership at the next input-owned boundary.
   It is disabled by default; native chat always uses its own scroll region.
 - `sl:set_prompt_trim(enabled)` configures future submissions, including
-  queued and steered drafts. It preserves the live draft and interior whitespace.
+  queued and steered drafts. By default, trimming removes Unicode `White_Space`
+  at both ends. It preserves the live draft and interior whitespace.
 - `sl:get_prompt_trim()` returns whether submission trimming is enabled.
 - `sl:prepare_prompt(text)` returns a copy using the same policy for host-owned input.
+  The input must be NUL-free. An empty result is a valid string.
 - `sl:set_image_paste_path_template(template)` copies an override path; pass
   `nil` to restore the default. A template contains exactly one `*` for a
   20-character lowercase base32hex xid. Softline always appends `.png` or
@@ -198,10 +206,16 @@ live scroll regions, status lines, and spinners are off; the theme is
   indexes are one-based. `peek` returns text; `take` returns `text, id` and
   refuses held entries. Insert/append return a new opaque per-handle ID, never
   reused, with `held` defaulting to false. Automatic approval overrides explicit
-  holds. Replacement preserves ID and hold.
-  These synchronous mutation methods describe the native local queue; backend
-  mode uses [typed requests](#constructor-selected-queue-backend) and rejects
-  unsupported local mutations.
+  holds. Replacement keeps the ID, position, mode, approval and stop state.
+- `sl:queue_promote(index)` sets steering intent and releases that entry's
+  stop, leaving it queued with any other holds. `sl:queue_take_promoted(index)`
+  takes one entry and returns `text, id`. It can take a stopped entry and
+  still respects approval, execution readiness and ordering.
+  `sl:queue_promotion_ready(index)` returns a boolean for whether that take
+  can proceed now and leaves the queue and last prompt ID intact. Invalid
+  indexes and unsupported calls return `nil, status`. These promotion methods
+  apply to native local queues. Backend mode uses
+  [typed requests](#constructor-selected-queue-backend).
 - `sl:queue_info(index)` returns `{id, mode, held, policy, stopped, eligible}`;
   `policy` contains boolean `enqueue`, `independent` and `executable` fields.
   `sl:queue_draft_info()`
@@ -245,11 +259,11 @@ live scroll regions, status lines, and spinners are off; the theme is
   ordinary queued turn; manual delivery leaves it for the host to take.
   `sl:queue_profile()`
   returns the selected profile.
-  While idle, Alt-Enter submits a nonempty draft immediately with
-  `PROMPT_SOURCE_DIRECT`, or promotes the newest queued entry with
-  `PROMPT_SOURCE_PROMOTED`.
-  Cancellation retains queued drafts and stops automatic FIFO release until a
-  direct submission or manual promotion resumes it.
+  While idle, a fresh draft that submits directly reports
+  `PROMPT_SOURCE_DIRECT`. An immediately delivered queued edit or promoted
+  entry reports `PROMPT_SOURCE_PROMOTED`. Enter on a queued edit saves in
+  place. Alt-Enter saves it as a steer and releases that entry's stop, subject
+  to its remaining delivery gates. A new direct turn resumes the backlog.
 - `sl:queue_keys()` returns a table with `enqueue_draft`, `edit_newest`, and
   `submit_or_promote_newest`; pass a table with those fields to
   `sl:set_queue_keys(keys)` to override built-in actions. Use `nil` for a
@@ -263,7 +277,8 @@ live scroll regions, status lines, and spinners are off; the theme is
   interactive submissions. The short owner-thread callback receives
   `(text, mode, policy)` and returns a policy table, or nil to keep its initial
   values. Fields are booleans: `enqueue` (default false), `independent` (default
-  false), `executable` (default true). Editing starts with the original policy.
+  false, requires `enqueue`), and `executable` (default true). Editing starts
+  with the original policy and keeps a managed entry in the queue.
   Only inspect state in this callback; do not mutate or recursively enter the
   editor/queue, close the handle, or block. A callback error or invalid policy
   preserves the draft and queue. Pass nil to remove the callback.

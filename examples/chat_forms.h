@@ -19,6 +19,7 @@ demo_forms_t *demo_forms_open(sl_t *editor, demo_web_chat_t *web, double now,
 void demo_forms_close(demo_forms_t *demo);
 int demo_forms_enabled(const demo_forms_t *demo);
 double demo_forms_due(const demo_forms_t *demo);
+void demo_forms_start(demo_forms_t *demo, double now);
 int demo_forms_tick(demo_forms_t *demo, double now);
 int demo_forms_command(demo_forms_t *demo, const char *text,
                        demo_form_notice_t notice);

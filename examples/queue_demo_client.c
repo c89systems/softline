@@ -17,6 +17,7 @@
 
 struct demo_client {
   demo_result_fn result;
+  demo_cancel_result_fn cancel_result;
   void *result_context;
   sl_t *editor;
   sl_queue_backend_t backend;
@@ -347,6 +348,14 @@ static int receive(demo_client_t *c, demo_packet_t *p) {
                    c->form_handler(c->handler_context, (int)kind, p) == SL_OK
                ? 0
                : -1;
+  if (kind == DEMO_CANCEL_RESULT) {
+    unsigned long token = demo_number(p), accepted = demo_number(p);
+    if (!demo_packet_done(p) || !token || accepted > 1)
+      return -1;
+    if (c->cancel_result)
+      c->cancel_result(c->result_context, token, accepted != 0);
+    return 0;
+  }
   if (kind == DEMO_RESULT) {
     sl_queue_result_t r;
     demo_get_result(p, &r);
@@ -563,9 +572,10 @@ void demo_client_options(demo_client_t *c, unsigned int delay_us, int approvals,
   c->seed = seed;
 }
 void demo_client_results(demo_client_t *c, demo_result_fn callback,
-                         void *context) {
+                         demo_cancel_result_fn cancel_callback, void *context) {
   if (c) {
     c->result = callback;
+    c->cancel_result = cancel_callback;
     c->result_context = context;
   }
 }
@@ -677,16 +687,25 @@ int demo_client_reconnect(demo_client_t *c) {
   c->reconnect = 1;
   return wake(c);
 }
-int demo_client_cancel(demo_client_t *c) {
+int demo_client_cancel(demo_client_t *c, const char *generation,
+                       unsigned long token) {
   demo_packet_t p = {0};
   if (!c || !c->connected)
     return SL_ERROR_NOT_READY;
   demo_put_number(&p, DEMO_CANCEL);
+  if (token) {
+    demo_put_string(&p, generation ? generation : "");
+    demo_put_number(&p, token);
+  }
+  if (p.failed || wake(c) != SL_OK) {
+    demo_packet_free(&p);
+    return SL_ERROR_IO;
+  }
   if (demo_link_queue(&c->link, &p)) {
     demo_packet_free(&p);
     return SL_ERROR_FULL;
   }
-  return wake(c);
+  return SL_OK;
 }
 void demo_client_destroy(demo_client_t *c) {
   if (!c)

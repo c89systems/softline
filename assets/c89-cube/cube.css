@@ -1,0 +1,31 @@
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.cube-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+}
+
+.cube-stage img {
+  width: 76%;
+  height: 83%;
+  object-fit: contain;
+}
+
+.cube-stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+}
+
+.cube-stage.is-live img { visibility: hidden; }
+.cube-stage.is-live canvas { opacity: 1; }

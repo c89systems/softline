@@ -80,12 +80,16 @@ Typed `BEGIN_EDIT` acquisitions retire on acceptance without opening the native
 editor. Headless hosts use the acknowledged hold in the ordered view to send
 `END_EDIT` or `ABORT_EDIT`, even with a one-request retention limit. Acceptance
 alone does not substitute for observing the owned hold.
+An `END_EDIT` with `enabled=1` also promotes the entry to steering and releases
+its stop atomically with the text replacement. Its approval hold still applies.
 
 ## Native editor behavior
 
 Enter offers Q text. Alt-Enter offers S text or promotes the newest visible
 entry. Configured queue keys retain precedence. After successful handoff the
 draft clears, while a provisional record preserves its text until an outcome.
+During an edit, Enter saves with the existing intent and Alt-Enter saves and
+requests steering delivery.
 Late results never overwrite a newer draft. Rejected text can be recovered into
 an empty editor with Alt-E or `sl_queue_backend_recover()`, without resubmitting.
 If a deferred edit/promotion is accepted but its item has not appeared, native
@@ -97,7 +101,7 @@ the offer. Ordinary deltas do not cancel an outstanding snapshot request.
 Alt-E requests an exact ID/revision hold; only an acknowledged owned hold opens
 the edit. A claim that wins leaves the editor untouched. Nonempty submission
 replaces that identity; empty submission or Alt-N withdraws it. The backend
-preserves position, intent and approval hold, compares revisions and enforces
+preserves position and approval hold, compares revisions and enforces
 FIFO approval decisions. Results never recreate removed mirror entries.
 An accepted native acquisition whose exact owned hold is missing requests one
 fresh snapshot, including when acceptance follows a reconnect snapshot. A
@@ -128,6 +132,10 @@ separate ordered actions; the application supplies the latter's execution API.
 Cancellation/interrupt hands off queue STOP before releasing an owned edit with
 ABORT_EDIT. STOP's reserved slot keeps that operation independent of ordinary
 edit-request capacity; only accepted backend updates change the stopped view.
+The remote browser demo sends a separate cancel action with the response
+generation. The TCP owner checks that generation before stopping the response
+or pausing the queue. The frontend replies to the browser with the owner's
+result. See the [browser event contract](web-frontend.md#browser-event-contract).
 
 `sl_next_prompt()` remains active across remote submissions. Accepted backend
 work never returns as model input, and `sl_prompt_queue_take()` is unsupported.
@@ -195,12 +203,15 @@ its acknowledged absolute path. Completed images remain in `build/`; set
 See [image handover](image-paste.md#remote-chat-example) for limits and cleanup.
 
 The TCP examples opt in to [c89.systems' libcbor](https://github.com/c89systems/libcbor).
-The TCP run targets and `make build-cbor-debug` resolve pinned C89Cbor, lonejson
-and cpkt SDKs for supported targets from the verified dependency cache.
+The TCP run targets and `make build-cbor-debug` resolve the pinned libcbor 0.3.0,
+lonejson 0.52.0 and cpkt 0.8.0 SDKs for supported targets from the verified
+dependency cache.
 Missing archives are downloaded and checked against the pinned SHA-256 digests.
 To use your own SDKs, pass their prefixes as a semicolon-separated
 `SL_CBOR_SDK_PREFIXES`. Direct CMake builds opt in with
 `-DSL_ENABLE_CBOR_TCP=ON` and accept the same override.
+CMake requests the C89Cbor 0.2.0 baseline. The selected C89Cbor SDK defines
+the requirements for its own dependencies.
 The Make targets share `build/cbor-debug` and serialize configure and build
 there before either demo starts. Run its tests with
 `ctest --test-dir build/cbor-debug --output-on-failure`. The default Softline

@@ -124,8 +124,15 @@ interactive terminal under chat. Each read-only xterm.js instance uses the
 producer's declared rows and columns and retains up to 2,000 scrollback rows.
 Retained rows fill the available pane above the source grid with the same
 xterm.js formatting. A producer's alternate screen displays its own grid.
-If pending input exceeds the viewer's 256 KiB budget, it shows a recovery
-message until the next host reset. Host replay should pace chunks as needed.
+If the viewer's 256 KiB pending input budget fills before the renderer loads,
+the browser removes the incomplete view and reconnects when the renderer
+becomes available. The chat draft is preserved. Hosts should announce and
+replay their current transcripts on that connection. A live-only host can
+re-announce the same ID and start sending its current output. If a running
+renderer falls behind, the viewer shows a recovery message until the next host
+reset. Host replay should pace chunks as needed.
+If the renderer fails to load, the browser keeps accepting chunks within the
+same buffer budget and retries the renderer once on the next connection session.
 
 The C chat examples start the Run log with several screens of numbered rows
 and append new rows while chat is idle. Look for `cache hit` to try repeated

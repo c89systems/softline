@@ -8,6 +8,7 @@
     right: auto;
     z-index: 3;
   }
+  #welcome[data-leaving]:has(.welcome-banner-frame) { display: grid; }
 
   #scroll-frame::before, #scroll-frame::after {
     content: "";
@@ -27,6 +28,35 @@
   #chat:not(.welcome-state) #scroll-frame[data-scrolled="1"]::before,
   #chat:not(.welcome-state):has(#latest:not([hidden])) #scroll-frame::after {
     opacity: 1;
+  }
+
+  #latest {
+    transition: opacity 180ms ease-out, translate 180ms ease-out, display 180ms allow-discrete;
+  }
+  #latest[hidden] { opacity: 0; translate: 0 6px; }
+
+  #requests-area, #request-details {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 240ms cubic-bezier(.25, .6, .35, 1);
+  }
+  #chat:not(.welcome-state) #requests-area:has(#requests:not([hidden])),
+  #request-details:has(#request-form:not([hidden])) {
+    grid-template-rows: 1fr;
+  }
+  .request-clip { min-block-size: 0; min-inline-size: 0; overflow: clip; }
+  #requests, #request-form {
+    transition: opacity 240ms ease-out;
+  }
+  #requests[hidden], #request-form[hidden] {
+    opacity: 0;
+    transition: opacity 240ms ease-out, display 240ms allow-discrete;
+  }
+  /* The last button can disappear before its containing panel has collapsed. */
+  #request-list { min-block-size: calc(1lh + 22px); }
+  @starting-style {
+    #latest:not([hidden]) { opacity: 0; translate: 0 6px; }
+    #requests:not([hidden]), #request-form:not([hidden]) { opacity: 0; }
   }
 
   .message.user > .body:empty { visibility: hidden; }

@@ -457,26 +457,6 @@ static void sl_prompt_queue_restore_edit(sl_t *self) {
     sl_queue_cached_edit_restore(self);
 }
 
-static int sl_prompt_queue_replace_raw(sl_impl_t *impl, int index,
-                                       const char *text) {
-  sl_prompt_queue_t *queue;
-  char *copy;
-  if (!impl || !text)
-    return -1;
-  queue = &impl->prompt_queue;
-  if (index < 0 || index >= queue->len)
-    return -2;
-  copy = sl_strdup(text);
-  if (!copy)
-    return -1;
-  if (queue->approval_preview_id == queue->items[index].info.id &&
-      strcmp(queue->items[index].text, text))
-    queue->approval_preview_id = 0;
-  free(queue->items[index].text);
-  queue->items[index].text = copy;
-  return 0;
-}
-
 static char *sl_prompt_queue_take_raw(sl_prompt_queue_t *queue, int index) {
   char *item;
   int i;
@@ -523,30 +503,44 @@ sl_prompt_queue_blocked_before(const sl_prompt_queue_t *queue,
   return 0;
 }
 
-static int sl_prompt_queue_eligible(const sl_prompt_queue_t *queue, int index) {
-  const sl_prompt_queue_entry_info_t *info = &queue->items[index].info;
+static int
+sl_prompt_queue_entry_eligible(const sl_prompt_queue_t *queue,
+                               const sl_prompt_queue_entry_info_t *info,
+                               int index) {
   if (queue->remote)
     return 0;
   if (info->held || !info->policy.executable || info->stopped)
     return 0;
   if (info->policy.independent)
     return 1;
-  if (queue->editing.info.id && index >= queue->editing_index &&
+  if (queue->editing.info.id && queue->editing.info.id != info->id &&
+      index >= queue->editing_index &&
       sl_prompt_queue_blocks(queue, &queue->editing.info, info))
     return 0;
   return !sl_prompt_queue_blocked_before(queue, info, index);
 }
 
+static int sl_prompt_queue_eligible(const sl_prompt_queue_t *queue, int index) {
+  return sl_prompt_queue_entry_eligible(queue, &queue->items[index].info,
+                                        index);
+}
+
+static int
+sl_prompt_queue_dispatches(const sl_prompt_queue_t *queue,
+                           const sl_prompt_queue_entry_info_t *info) {
+  return !queue->remote && !queue->host_controls_delivery &&
+         (info->policy.enqueue ||
+          (queue->delivery == SL_PROMPT_QUEUE_DELIVERY_AUTO &&
+           info->mode == SL_PROMPT_QUEUE_MODE_QUEUED));
+}
+
 static int sl_prompt_queue_first_queued(const sl_prompt_queue_t *queue) {
   int i;
-  if (!queue || queue->remote || queue->host_controls_delivery)
+  if (!queue)
     return -1;
   for (i = 0; i < queue->len; i++) {
-    const sl_prompt_queue_entry_info_t *info = &queue->items[i].info;
-    if (sl_prompt_queue_eligible(queue, i) &&
-        (info->policy.enqueue ||
-         (queue->delivery == SL_PROMPT_QUEUE_DELIVERY_AUTO &&
-          info->mode == SL_PROMPT_QUEUE_MODE_QUEUED)))
+    if (sl_prompt_queue_dispatches(queue, &queue->items[i].info) &&
+        sl_prompt_queue_eligible(queue, i))
       return i;
   }
   return -1;
@@ -4163,12 +4157,15 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
   focused = queue->approval_focused &&
             sl_prompt_approval_index(impl, queue->approval_id) >= 0;
   if (queue->editing.info.id) {
-    const char *editing =
-        queue->editing.info.held
-            ? "H editing: approval required / Alt-N discard"
-        : queue->editing.info.mode == SL_PROMPT_QUEUE_MODE_STEER
-            ? "S editing / Alt-N discard"
-            : "Q editing / Alt-N discard";
+    char editing[64];
+    const char *heading =
+        queue->editing.info.held ? "H editing: approval required"
+        : queue->editing.info.mode == SL_PROMPT_QUEUE_MODE_STEER ? "S editing"
+                                                                 : "Q editing";
+    (void)snprintf(editing, sizeof(editing), "%s / Alt-N discard%s", heading,
+                   queue->keys.submit_or_promote_newest == SL_KEY_ALT_ENTER
+                       ? " / Alt-RET send"
+                       : "");
     if (sl_render_new_row_at(render, 0, 0) != 0 ||
         sl_queue_row_append_preview(&render->rows[render->count - 1], editing,
                                     width, style) != 0)
@@ -7604,18 +7601,54 @@ static int sl_dispatch_key_binding(sl_t *self, int key,
   return binding->callback(self, (sl_key_t)key, binding->userdata, action);
 }
 
-static int sl_prompt_queue_take_method(sl_t *self, size_t index, char **out);
 static int sl_prompt_queue_enqueue_draft_method(sl_t *self);
 
-/* Called only for deliberate submission. Passive enqueue never classifies or
- * clears a cancellation stop. Requeueing retains the reserved identity/slot. */
+static int sl_prompt_queue_draft_adds_history(const sl_impl_t *impl) {
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  return impl->history_auto_add &&
+         (!queue->editing.history_recorded ||
+          (!queue->policy_callback && !queue->editing.info.policy.enqueue));
+}
+
+/* Deliberate submissions and replacements share host policy validation. */
+static int sl_prompt_queue_classify(sl_t *self, const char *text,
+                                    sl_prompt_queue_mode_t mode,
+                                    sl_prompt_queue_policy_t *policy) {
+  sl_prompt_queue_t *queue = &sl_impl(self)->prompt_queue;
+  int managed = policy->enqueue;
+  int rc =
+      queue->policy_callback(self, text, mode, policy, queue->policy_userdata);
+  if (rc != SL_OK) {
+    sl_set_error(self, "prompt queue policy rejected submission");
+    return rc;
+  }
+  if ((policy->enqueue != 0 && policy->enqueue != 1) ||
+      (policy->independent != 0 && policy->independent != 1) ||
+      (policy->executable != 0 && policy->executable != 1) ||
+      (!policy->enqueue && policy->independent)) {
+    sl_set_error(self, "prompt queue policy fields must be valid booleans");
+    return SL_ERROR_INVALID;
+  }
+  /* Editing a managed entry retains admission through the queue. */
+  if (managed)
+    policy->enqueue = 1;
+  return SL_OK;
+}
+
+/* Passive enqueue preserves the cancellation stop. A requeued edit keeps
+ * its reserved identity and position. */
 static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
-                                 int *admitted) {
+                                 int queue_dispatch, int key, int *admitted,
+                                 char **delivered) {
   sl_impl_t *impl = sl_impl(self);
   sl_prompt_queue_t *queue = &impl->prompt_queue;
   sl_prompt_queue_policy_t policy = {0, 0, 1};
   int rc, editing = queue->editing.info.id != 0;
   int promote = mode == SL_PROMPT_QUEUE_MODE_STEER;
+  int busy_turn = queue->profile == SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS &&
+                  impl->statusline.busy &&
+                  (promote || (key == SL_KEY_ENTER &&
+                               queue->keys.enqueue_draft == SL_KEY_ENTER));
   int index = editing ? queue->editing_index : queue->len;
   *admitted = 0;
   if (sl_image_pending(impl))
@@ -7633,29 +7666,47 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
       sl_set_error(self, "failed to prepare prompt for queue policy");
       return SL_ERROR_NOMEM;
     }
-    rc = queue->policy_callback(self, text, mode, &policy,
-                                queue->policy_userdata);
+    rc = sl_prompt_queue_classify(self, text, mode, &policy);
     free(text);
-    if (rc != SL_OK) {
-      sl_set_error(self, "prompt queue policy rejected submission");
+    if (rc != SL_OK)
       return rc;
+  }
+  if (!policy.enqueue && !editing && !busy_turn)
+    return SL_OK;
+  /* Ordinary submission in the default editor returns eligible recalled
+   * edits directly when the automatic dispatcher cannot deliver them. */
+  if ((!queue_dispatch ||
+       !sl_prompt_queue_dispatches(queue, &queue->editing.info)) &&
+      !policy.enqueue && queue->profile == SL_PROMPT_QUEUE_PROFILE_DEFAULT &&
+      !promote && !queue->policy_callback && policy.executable &&
+      !queue->editing.info.held && !queue->editing.info.stopped &&
+      !sl_prompt_queue_blocked_before(queue, &queue->editing.info, index))
+    return SL_OK;
+  if (editing && promote &&
+      (!impl->statusline.busy ||
+       (queue->profile == SL_PROMPT_QUEUE_PROFILE_DEFAULT &&
+        !policy.enqueue))) {
+    sl_prompt_queue_entry_info_t pending = queue->editing.info;
+    pending.mode = mode;
+    pending.policy = policy;
+    pending.stopped = 0;
+    if (sl_prompt_queue_entry_eligible(queue, &pending, index)) {
+      char *text = sl_prepare_prompt_method(self, impl->buf);
+      if (!text) {
+        sl_set_error(self, "failed to prepare promoted draft");
+        return SL_ERROR_NOMEM;
+      }
+      if (sl_buf_set(self, "") != 0) {
+        free(text);
+        sl_set_error(self, "failed to clear promoted draft");
+        return SL_ERROR;
+      }
+      /* Keep the original in its reserved slot until readline succeeds. */
+      *delivered = text;
+      *admitted = 1;
+      return SL_OK;
     }
   }
-  if ((policy.enqueue != 0 && policy.enqueue != 1) ||
-      (policy.independent != 0 && policy.independent != 1) ||
-      (policy.executable != 0 && policy.executable != 1) ||
-      (!policy.enqueue && policy.independent)) {
-    sl_set_error(self, "prompt queue policy fields must be valid booleans");
-    return SL_ERROR_INVALID;
-  }
-  /* An edited managed entry cannot escape its queue or cancellation state. */
-  if (editing && queue->editing.info.policy.enqueue)
-    policy.enqueue = 1;
-  if (!policy.enqueue &&
-      !(editing &&
-        (queue->policy_callback || !queue->editing.info.policy.executable ||
-         sl_prompt_queue_blocked_before(queue, &queue->editing.info, index))))
-    return SL_OK;
   rc = sl_prompt_queue_enqueue_draft_method(self);
   if (rc != SL_OK)
     return rc;
@@ -7672,6 +7723,27 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
 static void sl_prompt_queue_bell(sl_impl_t *impl) {
   if (impl)
     (void)write(impl->output_fd, "\a", 1);
+}
+
+static int sl_prompt_queue_steer_key(const sl_prompt_queue_keys_t *keys,
+                                     int key) {
+  return keys->submit_or_promote_newest != SL_KEY_NONE &&
+         key == (int)keys->submit_or_promote_newest;
+}
+
+/* A submitted steer edit can be delivered immediately, regardless of whether
+ * the submit came from a built-in key action or a binding. */
+static void sl_prompt_queue_submit_draft(sl_t *self, int key,
+                                         int queue_dispatch, int *handled,
+                                         char **delivered) {
+  int steer = sl_prompt_queue_steer_key(&sl_impl(self)->prompt_queue.keys, key);
+  if (sl_prompt_queue_admit(self,
+                            steer ? SL_PROMPT_QUEUE_MODE_STEER
+                                  : SL_PROMPT_QUEUE_MODE_QUEUED,
+                            queue_dispatch, key, handled, delivered) != SL_OK) {
+    *handled = 1;
+    sl_prompt_queue_bell(sl_impl(self));
+  }
 }
 
 int sl_queue_cached_edit_begin(sl_t *self, int index) {
@@ -7698,8 +7770,9 @@ static int sl_prompt_queue_edit_at(sl_t *self, int index) {
                                 : sl_queue_cached_edit_begin(self, index);
 }
 
-static int sl_handle_prompt_queue_key(sl_t *self, int key, int *handled,
-                                      int *submit, char **promoted) {
+static int sl_handle_prompt_queue_key(sl_t *self, int key, int queue_dispatch,
+                                      int *handled, int *submit,
+                                      char **promoted, int *edit_promoted) {
   sl_impl_t *impl;
   sl_prompt_queue_keys_t *keys;
   int rc, enqueue_key, steer_key, submit_key;
@@ -7715,8 +7788,7 @@ static int sl_handle_prompt_queue_key(sl_t *self, int key, int *handled,
   keys = &impl->prompt_queue.keys;
   enqueue_key =
       keys->enqueue_draft != SL_KEY_NONE && key == (int)keys->enqueue_draft;
-  steer_key = keys->submit_or_promote_newest != SL_KEY_NONE &&
-              key == (int)keys->submit_or_promote_newest;
+  steer_key = sl_prompt_queue_steer_key(keys, key);
   submit_key = key == SL_KEY_ENTER || enqueue_key || steer_key;
   if (sl_image_pending(impl) && submit_key) {
     *handled = 1;
@@ -7763,17 +7835,11 @@ static int sl_handle_prompt_queue_key(sl_t *self, int key, int *handled,
     return SL_OK;
   }
   if (impl->len && (key == SL_KEY_ENTER || steer_key)) {
-    int admitted = 0;
-    rc = sl_prompt_queue_admit(self,
-                               steer_key ? SL_PROMPT_QUEUE_MODE_STEER
-                                         : SL_PROMPT_QUEUE_MODE_QUEUED,
-                               &admitted);
-    if (admitted || rc != SL_OK) {
-      *handled = 1;
-      if (rc != SL_OK)
-        sl_prompt_queue_bell(impl);
+    sl_prompt_queue_submit_draft(self, key, queue_dispatch, handled, promoted);
+    if (*promoted)
+      *edit_promoted = 1;
+    if (*handled)
       return SL_OK;
-    }
   }
   if (enqueue_key) {
     if (impl->prompt_queue.profile == SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS &&
@@ -7815,64 +7881,15 @@ static int sl_handle_prompt_queue_key(sl_t *self, int key, int *handled,
     if (impl->len == 0 && impl->prompt_queue.len &&
         impl->prompt_queue.items[impl->prompt_queue.len - 1]
             .info.policy.enqueue) {
-      sl_prompt_queue_entry_info_t *info =
-          &impl->prompt_queue.items[impl->prompt_queue.len - 1].info;
-      info->mode = SL_PROMPT_QUEUE_MODE_STEER;
-      info->stopped = 0;
-      sl_prompt_queue_schedule(impl);
-      return SL_OK;
+      return sl_prompt_queue_promote(self, (size_t)impl->prompt_queue.len - 1);
     }
     if (impl->prompt_queue.profile == SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS &&
         impl->statusline.busy) {
-      if (impl->len != 0) {
-        char *text = sl_prepare_prompt_method(self, impl->buf);
-        if (!text) {
-          sl_set_error(self, "failed to prepare steer draft");
-          return SL_ERROR_NOMEM;
-        }
-        rc = sl_prompt_queue_append_raw(impl, text, SL_PROMPT_QUEUE_MODE_STEER);
-        free(text);
-        if (rc == 1) {
-          sl_prompt_queue_bell(impl);
-          return SL_OK;
-        }
-        if (rc != 0) {
-          sl_set_error(self, "failed to queue steer draft");
-          return SL_ERROR_NOMEM;
-        }
-        impl->prompt_queue.items[impl->prompt_queue.len - 1].info.stopped = 0;
-        if (impl->history_auto_add) {
-          rc = sl_history_add_impl(
-              self, impl->prompt_queue.items[impl->prompt_queue.len - 1].text);
-          if (rc != SL_OK) {
-            char *discard = sl_prompt_queue_take_raw(
-                &impl->prompt_queue, impl->prompt_queue.len - 1);
-            free(discard);
-            return rc;
-          }
-          impl->prompt_queue.items[impl->prompt_queue.len - 1]
-              .history_recorded = 1;
-        }
-        if (sl_buf_set(self, "") != 0) {
-          char *discard = sl_prompt_queue_take_raw(&impl->prompt_queue,
-                                                   impl->prompt_queue.len - 1);
-          free(discard);
-          sl_set_error(self, "failed to clear steered draft");
-          return SL_ERROR_NOMEM;
-        }
-        sl_prompt_queue_finish_requeue(&impl->prompt_queue);
-        sl_history_nav_reset(impl);
-        return SL_OK;
-      }
       if (impl->prompt_queue.len == 0) {
         sl_prompt_queue_bell(impl);
         return SL_OK;
       }
-      impl->prompt_queue.items[impl->prompt_queue.len - 1].info.mode =
-          SL_PROMPT_QUEUE_MODE_STEER;
-      impl->prompt_queue.items[impl->prompt_queue.len - 1].info.stopped = 0;
-      sl_prompt_queue_schedule(impl);
-      return SL_OK;
+      return sl_prompt_queue_promote(self, (size_t)impl->prompt_queue.len - 1);
     }
     if (impl->len != 0) {
       *submit = 1;
@@ -7894,18 +7911,13 @@ static int sl_handle_prompt_queue_key(sl_t *self, int key, int *handled,
       sl_prompt_queue_bell(impl);
       return SL_OK;
     }
-    {
-      int index = impl->prompt_queue.len - 1;
-      int stopped = impl->prompt_queue.items[index].info.stopped;
-      impl->prompt_queue.items[index].info.stopped = 0;
-      if (!sl_prompt_queue_eligible(&impl->prompt_queue, index)) {
-        impl->prompt_queue.items[index].info.stopped = stopped;
-        sl_prompt_queue_bell(impl);
-        return SL_OK;
-      }
-    }
-    return sl_prompt_queue_take_method(
+    rc = sl_prompt_queue_take_promoted(
         self, (size_t)(impl->prompt_queue.len - 1), promoted);
+    if (rc == SL_ERROR_INVALID) {
+      sl_prompt_queue_bell(impl);
+      return SL_OK;
+    }
+    return rc;
   }
   return SL_OK;
 }
@@ -8304,6 +8316,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   int interrupted;
   int suspended;
   int failed;
+  int edit_promoted = 0;
   char *promoted;
   char *queued;
   size_t pasted_since_render = 0;
@@ -8904,8 +8917,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         queue_handled = 0;
         queue_submit = 0;
         queue_key_checked = 1;
-        if (sl_handle_prompt_queue_key(self, key, &queue_handled, &queue_submit,
-                                       &promoted) != SL_OK) {
+        if (sl_handle_prompt_queue_key(self, key, queue_dispatch,
+                                       &queue_handled, &queue_submit, &promoted,
+                                       &edit_promoted) != SL_OK) {
           failed = 1;
           done = 1;
           break;
@@ -9163,7 +9177,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * native keys. Accepted remote text is never returned as local delivery. */
     if (impl->backend && done && !failed && !cancelled && !interrupted &&
         !suspended && !eof && !promoted && !queued) {
-      if (sl_backend_submit(self, SL_PROMPT_QUEUE_MODE_QUEUED) != SL_OK)
+      int steer = sl_prompt_queue_steer_key(&impl->prompt_queue.keys, key);
+      if (sl_backend_submit(self, steer ? SL_PROMPT_QUEUE_MODE_STEER
+                                        : SL_PROMPT_QUEUE_MODE_QUEUED) != SL_OK)
         sl_prompt_queue_bell(impl);
       impl->request_submit = 0;
       done = 0;
@@ -9172,20 +9188,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     if (done && !failed && !cancelled && !interrupted && !suspended && !eof &&
         !promoted && !queued && impl->len && !impl->history_search_active &&
         !queue_key_checked) {
-      int admitted = 0;
-      int status = sl_prompt_queue_admit(
-          self,
-          impl->prompt_queue.keys.submit_or_promote_newest != SL_KEY_NONE &&
-                  (sl_key_t)key ==
-                      impl->prompt_queue.keys.submit_or_promote_newest
-              ? SL_PROMPT_QUEUE_MODE_STEER
-              : SL_PROMPT_QUEUE_MODE_QUEUED,
-          &admitted);
-      if (admitted || status != SL_OK) {
-        done = 0;
+      int handled = 0;
+      sl_prompt_queue_submit_draft(self, key, queue_dispatch, &handled,
+                                   &promoted);
+      if (promoted)
+        edit_promoted = 1;
+      else if (handled) {
         impl->request_submit = 0;
-        if (status != SL_OK)
-          sl_prompt_queue_bell(impl);
+        done = 0;
       }
     }
     /* Every submit route (Enter, key binding, idle/watch callback) shares the
@@ -9382,7 +9392,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_buf_set(self, "");
     return NULL;
   }
-  if (!promoted && !queued && impl->history_auto_add &&
+  if (((!promoted && !queued && impl->history_auto_add) ||
+       (edit_promoted && sl_prompt_queue_draft_adds_history(impl))) &&
       sl_history_add_impl(self, result) != SL_OK) {
     free(result);
     result = NULL;
@@ -9397,14 +9408,17 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
                     : queued ? SL_PROMPT_SOURCE_QUEUED
                              : SL_PROMPT_SOURCE_DIRECT;
     if (result) {
-      if (!promoted && !queued) {
+      if (edit_promoted || (!promoted && !queued)) {
         impl->prompt_queue.last_id = impl->prompt_queue.editing.info.id;
+        if (edit_promoted)
+          impl->prompt_queue.last_mode = SL_PROMPT_QUEUE_MODE_STEER;
         sl_prompt_queue_finish_edit(&impl->prompt_queue);
       }
       sl_set_readline_status(self, SL_READLINE_SUBMITTED);
       if (source)
         *source = result_source;
-      if (!queued)
+      if (!queued && (!promoted ||
+                      (!edit_promoted && !impl->prompt_queue.policy_callback)))
         sl_prompt_queue_resume_on_user_turn(impl, result_source);
     }
   }
@@ -9920,9 +9934,11 @@ static int sl_prompt_queue_append_method(sl_t *self, const char *text, int held,
 
 static int sl_prompt_queue_replace_method(sl_t *self, size_t index,
                                           const char *text) {
-  sl_impl_t *impl;
-  int rc;
-  impl = sl_impl(self);
+  sl_impl_t *impl = sl_impl(self);
+  sl_prompt_queue_t *queue;
+  sl_prompt_queue_entry_t *entry;
+  sl_prompt_queue_policy_t policy;
+  char *copy;
   if (impl && impl->backend)
     return sl_backend_unsupported(self);
   if (sl_prompt_queue_require_enabled(self, impl) != SL_OK)
@@ -9933,15 +9949,51 @@ static int sl_prompt_queue_replace_method(sl_t *self, size_t index,
                        "limit and a valid index");
     return SL_ERROR_INVALID;
   }
-  rc = sl_prompt_queue_replace_raw(impl, (int)index, text);
-  if (rc != 0) {
+  queue = &impl->prompt_queue;
+  entry = &queue->items[index];
+  policy = entry->info.policy;
+  if (queue->policy_callback) {
+    int rc = sl_prompt_queue_classify(self, text, entry->info.mode, &policy);
+    if (rc != SL_OK)
+      return rc;
+  }
+  copy = sl_strdup(text);
+  if (!copy) {
     sl_set_error(self, "failed to replace prompt queue entry");
     return SL_ERROR_NOMEM;
   }
+  if (queue->approval_preview_id == entry->info.id && strcmp(entry->text, text))
+    queue->approval_preview_id = 0;
+  free(entry->text);
+  entry->text = copy;
+  entry->info.policy = policy;
+  sl_prompt_queue_schedule(impl);
   return SL_OK;
 }
 
-static int sl_prompt_queue_take_method(sl_t *self, size_t index, char **out) {
+static int sl_prompt_queue_promotion_eligible(const sl_prompt_queue_t *queue,
+                                              int index) {
+  sl_prompt_queue_entry_info_t info = queue->items[index].info;
+  info.stopped = 0;
+  return sl_prompt_queue_entry_eligible(queue, &info, index);
+}
+
+static int sl_prompt_queue_promotion_ready_method(const sl_t *self,
+                                                  size_t index, int *out) {
+  const sl_impl_t *impl = sl_impl_const(self);
+  if (out)
+    *out = 0;
+  if (impl && impl->backend)
+    return SL_ERROR_UNSUPPORTED;
+  if (!impl || !out || !sl_prompt_queue_enabled(impl) ||
+      !sl_prompt_queue_index_valid(index, impl->prompt_queue.len, 0))
+    return SL_ERROR_INVALID;
+  *out = sl_prompt_queue_promotion_eligible(&impl->prompt_queue, (int)index);
+  return SL_OK;
+}
+
+static int sl_prompt_queue_take_local(sl_t *self, size_t index, char **out,
+                                      int promote) {
   sl_impl_t *impl;
   if (out)
     *out = NULL;
@@ -9957,7 +10009,9 @@ static int sl_prompt_queue_take_method(sl_t *self, size_t index, char **out) {
                  "prompt queue take requires an output and a valid index");
     return SL_ERROR_INVALID;
   }
-  if (!sl_prompt_queue_eligible(&impl->prompt_queue, (int)index)) {
+  if (!(promote ? sl_prompt_queue_promotion_eligible(&impl->prompt_queue,
+                                                     (int)index)
+                : sl_prompt_queue_eligible(&impl->prompt_queue, (int)index))) {
     sl_set_error(self, "queued prompt is not eligible for delivery");
     return SL_ERROR_INVALID;
   }
@@ -9968,6 +10022,20 @@ static int sl_prompt_queue_take_method(sl_t *self, size_t index, char **out) {
   }
   sl_prompt_queue_schedule(impl);
   return SL_OK;
+}
+
+static int sl_prompt_queue_take_method(sl_t *self, size_t index, char **out) {
+  return sl_prompt_queue_take_local(self, index, out, 0);
+}
+
+int sl_prompt_queue_take_promoted(sl_t *self, size_t index, char **out) {
+  return sl_prompt_queue_take_local(self, index, out, 1);
+}
+
+int sl_prompt_queue_promotion_ready(const sl_t *self, size_t index, int *out) {
+  if (!self || !self->prompt_queue_promotion_ready)
+    return SL_ERROR_INVALID;
+  return self->prompt_queue_promotion_ready(self, index, out);
 }
 
 static int sl_prompt_queue_get_mode_method(const sl_t *self, size_t index,
@@ -9982,8 +10050,9 @@ static int sl_prompt_queue_get_mode_method(const sl_t *self, size_t index,
   return SL_OK;
 }
 
-static int sl_prompt_queue_set_mode_method(sl_t *self, size_t index,
-                                           sl_prompt_queue_mode_t mode) {
+static int sl_prompt_queue_update_mode(sl_t *self, size_t index,
+                                       sl_prompt_queue_mode_t mode,
+                                       int promote) {
   sl_impl_t *impl = sl_impl(self);
   if (impl && impl->backend)
     return sl_backend_unsupported(self);
@@ -9999,8 +10068,20 @@ static int sl_prompt_queue_set_mode_method(sl_t *self, size_t index,
           impl->prompt_queue.items[index].info.id)
     impl->prompt_queue.approval_preview_id = 0;
   impl->prompt_queue.items[index].info.mode = mode;
+  if (promote)
+    impl->prompt_queue.items[index].info.stopped = 0;
   sl_prompt_queue_schedule(impl);
   return SL_OK;
+}
+
+static int sl_prompt_queue_set_mode_method(sl_t *self, size_t index,
+                                           sl_prompt_queue_mode_t mode) {
+  return sl_prompt_queue_update_mode(self, index, mode, 0);
+}
+
+int sl_prompt_queue_promote(sl_t *self, size_t index) {
+  return sl_prompt_queue_update_mode(self, index, SL_PROMPT_QUEUE_MODE_STEER,
+                                     1);
 }
 
 static int sl_prompt_queue_info_method(const sl_t *self, size_t index,
@@ -10169,10 +10250,7 @@ static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
     sl_set_error(self, "failed to queue active draft");
     return SL_ERROR_NOMEM;
   }
-  if (impl->history_auto_add &&
-      (!impl->prompt_queue.editing.history_recorded ||
-       (!impl->prompt_queue.policy_callback &&
-        !impl->prompt_queue.editing.info.policy.enqueue))) {
+  if (sl_prompt_queue_draft_adds_history(impl)) {
     int status = sl_history_add_impl(
         self, impl->prompt_queue.items[impl->prompt_queue.len - 1].text);
     if (status != SL_OK) {
@@ -10908,6 +10986,9 @@ static sl_t *sl_create_with_config_impl(const sl_config_t *config) {
   self->get_auto_approval = sl_get_auto_approval_method;
   self->prompt_queue_replace = sl_prompt_queue_replace_method;
   self->prompt_queue_take = sl_prompt_queue_take_method;
+  self->prompt_queue_take_promoted = sl_prompt_queue_take_promoted;
+  self->prompt_queue_promote = sl_prompt_queue_promote;
+  self->prompt_queue_promotion_ready = sl_prompt_queue_promotion_ready_method;
   self->prompt_queue_clear = sl_prompt_queue_clear_method;
   self->prompt_queue_enqueue_draft = sl_prompt_queue_enqueue_draft_method;
   self->prompt_queue_info = sl_prompt_queue_info_method;

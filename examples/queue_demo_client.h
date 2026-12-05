@@ -21,7 +21,9 @@ enum demo_connection_event {
 };
 typedef int (*demo_event_fn)(void *context, int kind, const char *text);
 typedef void (*demo_result_fn)(void *, const sl_queue_result_t *);
-void demo_client_results(demo_client_t *, demo_result_fn, void *);
+typedef void (*demo_cancel_result_fn)(void *, unsigned long, int);
+void demo_client_results(demo_client_t *, demo_result_fn, demo_cancel_result_fn,
+                         void *);
 void demo_client_events(demo_client_t *client, demo_event_fn handler,
                         void *context);
 void demo_client_form_events(demo_client_t *,
@@ -47,6 +49,7 @@ int demo_client_image_event(demo_client_t *, sl_t *,
 /* Explicit reconnect resolves original request identities; it never reoffers.
  */
 int demo_client_reconnect(demo_client_t *client);
-int demo_client_cancel(demo_client_t *client);
+int demo_client_cancel(demo_client_t *client, const char *generation,
+                       unsigned long token);
 void demo_client_destroy(demo_client_t *client);
 #endif

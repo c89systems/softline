@@ -4,6 +4,8 @@
 CompileFlags:
   CompilationDatabase: build/debug
   Add:
+    # Attach ordinary C89 block comments to declarations for editor hovers.
+    - -fparse-all-comments
     - -Iinclude
     - -Isrc
     - -D_POSIX_C_SOURCE=200809L

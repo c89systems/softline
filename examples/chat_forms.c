@@ -29,7 +29,7 @@ struct demo_forms {
   unsigned long serial;
   unsigned int seed;
   char scope[25];
-  int automatic, intro;
+  int automatic;
   double due;
 };
 
@@ -205,9 +205,9 @@ demo_forms_t *demo_forms_open(sl_t *editor, demo_web_chat_t *web, double now,
   demo->reply = reply;
   demo->context = context;
   demo->automatic = setting && !strcmp(setting, "1");
-  demo->intro = web && demo->automatic;
   demo->seed = (unsigned int)time(NULL) ^ (unsigned int)getpid();
-  demo->due = demo->intro ? now : random_due(demo, now);
+  if (!web)
+    demo_forms_start(demo, now);
   return demo;
 }
 
@@ -223,7 +223,7 @@ void demo_forms_close(demo_forms_t *demo) {
 }
 
 void demo_forms_remote(demo_forms_t *demo, sl_form_callback_t forward) {
-  demo->automatic = demo->intro = 0;
+  demo->automatic = 0;
   demo->forward = forward;
 }
 
@@ -237,6 +237,7 @@ void demo_forms_owner(demo_forms_t *demo, demo_form_change_t change) {
                  (unsigned int)now.tv_sec, (unsigned int)now.tv_nsec,
                  (unsigned int)getpid());
   demo->change = change;
+  demo->due = 0;
 }
 
 const char *demo_forms_scope(const demo_forms_t *demo) { return demo->scope; }
@@ -356,6 +357,11 @@ double demo_forms_due(const demo_forms_t *demo) {
   return demo_forms_enabled(demo) ? demo->due : 0;
 }
 
+void demo_forms_start(demo_forms_t *demo, double now) {
+  if (demo_forms_enabled(demo) && !demo->due)
+    demo->due = random_due(demo, now);
+}
+
 int demo_forms_tick(demo_forms_t *demo, double now) {
   size_t slot;
   int status;
@@ -368,13 +374,7 @@ int demo_forms_tick(demo_forms_t *demo, double now) {
     sl_form_close(form->view);
     memset(form, 0, sizeof(*form));
   }
-  if (demo->intro) {
-    demo->intro = 0;
-    demo->due = random_due(demo, now);
-    status = publish(demo, 0);
-    return status == SL_OK ? publish(demo, 1) : status;
-  }
-  if (!demo->automatic || now < demo->due)
+  if (!demo_forms_due(demo) || now < demo->due)
     return SL_OK;
   status = publish(demo, random_form(demo));
   demo->due = status == SL_ERROR_NOT_READY ? now + 1.0 : random_due(demo, now);

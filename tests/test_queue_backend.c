@@ -496,6 +496,8 @@ static int edit_watch(sl_t *sl, const sl_watch_event_t *event, void *context) {
   entry.text = bridge->stage == 2 ? "original" : "edited";
   entry.mode = SL_PROMPT_QUEUE_MODE_STEER;
   entry.held = bridge->version < 4;
+  entry.stopped = bridge->version <= 2 ||
+                  (bridge->version == 3 && !bridge->request.enabled);
   if (bridge->request.operation == SL_QUEUE_BEGIN_EDIT) {
     entry.edit_held = 1;
     entry.edit_token = bridge->version == 2 ? "lease-one" : "lease-two";
@@ -553,10 +555,13 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
   case 3:
     if (!draft.id)
       break;
-    CHECK(draft.id == bridge->local_id && draft.held &&
+    CHECK(draft.id == bridge->local_id && draft.held && draft.stopped &&
           !strcmp(sl_buffer(sl), "original"));
     CHECK(sl_set_buffer(sl, "  edited \n") == SL_OK);
-    CHECK(write(bridge->master, "\r", 1) == 1);
+    if (bridge->host_discard)
+      CHECK(write(bridge->master, "\033\r", 2) == 2);
+    else
+      CHECK(write(bridge->master, "\r", 1) == 1);
     bridge->stage = 4;
     break;
   case 4:
@@ -567,7 +572,8 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
     CHECK(!strcmp(bridge->id, "remote/edit") &&
           !strcmp(bridge->revision, "v2"));
     CHECK(!strcmp(bridge->token, "lease-one") &&
-          bridge->request.mode == SL_PROMPT_QUEUE_MODE_STEER);
+          bridge->request.mode == SL_PROMPT_QUEUE_MODE_STEER &&
+          bridge->request.enabled == bridge->host_discard);
     CHECK(!draft.id && !*sl_buffer(sl));
     CHECK(write(bridge->master, "new", 3) == 3);
     bridge->stage = 5;
@@ -656,7 +662,15 @@ static void edit_idle(sl_t *sl, void *context) {
     (void)sl_cancel(sl);
   }
 }
-static int native_edit(int host_discard) {
+static int submit_alt_enter(sl_t *sl, sl_key_t key, void *context,
+                            sl_key_action_t *action) {
+  (void)sl;
+  (void)key;
+  (void)context;
+  *action = SL_KEY_ACTION_SUBMIT;
+  return SL_OK;
+}
+static int native_edit(int host_discard, int bound) {
   struct bridge bridge;
   sl_queue_entry_t entry;
   sl_prompt_queue_entry_info_t info;
@@ -680,6 +694,12 @@ static int native_edit(int host_discard) {
   entry.text = "original";
   entry.mode = SL_PROMPT_QUEUE_MODE_STEER;
   entry.held = 1;
+  entry.stopped = 1;
+  CHECK(sl_set_prompt_queue_profile(
+            bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  if (bound)
+    CHECK(sl_bind_key(bridge.sl, SL_KEY_ALT_ENTER, submit_alt_enter, NULL) ==
+          SL_OK);
   CHECK(snapshot(bridge.sl, "q1", &entry, 1) == SL_OK);
   CHECK(sl_prompt_queue_info(bridge.sl, 0, &info) == SL_OK);
   bridge.local_id = info.id;
@@ -1616,6 +1636,8 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && !strcmp(argv[1], "headless-edit"))
     return headless_edit();
+  if (argc == 2 && !strcmp(argv[1], "bound-edit"))
+    return native_edit(1, 1);
   if (argc == 3 && !strcmp(argv[1], "edit-reconnect"))
     return reconnect_edit(atoi(argv[2]));
   if (argc == 2 && !strcmp(argv[1], "large-edit"))
@@ -1625,7 +1647,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "reconcile"))
     return delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
-  return api() || failures() || fifo() || native() || native_edit(0) ||
-         native_edit(1) || delayed_edit(0) || delayed_edit(1) ||
-         delayed_edit(2) || delayed_edit(3) || delayed_edit(4);
+  return api() || failures() || fifo() || native() || native_edit(0, 0) ||
+         native_edit(1, 0) || native_edit(1, 1) || delayed_edit(0) ||
+         delayed_edit(1) || delayed_edit(2) || delayed_edit(3) ||
+         delayed_edit(4);
 }

@@ -147,7 +147,8 @@ static char *keys(struct fixture *f, const char *input,
   f->keys = input;
   CHECK(sl_watch_add(f->sl, ready[0], SL_WATCH_READ, wake, f, &id) == SL_OK);
   CHECK(write(ready[1], "x", 1) == 1);
-  text = sl_next_prompt(f->sl, "> ", source);
+  text =
+      source ? sl_next_prompt(f->sl, "> ", source) : sl_readline(f->sl, "> ");
   CHECK(sl_watch_remove(f->sl, id) == SL_OK);
   close(ready[0]);
   close(ready[1]);
@@ -270,6 +271,88 @@ static void stopped(int native) {
   CHECK(sl_get_prompt_queue_stopped(f.sl, &stop) == SL_OK && !stop);
   expect(&f, "", "old user turn", SL_PROMPT_SOURCE_QUEUED, old);
   expect(&f, "", "passive!", SL_PROMPT_SOURCE_QUEUED, passive);
+  teardown(&f);
+}
+
+static void fresh_turns_with_paused_backlog(int native) {
+  struct fixture f;
+  sl_prompt_id_t older;
+  int bound;
+  for (bound = 0; bound < 2; ++bound) {
+    setup(&f, native, 4);
+    CHECK(sl_prompt_queue_append(f.sl, "older", 0, &older) == SL_OK);
+    CHECK(sl_prompt_queue_stop(f.sl) == SL_OK);
+    CHECK(sl_set_status_busy(f.sl, 1) == SL_OK);
+    if (bound) {
+      CHECK(sl_bind_key(f.sl, SL_KEY_ENTER, submit_key, NULL) == SL_OK);
+      CHECK(sl_bind_key(f.sl, SL_KEY_ALT_ENTER, submit_key, NULL) == SL_OK);
+    }
+    suspend_keys(&f, "fresh turn\rfresh steer\033\r\033s");
+    CHECK(sl_prompt_queue_count(f.sl) == 3);
+    CHECK(entry(&f, 0).id == older && entry(&f, 0).stopped);
+    CHECK(entry(&f, 1).mode == SL_PROMPT_QUEUE_MODE_QUEUED &&
+          entry(&f, 1).eligible);
+    CHECK(entry(&f, 2).mode == SL_PROMPT_QUEUE_MODE_STEER &&
+          entry(&f, 2).eligible);
+    teardown(&f);
+  }
+}
+
+static void explicit_promotion(int native) {
+  struct fixture f;
+  char *text = NULL;
+  int ready;
+  setup(&f, native, 8);
+  CHECK(sl_prompt_queue_append(f.sl, "first", 0, NULL) == SL_OK);
+  CHECK(sl_prompt_queue_append(f.sl, "second", 0, NULL) == SL_OK);
+  CHECK(sl_prompt_queue_append(f.sl, "held", 1, NULL) == SL_OK);
+  CHECK(sl_prompt_queue_stop(f.sl) == SL_OK);
+  CHECK(sl_prompt_queue_promotion_ready(f.sl, 0, &ready) == SL_OK && ready &&
+        entry(&f, 0).stopped);
+  CHECK(f.sl->prompt_queue_promotion_ready(f.sl, 2, &ready) == SL_OK &&
+        !ready && entry(&f, 2).held);
+  CHECK(sl_prompt_queue_take_promoted(f.sl, 2, &text) == SL_ERROR_INVALID &&
+        !text && entry(&f, 2).stopped);
+  CHECK(f.sl->prompt_queue_promote(f.sl, 1) == SL_OK);
+  CHECK(entry(&f, 0).stopped && !entry(&f, 1).stopped &&
+        entry(&f, 1).mode == SL_PROMPT_QUEUE_MODE_STEER);
+  CHECK(sl_prompt_queue_take(f.sl, 1, &text) == SL_OK &&
+        !strcmp(text, "second"));
+  sl_free_string(f.sl, text);
+  CHECK(f.sl->prompt_queue_take_promoted(f.sl, 0, &text) == SL_OK &&
+        !strcmp(text, "first"));
+  sl_free_string(f.sl, text);
+  CHECK(sl_prompt_queue_promote(f.sl, 0) == SL_OK && entry(&f, 0).held &&
+        !entry(&f, 0).eligible);
+  teardown(&f);
+}
+
+static void replace_policy(int native) {
+  struct fixture f;
+  sl_prompt_id_t id;
+  sl_prompt_queue_entry_info_t info;
+  char *text;
+  setup(&f, native, 4);
+  suspend_keys(&f, "/hold older\r\033s");
+  CHECK(sl_prompt_queue_append(f.sl, "original", 1, &id) == SL_OK);
+  CHECK(sl_prompt_queue_stop(f.sl) == SL_OK);
+  f.fail_policy = 2;
+  CHECK(sl_prompt_queue_replace(f.sl, 1, "/status") == SL_ERROR_INVALID);
+  CHECK(sl_prompt_queue_peek(f.sl, 1, &text) == SL_OK &&
+        !strcmp(text, "original"));
+  sl_free_string(f.sl, text);
+  f.fail_policy = 0;
+  CHECK(sl_prompt_queue_replace(f.sl, 1, "/status") == SL_OK);
+  info = entry(&f, 1);
+  CHECK(info.id == id && info.held && info.stopped && !info.eligible &&
+        info.policy.enqueue && info.policy.independent &&
+        info.policy.executable);
+  CHECK(sl_prompt_queue_resume(f.sl) == SL_OK);
+  CHECK(sl_prompt_queue_approve(f.sl, id) == SL_OK);
+  CHECK(sl_prompt_queue_take(f.sl, 1, &text) == SL_OK &&
+        !strcmp(text, "/status") && sl_last_prompt_id(f.sl) == id);
+  sl_free_string(f.sl, text);
+  CHECK(!entry(&f, 0).eligible);
   teardown(&f);
 }
 
@@ -706,7 +789,7 @@ static void edited_barriers(int native) {
   sl_prompt_id_t older, newer;
   char *text = NULL;
   int route, barrier;
-  for (route = 0; route < 3; ++route)
+  for (route = 0; route < 4; ++route)
     for (barrier = 0; barrier < 3; ++barrier) {
       setup(&f, native, 8);
       CHECK(sl_set_prompt_queue_profile(
@@ -727,6 +810,12 @@ static void edited_barriers(int native) {
       CHECK(entry(&f, 1).eligible == (barrier == 2));
       if (route == 1)
         CHECK(sl_bind_key(f.sl, SL_KEY_ENTER, submit_key, NULL) == SL_OK);
+      if (route == 3) {
+        sl_prompt_queue_keys_t bindings;
+        CHECK(sl_get_prompt_queue_keys(f.sl, &bindings) == SL_OK);
+        bindings.submit_or_promote_newest = SL_KEY_ALT_ENTER;
+        CHECK(sl_set_prompt_queue_keys(f.sl, &bindings) == SL_OK);
+      }
       memset(&submission, 0, sizeof(submission));
       submission.fixture = &f;
       submission.text = "newerX";
@@ -735,8 +824,9 @@ static void edited_barriers(int native) {
         CHECK(sl_set_idle_callback(f.sl, submit_callback, &submission) ==
               SL_OK);
       if (barrier == 2) {
-        expect(&f, route == 2 ? "\033eX" : "\033eX\r", "newerX",
+        expect(&f, route == 2 ? "\033eX" : "\033eX\r\033s", "newerX",
                SL_PROMPT_SOURCE_DIRECT, newer);
+        CHECK(sl_prompt_queue_count(f.sl) == 1);
         CHECK(entry(&f, 0).id == older && !entry(&f, 0).held);
       } else {
         CHECK(sl_prompt_queue_take(f.sl, 1, &text) == SL_ERROR_INVALID &&
@@ -758,6 +848,167 @@ static void edited_barriers(int native) {
       CHECK(f.history == (barrier == 1 ? 2 : 1));
       teardown(&f);
     }
+}
+
+static void default_readline_edits(int native) {
+  struct fixture f;
+  sl_prompt_id_t older, recalled;
+  char *text;
+  int scenario;
+  for (scenario = 0; scenario < 6; ++scenario) {
+    setup(&f, native, 8);
+    CHECK(sl_set_prompt_queue_profile(f.sl, SL_PROMPT_QUEUE_PROFILE_DEFAULT) ==
+          SL_OK);
+    CHECK(sl_set_prompt_queue_policy(f.sl, NULL, NULL) == SL_OK);
+    CHECK(sl_prompt_queue_append(f.sl, "older", 0, &older) == SL_OK);
+    CHECK(sl_prompt_queue_append(f.sl, "recalled", scenario == 2, &recalled) ==
+          SL_OK);
+    if (scenario == 1)
+      CHECK(sl_bind_key(f.sl, SL_KEY_ENTER, submit_key, NULL) == SL_OK);
+    if (scenario == 3)
+      CHECK(sl_prompt_queue_set_executable(f.sl, recalled, 0) == SL_OK);
+    if (scenario == 4)
+      CHECK(sl_prompt_queue_stop(f.sl) == SL_OK);
+    if (scenario == 5)
+      CHECK(sl_prompt_queue_set_executable(f.sl, older, 0) == SL_OK);
+    text = keys(&f, "\033e!\r\033s", NULL);
+    if (scenario < 2) {
+      CHECK(text && !strcmp(text, "recalled!"));
+      CHECK(sl_last_readline_status(f.sl) == SL_READLINE_SUBMITTED);
+      CHECK(sl_last_prompt_id(f.sl) == recalled);
+      CHECK(sl_prompt_queue_count(f.sl) == 1);
+      sl_free_string(f.sl, text);
+    } else {
+      CHECK(!text && sl_last_readline_status(f.sl) == SL_READLINE_SUSPENDED);
+      CHECK(sl_prompt_queue_count(f.sl) == 2);
+      CHECK(entry(&f, 1).id == recalled && !entry(&f, 1).eligible);
+    }
+    CHECK(entry(&f, 0).id == older);
+    teardown(&f);
+  }
+}
+
+static void default_recalled_steer(int native) {
+  struct fixture f;
+  sl_prompt_id_t older, recalled;
+  sl_prompt_queue_keys_t bindings;
+  int bound, promote;
+  for (bound = 0; bound < 2; ++bound)
+    for (promote = 0; promote < 2; ++promote) {
+      setup(&f, native, 4);
+      CHECK(sl_set_prompt_queue_profile(
+                f.sl, SL_PROMPT_QUEUE_PROFILE_DEFAULT) == SL_OK);
+      CHECK(sl_set_prompt_queue_policy(f.sl, NULL, NULL) == SL_OK);
+      CHECK(sl_set_prompt_queue_delivery(f.sl, SL_PROMPT_QUEUE_DELIVERY_AUTO) ==
+            SL_OK);
+      CHECK(sl_get_prompt_queue_keys(f.sl, &bindings) == SL_OK);
+      bindings.submit_or_promote_newest = SL_KEY_ALT_ENTER;
+      CHECK(sl_set_prompt_queue_keys(f.sl, &bindings) == SL_OK);
+      CHECK(sl_set_status_busy(f.sl, promote) == SL_OK);
+      CHECK(sl_prompt_queue_append(f.sl, "older steer", 0, &older) == SL_OK);
+      CHECK(sl_prompt_queue_append(f.sl, "recalled steer", 0, &recalled) ==
+            SL_OK);
+      CHECK(sl_prompt_queue_set_mode(f.sl, 0, SL_PROMPT_QUEUE_MODE_STEER) ==
+            SL_OK);
+      CHECK(sl_prompt_queue_set_mode(f.sl, 1, SL_PROMPT_QUEUE_MODE_STEER) ==
+            SL_OK);
+      if (bound)
+        CHECK(sl_bind_key(f.sl, promote ? SL_KEY_ALT_ENTER : SL_KEY_ENTER,
+                          submit_key, NULL) == SL_OK);
+      expect(&f, promote ? "\033e!\033\r\033s" : "\033e!\r\033s",
+             "recalled steer!",
+             promote ? SL_PROMPT_SOURCE_PROMOTED : SL_PROMPT_SOURCE_DIRECT,
+             recalled);
+      CHECK(sl_prompt_queue_count(f.sl) == 1 && entry(&f, 0).id == older);
+      teardown(&f);
+    }
+}
+
+static void steer_edit_submission(int native) {
+  struct fixture f;
+  sl_prompt_id_t older, recalled;
+  int bound, scenario;
+  for (bound = 0; bound < 2; ++bound)
+    for (scenario = 0; scenario < 4; ++scenario) {
+      setup(&f, native, 4);
+      CHECK(sl_set_prompt_queue_policy(f.sl, NULL, NULL) == SL_OK);
+      CHECK(sl_set_prompt_queue_delivery(
+                f.sl, SL_PROMPT_QUEUE_DELIVERY_MANUAL) == SL_OK);
+      CHECK(sl_set_status_busy(f.sl, scenario == 1) == SL_OK);
+      CHECK(sl_prompt_queue_append(f.sl, "older turn", 0, &older) == SL_OK);
+      CHECK(sl_prompt_queue_append(f.sl, "recalled turn", scenario == 2,
+                                   &recalled) == SL_OK);
+      CHECK(sl_prompt_queue_stop(f.sl) == SL_OK);
+      if (scenario == 3)
+        CHECK(sl_prompt_queue_set_executable(f.sl, recalled, 0) == SL_OK);
+      if (bound)
+        CHECK(sl_bind_key(f.sl, SL_KEY_ALT_ENTER, submit_key, NULL) == SL_OK);
+      if (scenario == 0) {
+        expect(&f, "\033e!\033\r\033s", "recalled turn!",
+               SL_PROMPT_SOURCE_PROMOTED, recalled);
+        CHECK(sl_prompt_queue_count(f.sl) == 1);
+      } else {
+        sl_prompt_queue_entry_info_t saved;
+        suspend_keys(&f, "\033e!\033\r\033s");
+        CHECK(sl_prompt_queue_count(f.sl) == 2);
+        saved = entry(&f, 1);
+        CHECK(saved.id == recalled &&
+              saved.mode == SL_PROMPT_QUEUE_MODE_STEER && !saved.stopped &&
+              saved.eligible == (scenario == 1));
+      }
+      CHECK(entry(&f, 0).id == older && entry(&f, 0).stopped);
+      teardown(&f);
+    }
+}
+
+static int fail_promotion_output(sl_t *sl, sl_key_t key, void *userdata,
+                                 sl_key_action_t *out) {
+  int *fd = userdata;
+  (void)sl;
+  (void)key;
+  CHECK(close(*fd) == 0);
+  *out = SL_KEY_ACTION_SUBMIT;
+  return SL_OK;
+}
+
+static void steer_edit_redraw_failure(void) {
+  struct fixture f = {0};
+  sl_config_t config;
+  sl_prompt_id_t older, recalled;
+  sl_prompt_queue_entry_info_t info;
+  sl_prompt_source_t source;
+  int output;
+  char *text;
+  CHECK(openpty(&f.master, &f.slave, NULL, NULL, NULL) == 0);
+  output = dup(f.slave);
+  CHECK(output >= 0);
+  sl_config_init(&config);
+  config.input_fd = f.slave;
+  config.output_fd = output;
+  config.prompt_queue = 1;
+  f.sl = sl_create_with_config(&config);
+  CHECK(f.sl);
+  CHECK(sl_set_prompt_queue_profile(
+            f.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  CHECK(sl_history_set_backend(f.sl, "policy", NULL, history, &f) == SL_OK);
+  CHECK(sl_history_set_auto_add(f.sl, 1) == SL_OK);
+  CHECK(sl_prompt_queue_append(f.sl, "older", 0, &older) == SL_OK);
+  CHECK(sl_prompt_queue_append(f.sl, "original", 0, &recalled) == SL_OK);
+  CHECK(sl_prompt_queue_stop(f.sl) == SL_OK);
+  CHECK(sl_bind_key(f.sl, SL_KEY_ALT_ENTER, fail_promotion_output, &output) ==
+        SL_OK);
+  CHECK(!keys(&f, "\033e!\033\r", &source));
+  CHECK(sl_last_readline_status(f.sl) == SL_READLINE_ERROR &&
+        source == SL_PROMPT_SOURCE_NONE && sl_last_prompt_id(f.sl) == 0);
+  CHECK(sl_prompt_queue_count(f.sl) == 2 && entry(&f, 0).id == older);
+  info = entry(&f, 1);
+  CHECK(info.id == recalled && info.stopped && !info.eligible &&
+        info.mode == SL_PROMPT_QUEUE_MODE_QUEUED);
+  CHECK(sl_prompt_queue_peek(f.sl, 1, &text) == SL_OK &&
+        !strcmp(text, "original"));
+  CHECK(f.history == 0);
+  sl_free_string(f.sl, text);
+  teardown(&f);
 }
 
 struct policy_removal {
@@ -1143,7 +1394,14 @@ int main(int argc, char **argv) {
         empty_edits(native);
       else if (!strcmp(argv[1], "barriers"))
         edited_barriers(native);
-      else if (!strcmp(argv[1], "policy_wakeup"))
+      else if (!strcmp(argv[1], "recalled-steer"))
+        default_recalled_steer(native);
+      else if (!strcmp(argv[1], "steer-edit"))
+        steer_edit_submission(native);
+      else if (!strcmp(argv[1], "steer-redraw")) {
+        steer_edit_redraw_failure();
+        break;
+      } else if (!strcmp(argv[1], "policy_wakeup"))
         policy_wakeup(native);
       else if (!strcmp(argv[1], "readiness"))
         edit_readiness(native);
@@ -1160,6 +1418,9 @@ int main(int argc, char **argv) {
     admission(native);
     boundaries(native);
     stopped(native);
+    fresh_turns_with_paused_backlog(native);
+    explicit_promotion(native);
+    replace_policy(native);
     capacity(native);
     shell_and_order(native);
     transitions(native);
@@ -1169,10 +1430,15 @@ int main(int argc, char **argv) {
     callback_submissions(native);
     edit_readiness(native);
     edited_barriers(native);
+    default_readline_edits(native);
+    default_recalled_steer(native);
+    steer_edit_submission(native);
     policy_wakeup(native);
     empty_edits(native);
     discard_edges(native);
   }
+  if (argc == 1)
+    steer_edit_redraw_failure();
   puts("Queue policy regressions passed");
   return 0;
 }

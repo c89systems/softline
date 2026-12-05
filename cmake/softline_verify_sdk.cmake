@@ -60,14 +60,18 @@ set(files include/softline/softline.h include/softline/softline_version.h includ
   share/softline/licenses/libvterm/provenance.json
   share/softline/package-metadata.json)
 if(SDK_TARGET MATCHES "-linux-")
-  list(APPEND files ${libdir}/libsoftline.so ${libdir}/libsoftline.so.${SDK_ABI}
-    ${libdir}/libsoftline.so.${SDK_VERSION})
+  list(APPEND files ${libdir}/libsoftline.so ${libdir}/libsoftline.so.${SDK_ABI})
+  if(NOT SDK_VERSION STREQUAL "0.0.0")
+    list(APPEND files ${libdir}/libsoftline.so.${SDK_VERSION})
+  endif()
   foreach(notice AUTHORS LICENSE.md LICENSE.BSD-3-Clause README.softline.md provenance.json softline.patch)
     list(APPEND files "share/softline/licenses/c-ares/${notice}")
   endforeach()
 elseif(SDK_TARGET MATCHES "-apple-darwin$")
-  list(APPEND files ${libdir}/libsoftline.dylib ${libdir}/libsoftline.${SDK_ABI}.dylib
-    ${libdir}/libsoftline.${SDK_VERSION}.dylib)
+  list(APPEND files ${libdir}/libsoftline.dylib ${libdir}/libsoftline.${SDK_ABI}.dylib)
+  if(NOT SDK_VERSION STREQUAL "0.0.0")
+    list(APPEND files ${libdir}/libsoftline.${SDK_VERSION}.dylib)
+  endif()
 else()
   message(FATAL_ERROR "Unsupported SDK target: ${SDK_TARGET}")
 endif()

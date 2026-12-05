@@ -80,7 +80,7 @@ static int terminal_callback(void *context, sl_terminal_event_t *event) {
   t->handle->terminal_callback_active = 0;
   return status == LUA_OK ? t->status : SL_ERROR;
 }
-/** Lua softline.terminal_handoff(editor, callback): run a host's local/remote
+/* Lua softline.terminal_handoff(editor, callback): run a host's local/remote
  * adapter between editor calls, restoring the suspended draft on return.
  * Return true, escaped or nil, status. Callbacks return promptly and must not
  * reenter the editor or yield. Callback exceptions are raised after CLOSE and
@@ -105,7 +105,7 @@ static int softline_lua_terminal_handoff(lua_State *L) {
   lua_pushboolean(L, status == SL_TERMINAL_ESCAPED);
   return 2;
 }
-/** Lua softline.terminal_local(editor, shell=nil): use the same relay with a
+/* Lua softline.terminal_local(editor, shell=nil): use the same relay with a
  * fresh local PTY and one shell executable invoked with -i. Return true,
  * exit_status, escaped or nil, status. A background job retaining the slave
  * cannot prolong handoff after the shell exits and its bounded drain ends. */

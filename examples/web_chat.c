@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "web_chat.h"
+#include "chat_commands.h"
 #include "completion_resolve.h"
 #include "queue_demo_image.h"
 #include "softline_demo_assets.h"
@@ -27,12 +28,15 @@ typedef struct web_view {
   unsigned char storage_bytes[SL_WWW_CHUNK_MAX];
   int storage_ready, storage_paused;
   unsigned int forms_shown;
+  char cancel_request[65];
+  unsigned long cancel_token;
 } web_view_t;
 typedef struct web_queue_item {
   char id[128], revision[128];
   char *text;
-  int steer, held;
+  int steer, held, stopped;
 } web_queue_item_t;
+typedef enum { WEB_SEND, WEB_STEER, WEB_EDIT, WEB_PROMOTE } web_request_kind_t;
 static void release_queue(web_queue_item_t *items, size_t count,
                           const web_queue_item_t *retained,
                           size_t retained_count) {
@@ -52,7 +56,7 @@ struct demo_web_chat {
   demo_web_ops_t ops;
   void *context;
   web_view_t *views, *simulation_target;
-  unsigned long serial;
+  unsigned long serial, cancel_serial;
   unsigned long transcript_turns;
   unsigned long transcript_step;
   double next_transcript_step;
@@ -60,6 +64,7 @@ struct demo_web_chat {
   char response_timestamp[WEB_TIMESTAMP_SIZE];
   char *status;
   int busy;
+  char generation[64];
   int prompt_trim;
   size_t image_limit;
   /* Example idempotency window. A session epoch prevents retrying requests
@@ -71,8 +76,9 @@ struct demo_web_chat {
     char *edit_text;
     unsigned long sequence;
     sl_queue_request_id_t backend_request;
-    int status, steer, edit_phase;
-    char item[128], revision[128], token[128];
+    web_request_kind_t kind;
+    int status, edit_phase, promote;
+    char item[128], revision[128], token[128], saved_revision[128];
     sl_prompt_queue_mode_t mode;
   } requests[128];
   struct {
@@ -359,7 +365,8 @@ static int replay(void *context, void *peer, const char *after) {
   demo_web_chat_t *w = context;
   web_view_t *v = calloc(1, sizeof(*v));
   sl_config_t config;
-  sl_www_field_t f = {"id", NULL, 0};
+  char image_bytes[32];
+  sl_www_field_t f[2] = {{"id", NULL, 0}, {"image_bytes", NULL, 0}};
   (void)after;
   if (!v)
     return SL_ERROR_NOMEM;
@@ -379,8 +386,11 @@ static int replay(void *context, void *peer, const char *after) {
   v->next = w->views;
   w->views = v;
   demo_www_peer_data(peer, v);
-  f.value = w->session;
-  (void)demo_www_reply(peer, "session", &f, 1);
+  f[0].value = w->session;
+  (void)snprintf(image_bytes, sizeof(image_bytes), "%lu",
+                 (unsigned long)w->image_limit);
+  f[1].value = image_bytes;
+  (void)demo_www_reply(peer, "session", f, 2);
   transcript_frames(w, peer);
   {
     sl_www_field_t trim = {"enabled", NULL, 0};
@@ -388,24 +398,31 @@ static int replay(void *context, void *peer, const char *after) {
     (void)demo_www_reply(peer, "prompt_trim", &trim, 1);
   }
   {
-    sl_www_field_t capabilities[3] = {{"edit", NULL, 0},
+    sl_www_field_t capabilities[4] = {{"edit", NULL, 0},
+                                      {"edit_promote", NULL, 0},
                                       {"terminal", NULL, 0},
                                       {"terminal_unlock_command", NULL, 0}};
     capabilities[0].value = w->ops.edit ? "1" : "0";
-    capabilities[1].value = getenv("SOFTLINE_WEB_TERMINAL_URL");
-    if (!capabilities[1].value && demo_www_terminal_enabled(w->www))
-      capabilities[1].value = "/terminal";
-    capabilities[2].value = w->ops.terminal_unlock_command;
+    capabilities[1].value = capabilities[0].value;
+    capabilities[2].value = getenv("SOFTLINE_WEB_TERMINAL_URL");
+    if (!capabilities[2].value && demo_www_terminal_enabled(w->www))
+      capabilities[2].value = "/terminal";
+    capabilities[3].value = w->ops.terminal_unlock_command;
     (void)demo_www_reply(peer, "capabilities", capabilities,
-                         capabilities[2].value ? 3 : 2);
+                         capabilities[3].value ? 4 : 3);
   }
   w->queue_changed = 1;
   demo_web_queue(w);
   {
-    sl_www_field_t status[2] = {{"text", NULL, 0}, {"busy", NULL, 0}};
+    sl_www_field_t status[] = {{"text", NULL, 0},
+                               {"busy", NULL, 0},
+                               {"generating", NULL, 0},
+                               {"generation", NULL, 0}};
     status[0].value = w->status;
     status[1].value = w->busy ? "1" : "0";
-    (void)demo_www_reply(peer, "status", status, 2);
+    status[2].value = *w->generation ? "1" : "0";
+    status[3].value = w->generation;
+    (void)demo_www_reply(peer, "status", status, 4);
   }
   {
     size_t i;
@@ -602,7 +619,7 @@ static size_t queue_target(demo_web_chat_t *w, const char *id,
                            const char *revision) {
   size_t i, oldest = WEB_QUEUE_MAX;
   for (i = 0; i < 128; ++i)
-    if (w->requests[i].backend_request && w->requests[i].steer == -1 &&
+    if (w->requests[i].backend_request && w->requests[i].item[0] &&
         !strcmp(w->requests[i].item, id))
       return WEB_QUEUE_MAX;
   demo_web_queue(w);
@@ -625,6 +642,7 @@ static int action(void *context, const sl_www_request_t *r) {
   web_view_t *v = demo_www_peer_get(r->peer);
   const char *a = field(r, "action"), *id = field(r, "id"),
              *request = field(r, "request");
+  const char *saved_revision = "";
   int result = SL_ERROR_INVALID, deferred = 0;
   if (!v)
     return SL_ERROR_INVALID;
@@ -689,22 +707,31 @@ static int action(void *context, const sl_www_request_t *r) {
     v->ended = 1;
     return service_image(v);
   }
-  if (!strcmp(a, "send") || !strcmp(a, "steer") || !strcmp(a, "edit")) {
+  if (!strcmp(a, "send") || !strcmp(a, "steer") || !strcmp(a, "edit") ||
+      !strcmp(a, "promote")) {
     size_t i, actor;
     const char *view = field(r, "view"), *text = field(r, "text");
     unsigned long sequence;
     char *end;
-    int editing = !strcmp(a, "edit"),
-        steer = editing ? -1 : !strcmp(a, "steer");
+    int editing = !strcmp(a, "edit"), promoting = !strcmp(a, "promote");
+    int targeted = editing || promoting;
+    web_request_kind_t kind = editing               ? WEB_EDIT
+                              : promoting           ? WEB_PROMOTE
+                              : !strcmp(a, "steer") ? WEB_STEER
+                                                    : WEB_SEND;
+    int promote = editing && !strcmp(field(r, "promote"), "1");
     size_t target = WEB_QUEUE_MAX;
     errno = 0;
     sequence = strtoul(field(r, "request_seq"), &end, 10);
-    if (!*request || strlen(request) > 64 || !*field(r, "text") ||
-        strlen(field(r, "text")) > DEMO_PROMPT_MAX || !*view ||
-        strlen(view) > 64 || errno || *end || !sequence ||
-        *field(r, "request_seq") < '0' || *field(r, "request_seq") > '9')
+    if (!*request || strlen(request) > 64 || (!promoting && !*text) ||
+        strlen(text) > DEMO_PROMPT_MAX || !*view || strlen(view) > 64 ||
+        errno || *end || !sequence || *field(r, "request_seq") < '0' ||
+        *field(r, "request_seq") > '9')
       goto report;
-    if (editing && (strlen(id) > 127 || strlen(field(r, "revision")) > 127))
+    if (targeted && (strlen(id) > 127 || strlen(field(r, "revision")) > 127))
+      goto report;
+    if (editing && *field(r, "promote") && !promote &&
+        strcmp(field(r, "promote"), "0"))
       goto report;
     for (actor = 0; actor < 128; ++actor)
       if (!strcmp(w->actors[actor].view, view))
@@ -722,27 +749,26 @@ static int action(void *context, const sl_www_request_t *r) {
       if (!strcmp(w->requests[i].id, request)) {
         result = !strcmp(w->requests[i].view, view) &&
                          w->requests[i].sequence == sequence &&
-                         w->requests[i].steer == steer &&
-                         (!editing || (!strcmp(w->requests[i].item, id) &&
-                                       !strcmp(w->requests[i].revision,
-                                               field(r, "revision")))) &&
+                         w->requests[i].kind == kind &&
+                         w->requests[i].promote == promote &&
+                         (!targeted || (!strcmp(w->requests[i].item, id) &&
+                                        !strcmp(w->requests[i].revision,
+                                                field(r, "revision")))) &&
                          !strcmp(w->requests[i].text, text)
                      ? w->requests[i].status
                      : SL_ERROR_CONFLICT;
         deferred = result == SL_OK && w->requests[i].backend_request != 0;
+        if (result == DEMO_WEB_EDIT_SAVED)
+          saved_revision = w->requests[i].saved_revision;
         break;
       }
     if (i == 128 && sequence <= w->actors[actor].high)
       result = SL_ERROR_CONFLICT;
     else if (i == 128) {
       char *copy, *prepared;
-      if (editing) {
-        target = queue_target(w, id, field(r, "revision"));
-        if (!w->ops.edit || target == WEB_QUEUE_MAX) {
-          result = SL_ERROR_CONFLICT;
-          goto report;
-        }
-      }
+      /* Even when an outcome cannot be retained, replaying this sequence must
+       * not turn a reported rejection into a new mutation. */
+      w->actors[actor].high = sequence;
       copy = malloc(strlen(text) + 1);
       if (!copy) {
         result = SL_ERROR_NOMEM;
@@ -761,27 +787,37 @@ static int action(void *context, const sl_www_request_t *r) {
           goto report;
         }
       }
-      prepared = sl_prepare_prompt(w->editor, text);
-      if (!prepared) {
+      prepared = promoting ? NULL : sl_prepare_prompt(w->editor, text);
+      if (!promoting && !prepared) {
         free(copy);
         result = SL_ERROR_NOMEM;
         goto report;
       }
-      w->actors[actor].high = sequence;
+      if (targeted)
+        target = queue_target(w, id, field(r, "revision"));
       w->requests[w->next_request].backend_request = 0;
-      if (!*prepared)
+      if ((targeted && target == WEB_QUEUE_MAX) || (editing && !w->ops.edit) ||
+          (promoting && (!w->ops.control || w->busy || w->queue[target].held ||
+                         !w->queue[target].stopped)))
+        result = SL_ERROR_CONFLICT;
+      else if (promoting && is_terminal_only_command(w->queue[target].text))
+        result = SL_ERROR_UNSUPPORTED;
+      else if (promoting)
+        result = w->ops.control(w->context, a, id, field(r, "revision"),
+                                &w->requests[w->next_request].backend_request);
+      else if (!*prepared)
         result = SL_ERROR_INVALID;
       else if (editing) {
-        w->requests[w->next_request].mode = w->queue[target].steer
+        w->requests[w->next_request].mode = promote || w->queue[target].steer
                                                 ? SL_PROMPT_QUEUE_MODE_STEER
                                                 : SL_PROMPT_QUEUE_MODE_QUEUED;
         result = w->ops.edit(w->context, id, field(r, "revision"), prepared,
-                             NULL, w->requests[w->next_request].mode,
+                             NULL, w->requests[w->next_request].mode, promote,
                              &w->requests[w->next_request].backend_request);
       } else
         result =
             w->ops.submit
-                ? w->ops.submit(w->context, prepared, steer,
+                ? w->ops.submit(w->context, prepared, kind == WEB_STEER,
                                 &w->requests[w->next_request].backend_request)
                 : SL_ERROR_INVALID;
       if (result != SL_OK)
@@ -797,33 +833,65 @@ static int action(void *context, const sl_www_request_t *r) {
       (void)snprintf(w->requests[w->next_request].id, 65, "%s", request);
       (void)snprintf(w->requests[w->next_request].view, 65, "%s", view);
       w->requests[w->next_request].sequence = sequence;
-      w->requests[w->next_request].steer = steer;
+      w->requests[w->next_request].kind = kind;
+      w->requests[w->next_request].promote = promote;
       w->requests[w->next_request].edit_phase = editing && deferred ? 1 : 0;
       (void)snprintf(w->requests[w->next_request].item, 128, "%s",
-                     editing ? id : "");
+                     targeted ? id : "");
       (void)snprintf(w->requests[w->next_request].revision, 128, "%s",
-                     editing ? field(r, "revision") : "");
+                     targeted ? field(r, "revision") : "");
       w->requests[w->next_request].text = copy;
       w->requests[w->next_request].status = result;
+      w->requests[w->next_request].saved_revision[0] = '\0';
+      if (result == DEMO_WEB_EDIT_SAVED) {
+        demo_web_queue(w);
+        if (!w->queue_failed)
+          for (i = 0; i < w->queue_count; ++i)
+            if (!strcmp(w->queue[i].id, id)) {
+              memmove(w->requests[w->next_request].saved_revision,
+                      w->queue[i].revision, strlen(w->queue[i].revision) + 1);
+              break;
+            }
+        saved_revision = w->requests[w->next_request].saved_revision;
+      }
       w->next_request = (w->next_request + 1) % 128;
+    }
+  } else if (!strcmp(a, "cancel") && w->ops.cancel) {
+    if (!v->cancel_token && strlen(request) < sizeof(v->cancel_request)) {
+      unsigned long token = ++w->cancel_serial;
+      if (!token)
+        token = ++w->cancel_serial;
+      result = w->ops.cancel(w->context, field(r, "generation"), token);
+      if (result == DEMO_WEB_CANCEL_PENDING) {
+        v->cancel_token = token;
+        strcpy(v->cancel_request, request);
+        deferred = 1;
+      }
     }
   } else if (w->ops.control) {
     if ((!strcmp(a, "approve") || !strcmp(a, "reject")) &&
         queue_target(w, id, field(r, "revision")) == WEB_QUEUE_MAX)
       result = SL_ERROR_CONFLICT;
     else
-      result = w->ops.control(w->context, a, id, field(r, "revision"));
+      result = w->ops.control(w->context, a, id, field(r, "revision"), NULL);
   }
 report:
   if (!deferred) {
-    sl_www_field_t f[2] = {{"request", NULL, 0}, {"text", NULL, 0}};
+    sl_www_field_t f[] = {
+        {"request", NULL, 0}, {"text", NULL, 0}, {"revision", NULL, 0}};
     f[0].value = request;
     f[1].value = result == SL_OK ? ""
+                 : result == DEMO_WEB_EDIT_SAVED
+                     ? "The edit was saved, but the response could not start."
                  : !strcmp(a, "edit")
                      ? "The entry changed or was consumed. Your edit is kept."
+                 : !strcmp(a, "promote")
+                     ? "The queued prompt could not be sent. Check the queue."
                      : "The host rejected this action.";
+    f[2].value = saved_revision;
     (void)sl_www_emit(r->reply, r->reply_context,
-                      result == SL_OK ? "accepted" : "error", NULL, f, 2);
+                      result == SL_OK ? "accepted" : "error", NULL, f,
+                      *saved_revision ? 3 : 2);
   }
   demo_web_queue(w);
   return SL_OK;
@@ -933,8 +1001,11 @@ demo_web_chat_t *demo_web_open(sl_t *editor, const demo_web_ops_t *ops,
     config.title = getenv("SOFTLINE_WEB_TITLE");
   config.welcome = welcome ? welcome : "Welcome to softline";
   config.banner = banner ? banner
-                         : "<img src=\"./assets/vectis-logo.svg\" "
-                           "alt=\"Vectis\" width=\"208\">";
+                         : "<iframe class=\"welcome-banner-frame\" "
+                           "src=\"./assets/c89-cube/index.html\" "
+                           "title=\"C89 Systems\" width=\"248\" height=\"248\" "
+                           "sandbox=\"allow-scripts\" loading=\"lazy\" "
+                           "tabindex=\"-1\"></iframe>";
   config.header = getenv("SOFTLINE_WEB_HEADER");
   config.assets = demo_assets;
   config.asset_count = sizeof(demo_assets) / sizeof(demo_assets[0]);
@@ -1002,7 +1073,8 @@ void demo_web_result(demo_web_chat_t *w, const sl_queue_result_t *result) {
             result->edit_token && result->item_revision
                 ? w->ops.edit(w->context, w->requests[i].item,
                               result->item_revision, w->requests[i].edit_text,
-                              result->edit_token, w->requests[i].mode, &next)
+                              result->edit_token, w->requests[i].mode,
+                              w->requests[i].promote, &next)
                 : SL_ERROR;
         sl_free_string(w->editor, w->requests[i].edit_text);
         w->requests[i].edit_text = NULL;
@@ -1018,12 +1090,16 @@ void demo_web_result(demo_web_chat_t *w, const sl_queue_result_t *result) {
           result->status == SL_QUEUE_REJECTED) {
         sl_queue_request_id_t ignored = 0;
         (void)w->ops.edit(w->context, w->requests[i].item, NULL, NULL,
-                          w->requests[i].token, w->requests[i].mode, &ignored);
+                          w->requests[i].token, w->requests[i].mode, 0,
+                          &ignored);
       }
       fields[0].value = w->requests[i].id;
       fields[1].value = w->requests[i].view;
       fields[2].value =
           ok ? ""
+          : result->status == SL_QUEUE_UNKNOWN &&
+                  w->requests[i].kind == WEB_PROMOTE
+              ? "The backend cannot confirm whether the queued prompt was sent."
           : result->status == SL_QUEUE_UNKNOWN
               ? "The backend cannot confirm this prompt's outcome. Inspect the "
                 "conversation before recovering it under +."
@@ -1037,6 +1113,35 @@ void demo_web_result(demo_web_chat_t *w, const sl_queue_result_t *result) {
       break;
     }
 }
+
+static void cancel_reply(web_view_t *view, const char *error) {
+  sl_www_field_t fields[] = {{"request", NULL, 0}, {"text", NULL, 0}};
+  fields[0].value = view->cancel_request;
+  fields[1].value = error ? error : "";
+  view->cancel_token = 0;
+  (void)demo_www_reply(view->peer, error ? "error" : "accepted", fields, 2);
+}
+
+void demo_web_cancel_result(demo_web_chat_t *w, unsigned long token,
+                            const char *error) {
+  web_view_t *v;
+  if (!w || !token)
+    return;
+  for (v = w->views; v; v = v->next)
+    if (v->cancel_token == token) {
+      cancel_reply(v, error);
+      return;
+    }
+}
+
+void demo_web_cancel_disconnected(demo_web_chat_t *w) {
+  web_view_t *v;
+  if (w)
+    for (v = w->views; v; v = v->next)
+      if (v->cancel_token)
+        cancel_reply(v, "Connection lost before the owner confirmed Stop.");
+}
+
 int demo_web_timeout(demo_web_chat_t *w, int timeout_ms) {
   web_view_t *v;
   if (!w)
@@ -1074,7 +1179,7 @@ void demo_web_queue_begin(demo_web_chat_t *w) {
 }
 void demo_web_queue_entry(demo_web_chat_t *w, const char *id,
                           const char *revision, const char *text, int steer,
-                          int held) {
+                          int held, int stopped) {
   size_t i, previous;
   char *copy;
   web_queue_item_t *next;
@@ -1087,7 +1192,8 @@ void demo_web_queue_entry(demo_web_chat_t *w, const char *id,
     if (!strcmp(w->queue[previous].id, id))
       break;
   if (previous < w->queue_count && !strcmp(w->queue[previous].text, text) &&
-      w->queue[previous].steer == steer && w->queue[previous].held == held) {
+      w->queue[previous].steer == steer && w->queue[previous].held == held &&
+      w->queue[previous].stopped == stopped) {
     *next = w->queue[previous];
     if (*revision)
       strcpy(next->revision, revision);
@@ -1110,6 +1216,7 @@ void demo_web_queue_entry(demo_web_chat_t *w, const char *id,
     (void)snprintf(next->revision, 128, "local-%lu", ++w->queue_serial);
   next->steer = steer;
   next->held = held;
+  next->stopped = stopped;
   ++w->queue_build;
   w->queue_changed = 1;
 }
@@ -1117,10 +1224,11 @@ static void publish_queue_entry(demo_web_chat_t *w, size_t index) {
   const char *id = w->queue[index].id, *revision = w->queue[index].revision,
              *text = w->queue[index].text;
   int steer = w->queue[index].steer, held = w->queue[index].held;
-  sl_www_field_t f[4] = {{"id", NULL, 0},
+  sl_www_field_t f[5] = {{"id", NULL, 0},
                          {"revision", NULL, 0},
                          {"mode", NULL, 0},
-                         {"held", NULL, 0}};
+                         {"held", NULL, 0},
+                         {"stopped", NULL, 0}};
   char *encoded;
   size_t length;
   if (!w)
@@ -1129,7 +1237,12 @@ static void publish_queue_entry(demo_web_chat_t *w, size_t index) {
   f[1].value = revision;
   f[2].value = steer == 2 ? "pending" : steer ? "steer" : "queued";
   f[3].value = held ? "1" : "0";
-  (void)demo_www_publish(w->www, "queue_item", f, 4);
+  /* The browser flag offers Send without changing the owner's stop state. */
+  f[4].value = w->ops.control && w->queue[index].stopped &&
+                       !is_terminal_only_command(text)
+                   ? "1"
+                   : "0";
+  (void)demo_www_publish(w->www, "queue_item", f, 5);
   encoded = malloc(5500);
   if (!encoded)
     return;
@@ -1189,7 +1302,8 @@ void demo_web_queue(demo_web_chat_t *w) {
       sl_queue_entry_t e;
       if (sl_queue_backend_entry(w->editor, i, &e) == SL_OK)
         demo_web_queue_entry(w, e.id, e.revision, e.text,
-                             e.mode == SL_PROMPT_QUEUE_MODE_STEER, e.held);
+                             e.mode == SL_PROMPT_QUEUE_MODE_STEER, e.held,
+                             e.stopped && !e.edit_held);
     }
     for (i = 0; i < backend.pending_count; ++i) {
       sl_queue_pending_info_t pending;
@@ -1200,7 +1314,7 @@ void demo_web_queue(demo_web_chat_t *w) {
           (!pending.pending && pending.status != SL_QUEUE_UNKNOWN))
         continue;
       (void)snprintf(id, sizeof(id), "pending-%lu", pending.request.request_id);
-      demo_web_queue_entry(w, id, "", pending.request.text, 2, 0);
+      demo_web_queue_entry(w, id, "", pending.request.text, 2, 0, 0);
     }
   } else
     for (i = 0; i < sl_prompt_queue_count(w->editor); ++i) {
@@ -1210,19 +1324,26 @@ void demo_web_queue(demo_web_chat_t *w) {
           sl_prompt_queue_peek(w->editor, i, &text) == SL_OK) {
         (void)snprintf(id, sizeof(id), "%lu", info.id);
         demo_web_queue_entry(w, id, "", text,
-                             info.mode == SL_PROMPT_QUEUE_MODE_STEER,
-                             info.held);
+                             info.mode == SL_PROMPT_QUEUE_MODE_STEER, info.held,
+                             info.stopped);
         sl_free_string(w->editor, text);
       }
     }
   demo_web_queue_end(w);
 }
-void demo_web_status(demo_web_chat_t *w, const char *text, int busy) {
-  sl_www_field_t f[2] = {{"text", NULL, 0}, {"busy", NULL, 0}};
+void demo_web_status(demo_web_chat_t *w, const char *text, int busy,
+                     const char *generation) {
+  sl_www_field_t f[] = {{"text", NULL, 0},
+                        {"busy", NULL, 0},
+                        {"generating", NULL, 0},
+                        {"generation", NULL, 0}};
   char *copy;
   if (!w)
     return;
-  if (w->status && !strcmp(w->status, text ? text : "") && w->busy == busy)
+  if (!generation)
+    generation = "";
+  if (w->status && !strcmp(w->status, text ? text : "") && w->busy == busy &&
+      !strcmp(w->generation, generation))
     return;
   copy = malloc(strlen(text ? text : "") + 1);
   if (!copy)
@@ -1231,9 +1352,12 @@ void demo_web_status(demo_web_chat_t *w, const char *text, int busy) {
   free(w->status);
   w->status = copy;
   w->busy = busy;
+  (void)snprintf(w->generation, sizeof(w->generation), "%s", generation);
   f[0].value = copy;
   f[1].value = busy ? "1" : "0";
-  (void)demo_www_publish(w->www, "status", f, 2);
+  f[2].value = *w->generation ? "1" : "0";
+  f[3].value = w->generation;
+  (void)demo_www_publish(w->www, "status", f, 4);
 }
 static void demo_web_timestamp(char *text) {
   time_t now = time(NULL);

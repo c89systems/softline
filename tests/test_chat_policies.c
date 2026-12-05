@@ -104,7 +104,7 @@ static int exercise(const char *build, const char *shell,
   REQUIRE(send_bytes(&e, "edit-boundary\r") == 0);
   REQUIRE(wait_for(&e, "Thinking...", mark) == 0);
   REQUIRE(send_bytes(&e, "/shell\r\033eX") == 0);
-  REQUIRE(wait_for(&e, "Q editing / Alt-N discard", mark) == 0);
+  REQUIRE(wait_for(&e, "Q editing / Alt-N discard / Alt-RET send", mark) == 0);
   REQUIRE(wait_for(&e, "/shellX", mark) == 0);
   REQUIRE(write(gate[1], "x\n", 2) == 2);
   REQUIRE(wait_for(&e, c_chat ? "The stream is still live." : completed,

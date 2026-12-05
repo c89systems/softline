@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "chat_charts.h"
+#include "chat_commands.h"
 #include "chat_demo_data.h"
 #include "chat_forms.h"
 #include "completion.h"
@@ -39,6 +40,7 @@ struct chat_state {
   sl_watch_id_t watch_id;
   pid_t worker_pid;
   int busy;
+  char generation[DEMO_GENERATION_CAPACITY];
   int exit_requested;
   unsigned int stream_initial_delay;
   enum demo_stream_mode stream_mode;
@@ -81,8 +83,15 @@ static void destroy_remote(struct chat_state *state) {
 #endif
 }
 
-static int start_operation(struct chat_state *state);
+struct queued_turn {
+  size_t index;
+  sl_prompt_id_t id;
+  int promote;
+};
+static int start_operation(struct chat_state *state, const char *prompt,
+                           const struct queued_turn *queued);
 static int dispatch_next_turn(struct chat_state *state);
+static void schedule_injection(struct chat_state *state, double now);
 static int sync_geometry(struct chat_state *state);
 static int handle_command(struct chat_state *state, const char *line,
                           int *handled);
@@ -111,6 +120,11 @@ static int chat_local_command(const char *line) {
   return is_local_command(line) || command_named(line, "/form");
 }
 
+static int response_prompt(const char *line) {
+  return !chat_local_command(line) && !command_named(line, "/steer") &&
+         strcmp(line, "/quit");
+}
+
 static int command_ready(const struct chat_state *state, const char *line,
                          sl_prompt_queue_mode_t mode, int at_seam) {
   return chat_local_command(line) || !state->busy ||
@@ -131,7 +145,8 @@ static int classify_prompt(sl_t *sl, const char *text,
 
 /* Readiness follows real operation events. Inspection does not consume an
  * entry, clear cancellation, approve it, or change its destination. */
-static int sync_queue_readiness(struct chat_state *state, int at_seam) {
+static int sync_queue_readiness(struct chat_state *state, int at_seam,
+                                sl_prompt_id_t starting) {
   size_t index;
   sl_prompt_queue_entry_info_t draft;
   if (state->remote)
@@ -146,8 +161,11 @@ static int sync_queue_readiness(struct chat_state *state, int at_seam) {
     sl_prompt_queue_entry_info_t info;
     char *text = NULL;
     int ready;
-    if (sl_prompt_queue_info(state->sl, index, &info) != SL_OK ||
-        sl_prompt_queue_peek(state->sl, index, &text) != SL_OK)
+    if (sl_prompt_queue_info(state->sl, index, &info) != SL_OK)
+      return -1;
+    if (info.id == starting)
+      continue;
+    if (sl_prompt_queue_peek(state->sl, index, &text) != SL_OK)
       return -1;
     ready = command_ready(state, text, info.mode, at_seam);
     sl_free_string(state->sl, text);
@@ -339,34 +357,54 @@ static int render_question(void *context, const char *markdown, int width,
   return result;
 }
 
-static int render_user_prompt(struct chat_state *state, const char *line) {
+static void publish_user_prompt(struct chat_state *state, const char *line) {
   web_flush(state);
   demo_web_message(state->web, "user", line);
+}
+
+static int render_user_prompt(struct chat_state *state, const char *line) {
+  publish_user_prompt(state, line);
   return sl_output_stream_write_quoted_prompt(state->sl, line) == SL_OK ? 0
                                                                         : -1;
 }
 
 /* The host presents transfers in its existing reasoning row. Transport and
  * acquisition never set status text or allocate a separate upload row. */
-static int refresh_chat_activity(struct chat_state *state) {
-  const char *message = NULL;
-  int active = state->busy || state->image_active;
+static const char *chat_activity_message(const struct chat_state *state) {
   if (state->image_active)
-    message = state->image_storing ? "Saving image..." : "Uploading image...";
-  else if (state->busy)
-    message = state->response_bytes >= 15 ? "Reasoning..." : "Thinking...";
-  demo_web_status(state->web, message, active);
+    return state->image_storing ? "Saving image..." : "Uploading image...";
+  if (state->busy)
+    return state->response_bytes >= 15 ? "Reasoning..." : "Thinking...";
+  return NULL;
+}
+
+static int render_chat_activity(struct chat_state *state, const char *message) {
+  int active = state->busy || state->image_active;
   return sl_set_status_busy(state->sl, active) == SL_OK &&
                  sl_set_status_spinner(state->sl, active) == SL_OK &&
                  set_chat_message(state->sl, message) == SL_OK
              ? 0
              : -1;
 }
+
+static void publish_chat_activity(struct chat_state *state,
+                                  const char *message) {
+  demo_web_status(state->web, message, state->busy || state->image_active,
+                  state->busy ? state->generation : NULL);
+}
+
+static int refresh_chat_activity(struct chat_state *state) {
+  const char *message = chat_activity_message(state);
+  if (render_chat_activity(state, message))
+    return -1;
+  publish_chat_activity(state, message);
+  return 0;
+}
 static int set_busy(struct chat_state *state, int busy) {
   state->busy = busy;
   if (refresh_chat_activity(state))
     return -1;
-  return sync_queue_readiness(state, 0);
+  return sync_queue_readiness(state, 0, 0);
 }
 
 static int show_goodbye(struct chat_state *state) {
@@ -397,11 +435,21 @@ static int finish_response_document(struct chat_state *state) {
 
 static int command_message(void *context, const char *message) {
   struct chat_state *state = context;
-  demo_web_status(state->web, message, state->busy);
+  demo_web_status(state->web, message, state->busy || state->image_active,
+                  state->busy ? state->generation : NULL);
   return set_chat_message(state->sl, message) == SL_OK &&
                  sl_output_stream_reconcile(state->sl) == SL_OK
              ? 0
              : -1;
+}
+
+static int pause_queued_delivery(struct chat_state *state) {
+  if (sl_prompt_queue_stop(state->sl) != SL_OK)
+    return SL_ERROR_IO;
+  (void)command_message(state,
+                        "Could not deliver the queued prompt. Queue paused.");
+  demo_web_queue(state->web);
+  return SL_OK;
 }
 
 static int form_reply(void *context, const char *answer, const char *choice) {
@@ -411,9 +459,7 @@ static int form_reply(void *context, const char *answer, const char *choice) {
     sl_queue_request_id_t ignored = 0;
     if (state->remote || state->busy)
       return web_submit(state, answer, 0, &ignored);
-    return render_user_prompt(state, answer) == 0 && start_operation(state) == 0
-               ? SL_OK
-               : SL_ERROR_IO;
+    return start_operation(state, answer, NULL);
   }
   (void)snprintf(feedback, sizeof(feedback), "Demo form decision: %s.", choice);
   return command_message(state, feedback) == 0 ? SL_OK : SL_ERROR_IO;
@@ -494,9 +540,10 @@ static int deliver_steers(struct chat_state *state, int at_seam) {
   size_t index;
   sl_prompt_queue_entry_info_t info;
   char *line;
-  if (sync_queue_readiness(state, at_seam) != 0)
+  if (sync_queue_readiness(state, at_seam, 0) != 0)
     return -1;
   for (index = 0; index < sl_prompt_queue_count(state->sl);) {
+    int prompt;
     if (sl_prompt_queue_info(state->sl, index, &info) != SL_OK)
       return -1;
     if (info.mode != SL_PROMPT_QUEUE_MODE_STEER || !info.eligible) {
@@ -508,7 +555,15 @@ static int deliver_steers(struct chat_state *state, int at_seam) {
     if (at_seam && finish_response_document(state) != 0)
       return -1;
     at_seam = 0;
-    line = NULL;
+    if (sl_prompt_queue_peek(state->sl, index, &line) != SL_OK)
+      return pause_queued_delivery(state);
+    prompt = response_prompt(line);
+    if (prompt &&
+        sl_output_stream_write_quoted_prompt(state->sl, line) != SL_OK) {
+      sl_free_string(state->sl, line);
+      return pause_queued_delivery(state);
+    }
+    sl_free_string(state->sl, line);
     if (sl_prompt_queue_take(state->sl, index, &line) != SL_OK)
       return -1;
     if (strcmp(line, "/quit") == 0) {
@@ -526,13 +581,10 @@ static int deliver_steers(struct chat_state *state, int at_seam) {
         continue;
       }
     }
-    if (render_user_prompt(state, line) != 0) {
-      sl_free_string(state->sl, line);
-      return -1;
-    }
+    publish_user_prompt(state, line);
     sl_free_string(state->sl, line);
   }
-  return sync_queue_readiness(state, 0);
+  return sync_queue_readiness(state, 0, 0);
 }
 
 static void wait_delta(unsigned int microseconds) {
@@ -559,12 +611,18 @@ static int finish_operation(struct chat_state *state) {
   }
   if (finish_response_document(state) != 0 || set_busy(state, 0) != 0)
     return -1;
+  if (state->web) {
+    double now = demo_monotonic_seconds();
+    demo_forms_start(state->forms, now);
+    if (state->approval_demo && !state->next_injection)
+      schedule_injection(state, now);
+  }
   /* A steer that misses the final response seam is still a user turn. Give
    * the oldest pending entry its own response instead of quoting it alone. */
   return dispatch_next_turn(state);
 }
 
-static int cancel_operation(struct chat_state *state) {
+static int stop_worker(struct chat_state *state) {
   if (state->watch_id != 0 &&
       sl_watch_remove(state->sl, state->watch_id) != SL_OK)
     return -1;
@@ -574,7 +632,9 @@ static int cancel_operation(struct chat_state *state) {
     state->watch_fd = -1;
   }
   if (state->worker_pid > 0) {
-    if (kill(state->worker_pid, SIGTERM) != 0 && errno != ESRCH)
+    /* A web-only worker inherits the host's SIGTERM shutdown handler. */
+    int termination_signal = state->web_only ? SIGKILL : SIGTERM;
+    if (kill(state->worker_pid, termination_signal) != 0 && errno != ESRCH)
       return -1;
     while (waitpid(state->worker_pid, NULL, 0) < 0) {
       if (errno != EINTR)
@@ -582,9 +642,21 @@ static int cancel_operation(struct chat_state *state) {
     }
     state->worker_pid = -1;
   }
-  if (finish_response_document(state) != 0)
+  return 0;
+}
+
+static int cancel_operation(struct chat_state *state) {
+  if (stop_worker(state) || finish_response_document(state))
     return -1;
   return set_busy(state, 0);
+}
+
+static int cancel_response(struct chat_state *state) {
+  if (cancel_operation(state))
+    return -1;
+  demo_web_status(state->web, "Operation cancelled.", state->image_active,
+                  NULL);
+  return 0;
 }
 
 static int operation_watch(sl_t *sl, const sl_watch_event_t *event,
@@ -634,12 +706,15 @@ static int operation_watch(sl_t *sl, const sl_watch_event_t *event,
   return SL_ERROR_IO;
 }
 
-static int start_operation(struct chat_state *state) {
-  const char *answer;
+static int start_operation(struct chat_state *state, const char *prompt,
+                           const struct queued_turn *queued) {
+  const char *answer, *message;
   const char *segments[2];
   char chart[DEMO_CHART_CAPACITY];
+  char *taken = NULL;
+  demo_charts_t charts = state->charts;
   int pipe_fds[2];
-  int flags;
+  int flags, result = SL_ERROR_IO;
   pid_t pid;
   unsigned int delay;
   int gate_fd = -1;
@@ -652,39 +727,33 @@ static int start_operation(struct chat_state *state) {
     value = strtol(gate, &end, 10);
     if (errno || end == gate || *end || value < 3 || value > 9) {
       fprintf(stderr, "SOFTLINE_CHAT_GATE_FD must be an inherited FD 3..9\n");
-      return -1;
+      return SL_ERROR_IO;
     }
     gate_fd = (int)value;
   }
   if (state->busy || sync_geometry(state) != 0)
-    return -1;
-  if (state->response_documents > 0 && state->response_renderer->begin_document(
-                                           state->response_renderer) != MDF_OK)
-    return -1;
-  state->response_open = 1;
-  state->response_bytes = 0;
-  state->previous_response_char = '\0';
+    return SL_ERROR_IO;
   answer =
-      response_templates[state->turn_index++ % (sizeof(response_templates) /
-                                                sizeof(response_templates[0]))];
-  if (demo_chart_next(&state->charts, chart, sizeof(chart)) < 0)
-    return -1;
+      response_templates[state->turn_index % (sizeof(response_templates) /
+                                              sizeof(response_templates[0]))];
+  if (demo_chart_next(&charts, chart, sizeof(chart)) < 0)
+    return SL_ERROR_IO;
   segments[0] = answer;
   segments[1] = chart;
   delay = demo_stream_delay(state->stream_mode, state->stream_initial_delay);
   if (pipe(pipe_fds) != 0)
-    return -1;
+    return SL_ERROR_IO;
   flags = fcntl(pipe_fds[0], F_GETFL);
   if (flags < 0 || fcntl(pipe_fds[0], F_SETFL, flags | O_NONBLOCK) != 0) {
     close(pipe_fds[0]);
     close(pipe_fds[1]);
-    return -1;
+    return SL_ERROR_IO;
   }
   pid = fork();
   if (pid < 0) {
     close(pipe_fds[0]);
     close(pipe_fds[1]);
-    return -1;
+    return SL_ERROR_IO;
   }
   if (pid == 0) {
     close(pipe_fds[0]);
@@ -729,65 +798,104 @@ static int start_operation(struct chat_state *state) {
   state->watch_fd = pipe_fds[0];
   state->worker_pid = pid;
   state->watch_id = 0;
-  if (set_busy(state, 1) != 0 ||
-      (!state->web_only &&
+  if ((!state->web_only &&
        sl_watch_add(state->sl, state->watch_fd,
                     SL_WATCH_READ | SL_WATCH_HANGUP | SL_WATCH_ERROR,
-                    operation_watch, state, &state->watch_id) != SL_OK)) {
-    (void)cancel_operation(state);
-    return -1;
+                    operation_watch, state, &state->watch_id) != SL_OK) ||
+      (state->response_documents > 0 &&
+       state->response_renderer->begin_document(state->response_renderer) !=
+           MDF_OK)) {
+    (void)stop_worker(state);
+    return SL_ERROR_IO;
   }
-  return 0;
+  /* Keep the selected row eligible until the worker, renderer and terminal
+   * are ready. The owner thread cannot change the queue between these steps. */
+  state->busy = 1;
+  state->response_bytes = 0;
+  message = chat_activity_message(state);
+  if (render_chat_activity(state, message) ||
+      sync_queue_readiness(state, 0, queued ? queued->id : 0) ||
+      sl_output_stream_write_quoted_prompt(state->sl, prompt) != SL_OK)
+    goto failed;
+  if (queued &&
+      (queued->promote
+           ? sl_prompt_queue_take_promoted(state->sl, queued->index, &taken)
+           : sl_prompt_queue_take(state->sl, queued->index, &taken)) != SL_OK) {
+    result = SL_ERROR_CONFLICT;
+    goto failed;
+  }
+  state->response_open = 1;
+  state->previous_response_char = '\0';
+  state->turn_index++;
+  state->charts = charts;
+  demo_generation(state->generation, state->turn_index);
+  publish_user_prompt(state, taken ? taken : prompt);
+  publish_chat_activity(state, message);
+  sl_free_string(state->sl, taken);
+  return SL_OK;
+
+failed:
+  (void)stop_worker(state);
+  if (state->response_documents > 0)
+    (void)state->response_renderer->finish_document(state->response_renderer);
+  (void)set_busy(state, 0);
+  return result;
+}
+
+static int dispatch_local_entry(struct chat_state *state,
+                                const struct queued_turn *queued,
+                                const char *text) {
+  char *line;
+  int result, handled;
+  if (response_prompt(text))
+    return start_operation(state, text, queued);
+  result = queued->promote
+               ? sl_prompt_queue_take_promoted(state->sl, queued->index, &line)
+               : sl_prompt_queue_take(state->sl, queued->index, &line);
+  if (result != SL_OK)
+    return SL_ERROR_CONFLICT;
+  if (!strcmp(line, "/quit")) {
+    state->exit_requested = 1;
+    result = show_goodbye(state) == 0 && sl_cancel(state->sl) == SL_OK
+                 ? SL_OK
+                 : SL_ERROR_IO;
+  } else
+    result = handle_command(state, line, &handled) ? SL_ERROR_IO : SL_OK;
+  sl_free_string(state->sl, line);
+  return result;
 }
 
 static int dispatch_next_turn(struct chat_state *state) {
-  char *line;
   size_t index;
-  sl_prompt_queue_entry_info_t info;
   for (index = 0; index < sl_prompt_queue_count(state->sl);) {
+    char *text;
+    int result;
+    struct queued_turn queued;
+    sl_prompt_queue_entry_info_t info;
     if (sl_prompt_queue_info(state->sl, index, &info) != SL_OK)
       return -1;
     if (!info.eligible || (info.policy.enqueue && !state->web)) {
       index++;
       continue;
     }
-    if (state->web && info.policy.enqueue) {
-      char *peek = NULL;
-      int shell;
-      if (sl_prompt_queue_peek(state->sl, index, &peek) != SL_OK)
-        return -1;
-      shell = is_shell_command(peek);
-      sl_free_string(state->sl, peek);
-      if (shell) {
-        ++index;
-        continue;
-      }
+    if (sl_prompt_queue_peek(state->sl, index, &text) != SL_OK)
+      return pause_queued_delivery(state);
+    if (is_shell_command(text)) {
+      sl_free_string(state->sl, text);
+      ++index;
+      continue;
     }
-    line = NULL;
-    if (sl_prompt_queue_take(state->sl, index, &line) != SL_OK)
-      return -1;
-    if (state->web && info.policy.enqueue) {
-      int handled;
-      if (handle_command(state, line, &handled)) {
-        sl_free_string(state->sl, line);
-        return -1;
-      }
-      if (handled) {
-        sl_free_string(state->sl, line);
-        continue;
-      }
-    }
-    if (strcmp(line, "/quit") == 0) {
-      sl_free_string(state->sl, line);
-      state->exit_requested = 1;
-      return show_goodbye(state) == 0 && sl_cancel(state->sl) == SL_OK ? 0 : -1;
-    }
-    if (render_user_prompt(state, line) != 0 || start_operation(state) != 0) {
-      sl_free_string(state->sl, line);
-      return -1;
-    }
-    sl_free_string(state->sl, line);
-    break;
+    queued.index = index;
+    queued.id = info.id;
+    queued.promote = 0;
+    result = dispatch_local_entry(state, &queued, text);
+    sl_free_string(state->sl, text);
+    if (result != SL_OK &&
+        sl_prompt_queue_info(state->sl, index, &info) == SL_OK &&
+        info.id == queued.id)
+      return pause_queued_delivery(state);
+    if (result || state->busy || state->exit_requested)
+      return result;
   }
   return 0;
 }
@@ -809,7 +917,7 @@ static void chat_idle(sl_t *sl, void *userdata) {
   sl_prompt_queue_delivery_t delivery;
   sl_prompt_queue_entry_info_t draft;
   double now = demo_monotonic_seconds();
-  int result = SL_OK;
+  int result = SL_OK, stopped;
   if (demo_web_tick(state->web))
     state->demo_failed = 1;
   if (demo_forms_tick(state->forms, now) != SL_OK)
@@ -848,7 +956,8 @@ static void chat_idle(sl_t *sl, void *userdata) {
 #endif
   if (now < 0)
     result = SL_ERROR_IO;
-  else if (state->approval_demo && now >= state->next_injection) {
+  else if (state->approval_demo && state->next_injection &&
+           now >= state->next_injection) {
     schedule_injection(state, now);
     if (sl_prompt_queue_count(sl) < 4) {
       char message[2048];
@@ -875,7 +984,10 @@ static void chat_idle(sl_t *sl, void *userdata) {
     result = sl_prompt_queue_draft_info(sl, &draft);
     if (result == SL_OK && !draft.id) {
       result = sl_get_prompt_queue_delivery(sl, &delivery);
-      if (result == SL_OK && delivery == SL_PROMPT_QUEUE_DELIVERY_AUTO &&
+      if (result == SL_OK)
+        result = sl_get_prompt_queue_stopped(sl, &stopped);
+      if (result == SL_OK &&
+          (delivery == SL_PROMPT_QUEUE_DELIVERY_AUTO || stopped) &&
           dispatch_next_turn(state) != 0)
         result = SL_ERROR_IO;
     }
@@ -924,7 +1036,8 @@ static int setup_approval_demo(struct chat_state *state) {
   }
   srand(seed);
   state->approval_seed = seed;
-  schedule_injection(state, now);
+  if (!state->web)
+    schedule_injection(state, now);
   if (state->remote)
     return 0;
   return sl_set_prompt_queue_delivery(state->sl,
@@ -1138,6 +1251,8 @@ static int remote_event(void *context, int kind, const char *text) {
     state->remote_state = kind;
     if (kind != DEMO_SYNCHRONIZING)
       (void)demo_forms_sync(state->forms, NULL, NULL, 0);
+    if (kind == DEMO_DISCONNECTED)
+      demo_web_cancel_disconnected(state->web);
     if (kind == DEMO_CONNECTING)
       state->connecting_since = demo_monotonic_seconds();
     else if (kind == DEMO_DISCONNECTED)
@@ -1155,7 +1270,7 @@ static int remote_event(void *context, int kind, const char *text) {
     state->busy = 0;
     demo_web_status(state->web,
                     "Disconnected; retrying automatically. Alt-R reconnects.",
-                    0);
+                    0, NULL);
     return set_chat_message(
         state->sl, "Disconnected; retrying automatically. Alt-R reconnects.");
   case DEMO_READY:
@@ -1163,11 +1278,14 @@ static int remote_event(void *context, int kind, const char *text) {
     return set_busy(state, 0) == 0 ? SL_OK : SL_ERROR_IO;
   case DEMO_PAUSED:
     state->remote_state = kind;
+    demo_web_cancel_disconnected(state->web);
     (void)demo_forms_sync(state->forms, NULL, NULL, 0);
     return SL_OK;
   case DEMO_PROMPT:
     return render_user_prompt(state, text) == 0 ? SL_OK : SL_ERROR_IO;
   case DEMO_RESPONSE_BEGIN:
+    (void)snprintf(state->generation, sizeof(state->generation), "%s",
+                   text ? text : "");
     if (finish_response_document(state))
       return SL_ERROR_IO;
     if (state->response_documents && state->response_renderer->begin_document(
@@ -1199,9 +1317,11 @@ static int remote_event(void *context, int kind, const char *text) {
   case DEMO_SEGMENT_END:
     return finish_response_document(state) == 0 ? SL_OK : SL_ERROR_IO;
   case DEMO_OUTPUT_END:
-    return finish_response_document(state) == 0 && set_busy(state, 0) == 0
-               ? SL_OK
-               : SL_ERROR_IO;
+    if (finish_response_document(state) || set_busy(state, 0))
+      return SL_ERROR_IO;
+    if (text && *text)
+      demo_web_status(state->web, text, state->image_active, NULL);
+    return SL_OK;
   case DEMO_MESSAGE:
     return command_message(state, text) == 0 ? SL_OK : SL_ERROR_IO;
   case DEMO_NOTE:
@@ -1279,9 +1399,9 @@ static int reconnect_editor(sl_t *sl, sl_key_t key, void *context,
 static int web_submit(void *context, const char *text, int steer,
                       sl_queue_request_id_t *request_id) {
   struct chat_state *state = context;
-  int result;
+  int result, stopped, resume;
   size_t index;
-  if (is_shell_command(text) || !strcmp(text, "/quit"))
+  if (is_terminal_only_command(text))
     return SL_ERROR_UNSUPPORTED;
   if (state->remote) {
     sl_queue_request_t request;
@@ -1296,47 +1416,81 @@ static int web_submit(void *context, const char *text, int steer,
     int handled;
     return handle_command(state, text, &handled) == 0 ? SL_OK : SL_ERROR;
   }
-  index = sl_prompt_queue_count(state->sl);
-  {
-    int stopped = 0;
-    (void)sl_get_prompt_queue_stopped(state->sl, &stopped);
-    if (stopped && !state->busy && text[0] != '/' && text[0] != '!')
-      index = 0;
-    result = sl_prompt_queue_insert(state->sl, index, text, 0, NULL);
-    if (result == SL_OK && stopped && index == 0 && text[0] != '/' &&
-        text[0] != '!')
-      result = sl_prompt_queue_resume(state->sl);
+  result = sl_get_prompt_queue_stopped(state->sl, &stopped);
+  if (result != SL_OK)
+    return result;
+  resume = stopped && !state->busy && text[0] != '/' && text[0] != '!';
+  index = resume ? 0 : sl_prompt_queue_count(state->sl);
+  result = sl_prompt_queue_insert(state->sl, index, text, 0, NULL);
+  if (result == SL_OK && resume)
+    result = sl_prompt_queue_resume(state->sl);
+  if (result == SL_OK && (steer || (stopped && state->busy))) {
+    /* Release the new entry from the stop and preserve its delivery mode. */
+    result = sl_prompt_queue_promote(state->sl, index);
+    if (result == SL_OK && !steer)
+      result = sl_prompt_queue_set_mode(state->sl, index,
+                                        SL_PROMPT_QUEUE_MODE_QUEUED);
   }
-  if (result == SL_OK && steer)
-    result =
-        sl_prompt_queue_set_mode(state->sl, index, SL_PROMPT_QUEUE_MODE_STEER);
-  if (result == SL_OK && sync_queue_readiness(state, 0))
+  if (result == SL_OK && sync_queue_readiness(state, 0, 0))
     result = SL_ERROR_IO;
   /* The queue accepts immediately; only its visual projection is delayed. */
   return result;
 }
-static int web_control(void *context, const char *action, const char *id,
-                       const char *revision) {
+
+static int web_send_local_entry(struct chat_state *state, size_t index) {
+  char *text;
+  struct queued_turn queued;
+  sl_prompt_queue_entry_info_t info;
+  int result, ready;
+  if (sl_prompt_queue_promotion_ready(state->sl, index, &ready) != SL_OK ||
+      !ready || sl_prompt_queue_info(state->sl, index, &info) != SL_OK)
+    return SL_ERROR_CONFLICT;
+  if (sl_prompt_queue_peek(state->sl, index, &text) != SL_OK)
+    return SL_ERROR_IO;
+  queued.index = index;
+  queued.id = info.id;
+  queued.promote = 1;
+  result = dispatch_local_entry(state, &queued, text);
+  sl_free_string(state->sl, text);
+  return result;
+}
+
+static int web_cancel(void *context, const char *generation,
+                      unsigned long token) {
   struct chat_state *state = context;
-  if (!strcmp(action, "cancel")) {
+  if (*generation && (!state->busy || strcmp(generation, state->generation)))
+    return SL_ERROR_CONFLICT;
 #ifdef SOFTLINE_CBOR_TCP
-    if (state->remote)
-      return demo_client_cancel(state->remote);
-#endif
-    return sl_prompt_queue_stop(state->sl) == SL_OK && !cancel_operation(state)
-               ? SL_OK
-               : SL_ERROR;
+  if (state->remote) {
+    int status = demo_client_cancel(state->remote, generation, token);
+    return status == SL_OK ? DEMO_WEB_CANCEL_PENDING : status;
   }
-  if (strcmp(action, "approve") && strcmp(action, "reject"))
+#endif
+  if (sl_prompt_queue_stop(state->sl) != SL_OK ||
+      (state->busy && cancel_response(state)))
+    return SL_ERROR;
+  return SL_OK;
+}
+
+static int web_control(void *context, const char *action, const char *id,
+                       const char *revision, sl_queue_request_id_t *out) {
+  struct chat_state *state = context;
+  int promote = !strcmp(action, "promote");
+  if (!promote && strcmp(action, "approve") && strcmp(action, "reject"))
     return SL_ERROR_INVALID;
   if (state->remote) {
     sl_queue_request_t request;
     memset(&request, 0, sizeof(request));
-    request.operation =
-        !strcmp(action, "approve") ? SL_QUEUE_APPROVE : SL_QUEUE_WITHDRAW;
+    request.operation = promote                      ? SL_QUEUE_SET_INTENT
+                        : !strcmp(action, "approve") ? SL_QUEUE_APPROVE
+                                                     : SL_QUEUE_WITHDRAW;
+    if (promote) {
+      request.mode = SL_PROMPT_QUEUE_MODE_STEER;
+      request.enabled = DEMO_SET_INTENT_IF_PAUSED;
+    }
     request.item_id = id;
     request.item_revision = revision;
-    return sl_queue_backend_request(state->sl, &request, NULL);
+    return sl_queue_backend_request(state->sl, &request, out);
   } else {
     char *end;
     unsigned long value;
@@ -1344,6 +1498,17 @@ static int web_control(void *context, const char *action, const char *id,
     value = strtoul(id, &end, 10);
     if (errno || !*id || *end || !value)
       return SL_ERROR_INVALID;
+    if (promote) {
+      size_t index;
+      for (index = 0; index < sl_prompt_queue_count(state->sl); ++index) {
+        sl_prompt_queue_entry_info_t info;
+        if (sl_prompt_queue_info(state->sl, index, &info) != SL_OK)
+          return SL_ERROR;
+        if (info.id == value)
+          return web_send_local_entry(state, index);
+      }
+      return SL_ERROR_CONFLICT;
+    }
     return !strcmp(action, "approve")
                ? sl_prompt_queue_approve(state->sl, value)
                : sl_prompt_queue_reject(state->sl, value);
@@ -1358,10 +1523,11 @@ static int web_image(void *context, sl_t *source,
 #endif
 static int web_edit(void *context, const char *id, const char *revision,
                     const char *text, const char *token,
-                    sl_prompt_queue_mode_t mode, sl_queue_request_id_t *out) {
+                    sl_prompt_queue_mode_t mode, int promote,
+                    sl_queue_request_id_t *out) {
   struct chat_state *state = context;
   size_t i;
-  if (text && (is_shell_command(text) || !strcmp(text, "/quit")))
+  if (text && is_terminal_only_command(text))
     return SL_ERROR_UNSUPPORTED;
   if (state->remote) {
     sl_queue_request_t request;
@@ -1384,10 +1550,12 @@ static int web_edit(void *context, const char *id, const char *revision,
     request.edit_token = token;
     request.text = token ? text : NULL;
     request.mode = mode;
+    request.enabled = token && text && promote;
     status = sl_queue_backend_request(state->sl, &request, out);
     if (status != SL_OK && token && text) {
       request.operation = SL_QUEUE_ABORT_EDIT;
       request.text = NULL;
+      request.enabled = 0;
       (void)sl_queue_backend_request(state->sl, &request, NULL);
     }
     return status;
@@ -1398,8 +1566,35 @@ static int web_edit(void *context, const char *id, const char *revision,
     if (sl_prompt_queue_info(state->sl, i, &info) != SL_OK)
       return SL_ERROR;
     (void)snprintf(current, sizeof(current), "%lu", info.id);
-    if (!strcmp(current, id))
-      return sl_prompt_queue_replace(state->sl, i, text);
+    if (!strcmp(current, id)) {
+      sl_prompt_id_t item = info.id;
+      sl_prompt_queue_mode_t saved_mode = info.mode;
+      int status = sl_prompt_queue_replace(state->sl, i, text);
+      if (status != SL_OK || !promote)
+        return status;
+      status =
+          sl_prompt_queue_set_mode(state->sl, i, SL_PROMPT_QUEUE_MODE_STEER);
+      if (status != SL_OK)
+        return status;
+      status = sl_prompt_queue_info(state->sl, i, &info);
+      if (status != SL_OK)
+        return status;
+      if ((!state->busy || info.policy.independent) &&
+          (info.eligible ||
+           (info.stopped && !info.held && info.policy.executable))) {
+        status = web_send_local_entry(state, i);
+        if (status == SL_OK)
+          return status;
+        if (status != SL_ERROR_CONFLICT) {
+          if (sl_prompt_queue_info(state->sl, i, &info) == SL_OK &&
+              info.id == item &&
+              sl_prompt_queue_set_mode(state->sl, i, saved_mode) == SL_OK)
+            return DEMO_WEB_EDIT_SAVED;
+          return status;
+        }
+      }
+      return sl_prompt_queue_promote(state->sl, i);
+    }
   }
   return SL_ERROR_CONFLICT;
 }
@@ -1407,6 +1602,12 @@ static int web_edit(void *context, const char *id, const char *revision,
 static void web_result(void *context, const sl_queue_result_t *result) {
   struct chat_state *state = context;
   demo_web_result(state->web, result);
+}
+static void web_cancel_result(void *context, unsigned long token,
+                              int accepted) {
+  struct chat_state *state = context;
+  demo_web_cancel_result(state->web, token,
+                         accepted ? NULL : "That response has already ended.");
 }
 #endif
 static volatile sig_atomic_t web_quit;
@@ -1585,6 +1786,7 @@ int main(int argc, char **argv) {
     memset(&ops, 0, sizeof(ops));
     ops.submit = web_submit;
     ops.control = web_control;
+    ops.cancel = web_cancel;
     ops.edit = web_edit;
     ops.terminal_unlock_command = "/terminal-lock off";
 #ifdef SOFTLINE_CBOR_TCP
@@ -1609,7 +1811,7 @@ int main(int argc, char **argv) {
               (unsigned int)demo_web_port(state.web));
 #ifdef SOFTLINE_CBOR_TCP
     if (state.web && state.remote)
-      demo_client_results(state.remote, web_result, &state);
+      demo_client_results(state.remote, web_result, web_cancel_result, &state);
 #endif
   }
   if (interactive)
@@ -1702,7 +1904,9 @@ int main(int argc, char **argv) {
       }
     }
 #endif
-    if (render_note(
+  }
+  if (interactive && !state.web_only) {
+    if (render_terminal_note(
             &state,
             "Enter sends or queues; Alt-Enter steers or promotes; "
             "Alt-E edits queue. Esc/Ctrl-C cancels; `/quit` or Alt-Q leaves. "
@@ -1713,7 +1917,7 @@ int main(int argc, char **argv) {
       exit_code = 1;
       goto cleanup;
     }
-    if (render_note(
+    if (render_terminal_note(
             &state,
             "Completion demo: type `h` for a dim suggestion; Tab accepts, "
             "more Tabs cycle. Backspace restarts matching. "
@@ -1730,7 +1934,7 @@ int main(int argc, char **argv) {
       goto cleanup;
     }
     if (state.approval_demo &&
-        render_note(
+        render_terminal_note(
             &state,
             "Approval demo: queued and steering requests arrive "
             "every 10-20 seconds. Alt-A focuses approvals; Alt-Y approves, "
@@ -1741,8 +1945,8 @@ int main(int argc, char **argv) {
       goto cleanup;
     }
     if (demo_forms_enabled(state.forms) &&
-        render_note(&state,
-                    "Form demo: sample approvals and questions appear "
+        render_terminal_note(
+            &state, "Form demo: sample approvals and questions appear "
                     "during chat. Use Alt-A to review them or run `/form` "
                     "to queue one now.") != 0) {
       exit_code = 1;
@@ -1798,7 +2002,7 @@ int main(int argc, char **argv) {
 #ifdef SOFTLINE_CBOR_TCP
         if (state.remote) {
           state.shell_requested = 0;
-          if (demo_client_cancel(state.remote) != SL_OK) {
+          if (demo_client_cancel(state.remote, NULL, 0) != SL_OK) {
             (void)set_chat_message(
                 state.sl,
                 "Disconnected; retrying automatically. Alt-R reconnects.");
@@ -1808,11 +2012,11 @@ int main(int argc, char **argv) {
           (void)set_busy(&state, 0);
         }
 #endif
-        if ((cancelled_busy && !state.remote &&
-             cancel_operation(&state) != 0) ||
+        if ((cancelled_busy && !state.remote && cancel_response(&state)) ||
             (interactive &&
-             render_note(&state, cancelled_busy ? "*Operation cancelled.*"
-                                                : "*Cancelled.*") != 0)) {
+             (cancelled_busy
+                  ? render_terminal_note(&state, "*Operation cancelled.*")
+                  : render_note(&state, "*Cancelled.*")))) {
           report_failure(&state, "cancel");
           exit_code = 1;
           break;
@@ -1870,13 +2074,8 @@ int main(int argc, char **argv) {
         continue;
       }
     }
-    if (render_user_prompt(&state, line) != 0) {
-      sl_free_string(state.sl, line);
-      report_failure(&state, "prompt render");
-      exit_code = 1;
-      break;
-    }
-    if (interactive && !state.busy && start_operation(&state) != 0) {
+    if ((interactive && !state.busy ? start_operation(&state, line, NULL)
+                                    : render_user_prompt(&state, line)) != 0) {
       sl_free_string(state.sl, line);
       report_failure(&state, "operation start");
       exit_code = 1;
@@ -1889,7 +2088,7 @@ int main(int argc, char **argv) {
 cleanup:
   demo_forms_close(state.forms);
 #ifdef SOFTLINE_CBOR_TCP
-  demo_client_results(state.remote, NULL, NULL);
+  demo_client_results(state.remote, NULL, NULL, NULL);
 #endif
   demo_web_close(state.web);
   state.web = NULL;
