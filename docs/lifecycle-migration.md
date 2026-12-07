@@ -74,9 +74,9 @@ variations are checked only in disposable fixture repositories.
 
 Final release starts once from clean local state, shares matching producers and
 runs fresh required proof. Its delivered source reconstruction supplies the native
-Release lane; cross configurations remain in the owning checkout. The final
-installed-consumer matrix reuses that reconstructed Release producer; preparation
-retains its separate consumer workspace. Explicit test commands run CTest;
+Release lane; cross configurations remain in the owning checkout. Consumers
+link against the extracted SDKs, while preparation separately exercises the
+static-only, shared-only and lib64 install modes. Explicit test commands run CTest;
 matching preparation results are reused without another result-cache service.
 CMake install stages the public SDK under `build/`, and deterministic archives
 normalize ordering, timestamps, ownership, gzip/ZIP metadata and intentional modes.
@@ -85,7 +85,9 @@ The complete checksum inventory contains four source/Lua artifacts plus all seve
 SDK targets. Required payloads must exist and verify; stale/unlisted release-looking
 files are rejected. Verification inspects extracted layout, version, public exports,
 private dependency notices, ELF/Mach-O metadata, relocatable imports and real
-installed static/shared consumer links on every target. Header, CMake, pkg-config
+installed static/shared consumer links on every target. Native verification
+installs the generated Lua source rock and loads it against the extracted SDK.
+Header, CMake, pkg-config
 and package-metadata release versions must agree. SDK inventories reject extra
 or missing public files and empty private/generated directories. Bundled-dependency
 metadata must match the declared target closure. Publication is a separate
@@ -112,15 +114,11 @@ native runner exists.
 
 ## Installed skill synchronization
 
-The lifecycle helper files and shared resolver fixtures are vendored from the
-installed skill. `scripts/cpkt-toolchains.sh` carries local Darwin completeness
-fixes: candidates require executable `install_name_tool`, and `osxcross-conf`
-must report an existing SDK. The resolver supplies that SDK to CMake, so optional
-packaging and final-release preflight use the same availability decision.
-The other four helpers and shared resolver fixtures remain exact copies.
-Softline's native-host policy lives in
-`scripts/native-linux-target.sh`; its Darwin adapter consumes the resolver's
-validated SDK and matching installation's target tools.
+The lifecycle helpers and shared resolver fixtures are vendored unchanged.
+Softline's native-host policy lives in `scripts/native-linux-target.sh`. Its
+Darwin adapter checks for executable `install_name_tool` in the selected
+installation and reads the SDK path from `osxcross-conf`. The final-release
+preflight uses that same adapter before cleanup.
 There is no local fork of the shared resolver interface. Python remains limited
 to the declared generators and small input servers described above.
 The vendored helpers execute independently of an installed cpkt command, SDK,

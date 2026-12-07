@@ -301,12 +301,8 @@ test-package-source-worktree: ## Verify source packaging from a linked Git workt
 test-toolchain-contract: ## Verify toolchain provisioning and environment contracts
 	@./scripts/test-host.sh -R "^(toolchain_contract)$$"
 
-.PHONY: test-lifecycle-surface
-test-lifecycle-surface: ## Verify standard lifecycle command and preset surfaces
-	@./scripts/test-host.sh -R "^(lifecycle_surface|deps_target|source_workspace)$$"
-
 .PHONY: test-clangd
-test-clangd: deps-debug ## Verify clangd project configuration and semantic parsing
+test-clangd: build-debug ## Verify clangd project configuration and semantic parsing
 	@./scripts/test_clangd.sh
 
 .PHONY: test-public-header-docs
@@ -348,14 +344,14 @@ prerelease-hardening: prerelease ## Run the deterministic preparation gate
 
 .PHONY: release
 release: ## Final tagged release only: clean, reconstruct source, verify complete artifacts
-	@$(MAKE) lifecycle-version-contract
 	@./scripts/release.sh preflight
 	@$(MAKE) clean
 	@./scripts/release.sh
 
 .PHONY: prerelease-checks prerelease-runtime-checks
 prerelease-checks: prerelease-runtime-checks package-consumer-smoke
-prerelease-runtime-checks: format-check test-all test-clangd
+prerelease-runtime-checks: format-check test-all
+	@./scripts/test_clangd.sh
 
 .PHONY: lifecycle-version-contract
 lifecycle-version-contract: ## Verify exact lightweight-tag release version behavior

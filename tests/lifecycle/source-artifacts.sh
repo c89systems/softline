@@ -69,8 +69,8 @@ for payload in "$work/extracted/softline-9.8.7" "$work/lua/softline-lua-9.8.7"; 
   done
   "${CC:-cc}" -E -I"$work/lua-headers" -I"$payload/include" \
     "$payload/lua/softline_lua.c" > /dev/null
-  "$payload/scripts/render_lua_rockspec.sh" "$work/rendered.rockspec" >/dev/null
-  grep -Fxq 'version = "9.8.7-1"' "$work/rendered.rockspec"
+  "$payload/scripts/render_lua_rockspec.sh" "$payload/build/rendered.rockspec" >/dev/null
+  grep -Fxq 'version = "9.8.7-1"' "$payload/build/rendered.rockspec"
 done
 mkdir "$work/rock"
 unzip -q "$fixture/dist/softline-9.8.7-1.src.rock" -d "$work/rock"

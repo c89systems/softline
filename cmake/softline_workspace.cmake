@@ -21,6 +21,7 @@ endfunction()
 
 function(softline_check_generated_path root path)
   file(REAL_PATH "${root}" owner)
+  cmake_path(ABSOLUTE_PATH path)
   softline_physical_path("${path}" selected)
   foreach(area build .cache dist)
     set(base "${owner}/${area}")

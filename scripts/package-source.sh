@@ -4,16 +4,15 @@ case ${BASH_SOURCE[0]} in
   *) source ./require-host-bash.sh ;;
 esac || exit $?
 set -euo pipefail
-source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
-
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
 DIST_DIR="${SOFTLINE_DIST_DIR:-${ROOT_DIR}/dist}"
+VERSION="$(bash "${ROOT_DIR}/scripts/release_version.sh")"
+ARCHIVE="${DIST_DIR}/softline-${VERSION}.tar.gz"
+SOFTLINE_GENERATED_PATH="$ARCHIVE" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
+
 mkdir -p "${ROOT_DIR}/build"
 TMP_DIR="$(mktemp -d "${ROOT_DIR}/build/package-source.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
-
-VERSION="$(bash "${ROOT_DIR}/scripts/release_version.sh")"
-ARCHIVE="${DIST_DIR}/softline-${VERSION}.tar.gz"
 
 mkdir -p "${DIST_DIR}"
 
@@ -65,5 +64,6 @@ printf '%s\n' RELEASE_MANIFEST >> "${STAGE_DIR}/RELEASE_MANIFEST"
 sort -u "${STAGE_DIR}/RELEASE_MANIFEST" -o "${STAGE_DIR}/RELEASE_MANIFEST"
 
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-  --mode='u+rwX,go+rX,go-w' -cf - -C "${TMP_DIR}" "softline-${VERSION}" | gzip -n > "${ARCHIVE}"
+  --mode='u+rwX,go+rX,go-w' -cf - -C "${TMP_DIR}" "softline-${VERSION}" | gzip -n > "${TMP_DIR}/source.tar.gz"
+mv -fT -- "${TMP_DIR}/source.tar.gz" "${ARCHIVE}"
 echo "Source archive: ${ARCHIVE}"

@@ -21,6 +21,7 @@ for target in ${TARGETS}; do
     *" ${target} "*) ;;
     *) echo "ERROR: unknown package target: ${target}" >&2; exit 2 ;;
   esac
+  SOFTLINE_GENERATED_PATH="$DIST_DIR/softline-$VERSION-$target.tar.gz" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 done
 mkdir -p "${ROOT_DIR}/build/package-state"
 : > "${ROOT_DIR}/build/package-state/targets"
@@ -34,8 +35,6 @@ if [ "${REQUIRE_DARWIN}" = "1" ]; then
   esac
   "$ROOT_DIR/scripts/cpkt-toolchains.sh" ensure arm64-apple-darwin >/dev/null
 fi
-
-mkdir -p "${DIST_DIR}"
 
 for target in ${TARGETS}; do
   preset="${target}-release"

@@ -289,6 +289,10 @@ Valgrind runs. It overrides inherited `SOFTLINE_HISTORY_DIR` and does not touch
 the caller's normal chat history. These test stores remain available for
 diagnosis until `make clean`.
 
+The native glibc Debug suite runs application workers with 128 KiB default
+stacks. The check covers nested workers, subprocesses, explicit stack sizes,
+and inaccessible guard pages.
+
 Every project-owned C target is compiled as C89 with POSIX terminal APIs.
 For editor setup, run `make build-debug` to prepare the dependencies, generated
 headers and `build/debug/compile_commands.json`. The checked-in `.clangd` uses
@@ -297,7 +301,8 @@ ordinary C89 `/* ... */` comment immediately above its declaration. Downstream
 clangd setups can add the same flag to display the installed header comments.
 Clangd uses the declared parameter names for signature help at call sites.
 `make test-clangd` verifies configuration/database discovery and semantic parsing
-of `src/softline.c`. `make test-public-header-docs` checks documentation coverage
+of representative implementation files and installed headers.
+`make test-public-header-docs` checks documentation coverage
 for installed C declarations. Lua usage and callback contracts are documented in
 [lua/README.md](lua/README.md) and the facade's source comments.
 
@@ -364,6 +369,8 @@ is binary-only, with a scoped checksum inventory under `build/package-state/`.
 Its ordinary rehearsal may omit Darwin when osxcross is unavailable.
 `make verify-release-archives` verifies the existing complete release manifest
 and every source/Lua artifact and SDK it names, without regenerating checksums.
+`make validate-luarocks` installs the generated source rock and runs it against
+the matching native SDK archive with the interpreter prepared by `make lua-test`.
 
 Select candidate artifact versions with `SL_VERSION_OVERRIDE`, for example
 `SL_VERSION_OVERRIDE=1.2.3 make prerelease`. Preparation must leave release refs
@@ -391,8 +398,8 @@ checksum-selected local artifacts. Never push to obtain CI feedback. Hosted
 native checks are optional diagnostics; local osxcross supplies Darwin release
 proof. Publication remains a separate, explicitly authorized operation.
 
-The `macOS tests` GitHub Actions workflow runs on branch pushes and manual
-dispatches using a native Apple Silicon macOS runner. It builds the libraries
+The `macOS tests` GitHub Actions workflow runs on manual dispatch for an
+existing ref using a native Apple Silicon macOS runner. It builds the libraries
 and examples, then runs the native CTest suite, including PTY handoff,
 transcripts, browser host integration and libmdf streaming. X11 tests run
 on Linux. The workflow does not publish releases or upload build artifacts.
@@ -412,8 +419,9 @@ cache selections fail before extraction or release cleanup.
 
 osxcross discovery selects the newest complete `arm64-apple-darwin25.x`
 compiler prefix, including installations with only dotted executable names.
-`OSXCROSS_ROOT` selects the installation; `CPKT_OSXCROSS_HOST` pins an exact
-prefix and fails if its tools are missing instead of selecting another prefix.
+Softline also requires that prefix's `install_name_tool` and an SDK reported by
+`osxcross-conf`. Set `OSXCROSS_ROOT` to select the installation and
+`CPKT_OSXCROSS_HOST` to select a specific prefix.
 
 Linux clipboard protocol tests run without an X server. They check request and
 reply sequence wraparound, I/O failures, final property deletion for direct and
@@ -452,10 +460,11 @@ No release version is reserved for a lifecycle test. The
 Lua facade supports Lua 5.5 only; LuaRocks builds must select Lua 5.5.
 
 For a released SDK, request the minimum Softline version your application
-supports and link the installed target.
+supports within its major.minor release line and link the installed target.
+CMake accepts newer patch releases within that line.
 
 ```cmake
-find_package(softline 0.22 CONFIG REQUIRED)
+find_package(softline 0.23 CONFIG REQUIRED)
 target_link_libraries(app PRIVATE softline::softline)
 ```
 
@@ -470,7 +479,8 @@ target_link_libraries(app PRIVATE softline::softline)
 Plain C consumers can use the installed pkg-config metadata:
 
 ```sh
-eval "$(./scripts/cpkt-toolchains.sh env x86_64-linux-gnu)"
+toolchain_env="$(./scripts/cpkt-toolchains.sh env x86_64-linux-gnu)" || exit
+eval "$toolchain_env"
 "$CC" $(pkg-config --cflags softline) app.c $(pkg-config --libs softline)
 ```
 

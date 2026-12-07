@@ -8,6 +8,7 @@ source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${SOFTLINE_DIST_DIR:-${ROOT_DIR}/dist}"
+[[ "$DIST_DIR" == /* ]] || DIST_DIR="$PWD/$DIST_DIR"
 VERSION="$(bash "${ROOT_DIR}/scripts/release_version.sh")"
 mkdir -p "${ROOT_DIR}/build"
 TMP_DIR="$(mktemp -d "${ROOT_DIR}/build/validate_luarocks.XXXXXX")"
@@ -74,6 +75,33 @@ scan_release_paths "$(basename "${LUA_ARCHIVE}")" "${TMP_DIR}/softline-lua-${VER
   tar -xzf "srcrock/softline-lua-${VERSION}.tar.gz" -C srcrock
   test -f "srcrock/softline-lua-${VERSION}/lua/softline_lua.c"
   scan_release_paths "$(basename "${SRC_ROCK}")" "srcrock/softline-lua-${VERSION}"
+  cmp "${ROCKSPEC}" "srcrock/softline-${VERSION}-1.rockspec"
+  cmp "${LUA_ARCHIVE}" "srcrock/softline-lua-${VERSION}.tar.gz"
 )
+
+native=$("${ROOT_DIR}/scripts/native-linux-target.sh")
+sdk_name="softline-${VERSION}-${native}"
+sdk_archive="${DIST_DIR}/${sdk_name}.tar.gz"
+lua_build="${ROOT_DIR}/build/local-lua"
+if [[ ! -f "$sdk_archive" || ! -x "$lua_build/lua" ]]; then
+  echo 'ERROR: Lua artifact verification needs the matching native SDK archive and make lua-test' >&2
+  exit 1
+fi
+tar -xzf "$sdk_archive" -C "$TMP_DIR"
+toolchain_env=$("${ROOT_DIR}/scripts/cpkt-toolchains.sh" env "$native")
+eval "$toolchain_env"
+lua_include=$(cat "$lua_build/lua-source-dir.txt")
+mkdir "$TMP_DIR/luarocks-tmp"
+(
+  cd "$TMP_DIR"
+  TMPDIR="$TMP_DIR/luarocks-tmp" SOFTLINE_DIR="$TMP_DIR/$sdk_name" \
+    SOFTLINE_LUA_CC="$CC" SOFTLINE_LUA_INCDIR="$lua_include" \
+    luarocks --lua-version 5.5 --tree "$TMP_DIR/rocks" install "$SRC_ROCK" --deps-mode=none
+)
+cmake -S "${ROOT_DIR}/cmake/lua-tests" -B "$TMP_DIR/tests" -G Ninja \
+  "-DSOFTLINE_LUA_EXECUTABLE=$lua_build/lua" \
+  "-DSOFTLINE_LUA_RELEASE_SDK=$TMP_DIR/$sdk_name" \
+  "-DSOFTLINE_LUA_RELEASE_MODULE=$TMP_DIR/rocks/lib/lua/5.5/softline.so"
+ctest --test-dir "$TMP_DIR/tests" --stop-on-failure --output-on-failure --no-tests=error
 
 echo "LuaRocks artifacts verified."

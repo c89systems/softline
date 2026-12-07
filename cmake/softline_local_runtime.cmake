@@ -3,6 +3,9 @@ include_guard(GLOBAL)
 # Private to non-shipped executables. Never attach these options to an SDK
 # library or its exported interface.
 function(softline_local_runtime target)
+  if(TARGET sl_test_worker_stack)
+    target_link_libraries(${target} PRIVATE sl_test_worker_stack Threads::Threads)
+  endif()
   set(flags "")
   # Local dlopen consumers need transitive lookup through the selected
   # collection runtime. This never affects shipped libraries or metadata.

@@ -26,7 +26,6 @@ if(NOT SL_BUILD_STATIC AND NOT SL_BUILD_SHARED)
   message(FATAL_ERROR "At least one of SL_BUILD_STATIC or SL_BUILD_SHARED must be ON")
 endif()
 
-set(SL_DIST_DIR "${CMAKE_SOURCE_DIR}/dist" CACHE PATH "Release artifact output directory")
 set(SL_TARGET_ID "" CACHE STRING "Release target identifier")
 # The shared-library ABI belongs to the source, not to build configuration.
 # Discard cache entries left by older configurations before selecting it.
@@ -248,6 +247,14 @@ if(SL_BUILD_SHARED)
   add_library(softline ALIAS softline_shared)
 endif()
 
+if(SL_BUILD_TESTS AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND
+   CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SL_TARGET_ID MATCHES "-linux-gnu$")
+  find_package(Threads REQUIRED)
+  add_library(sl_test_worker_stack OBJECT tests/worker_stack_setup.c)
+  target_link_libraries(sl_test_worker_stack PRIVATE Threads::Threads)
+  softline_apply_warnings(sl_test_worker_stack)
+endif()
+
 include(cmake/softline_local_runtime.cmake)
 if(SL_BUILD_EXAMPLES OR SL_BUILD_TESTS)
   include(cmake/softline_test_libmdf.cmake)
@@ -316,7 +323,7 @@ if(SL_INSTALL)
     write_basic_package_version_file(
       ${CMAKE_CURRENT_BINARY_DIR}/softlineConfigVersion.cmake
       VERSION ${PROJECT_VERSION}
-      COMPATIBILITY SameMajorVersion
+      COMPATIBILITY SameMinorVersion
     )
 
     if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")

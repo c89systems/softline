@@ -75,7 +75,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "SL_BUILD_TESTS": "ON",
         "SL_BUILD_EXAMPLES": "ON",
-        "SL_DIST_DIR": "${sourceDir}/dist",
         "SL_TARGET_ID": "x86_64-linux-gnu",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/x86_64-linux-gnu-release/install"
       }
@@ -90,7 +89,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "SL_BUILD_TESTS": "OFF",
         "SL_BUILD_EXAMPLES": "OFF",
-        "SL_DIST_DIR": "${sourceDir}/dist",
         "SL_TARGET_ID": "x86_64-linux-musl",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/x86_64-linux-musl-release/install"
       }
@@ -105,7 +103,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "SL_BUILD_TESTS": "OFF",
         "SL_BUILD_EXAMPLES": "OFF",
-        "SL_DIST_DIR": "${sourceDir}/dist",
         "SL_TARGET_ID": "aarch64-linux-gnu",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/aarch64-linux-gnu-release/install"
       }
@@ -120,7 +117,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "SL_BUILD_TESTS": "OFF",
         "SL_BUILD_EXAMPLES": "OFF",
-        "SL_DIST_DIR": "${sourceDir}/dist",
         "SL_TARGET_ID": "aarch64-linux-musl",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/aarch64-linux-musl-release/install"
       }
@@ -135,7 +131,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "SL_BUILD_TESTS": "OFF",
         "SL_BUILD_EXAMPLES": "OFF",
-        "SL_DIST_DIR": "${sourceDir}/dist",
         "SL_TARGET_ID": "armhf-linux-gnu",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/armhf-linux-gnu-release/install"
       }
@@ -150,7 +145,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "SL_BUILD_TESTS": "OFF",
         "SL_BUILD_EXAMPLES": "OFF",
-        "SL_DIST_DIR": "${sourceDir}/dist",
         "SL_TARGET_ID": "armhf-linux-musl",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/armhf-linux-musl-release/install"
       }
@@ -164,7 +158,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "SL_BUILD_TESTS": "OFF",
         "SL_BUILD_EXAMPLES": "OFF",
-        "SL_DIST_DIR": "${sourceDir}/dist",
         "SL_TARGET_ID": "arm64-apple-darwin",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/arm64-apple-darwin-release/install"
       }

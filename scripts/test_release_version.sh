@@ -97,9 +97,10 @@ mkdir -p "${parent_repo}"
 make_cmake_fixture "${child_archive}"
 echo "3.4.5" > "${child_archive}/VERSION"
 assert_eq "3.4.5" "$(SL_VERSION_ROOT="${child_archive}" bash "${child_archive}/scripts/release_version.sh")" "source VERSION under parent git repo"
+assert_eq "3.4.5" "$(SL_VERSION_ROOT="${child_archive}" SL_VERSION_OVERRIDE=8.9.0 bash "${child_archive}/scripts/release_version.sh")" "source VERSION survives a candidate override"
 
 if command -v cmake >/dev/null 2>&1; then
-  cmake -S "${child_archive}" -B "${TMP_DIR}/cmake-build" >/dev/null
+  SL_VERSION_OVERRIDE=8.9.0 cmake -S "${child_archive}" -B "${TMP_DIR}/cmake-build" >/dev/null
   assert_eq "3.4.5" "$(cat "${TMP_DIR}/cmake-build/detected-version.txt")" "CMake source VERSION under parent git repo"
   for malformed in 3.4.5junk 3.4.5-rc1 nonsense ''; do
     printf '%s\n' "$malformed" > "$child_archive/VERSION"

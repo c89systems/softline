@@ -49,7 +49,8 @@ if [[ $scope == all ]]; then
   done
 fi
 [[ -d "$DIST_DIR" ]] || { echo "ERROR: missing dist directory: $DIST_DIR" >&2; exit 1; }
-temporary="$manifest.tmp"
+SOFTLINE_GENERATED_PATH="$manifest" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
+temporary=$(mktemp "$manifest.XXXXXX")
 trap 'rm -f -- "$temporary"' EXIT
 (
   cd "$DIST_DIR"
@@ -57,5 +58,5 @@ trap 'rm -f -- "$temporary"' EXIT
   else shasum -a 256 "${artifacts[@]}"; fi
 ) > "$temporary"
 LC_ALL=C sort -k2 "$temporary" -o "$temporary"
-mv "$temporary" "$manifest"
+mv -fT -- "$temporary" "$manifest"
 echo "Checksums written to $manifest ($scope inventory)"

@@ -343,7 +343,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_tests_properties(softline_image_paste_input PROPERTIES LABELS "unit;clipboard;editing;memcheck" TIMEOUT 15)
     set_tests_properties(softline_image_paste_redraw PROPERTIES LABELS "unit;clipboard;editing;memcheck" TIMEOUT 15)
     set_tests_properties(softline_image_paste PROPERTIES LABELS "unit;clipboard;editing;memcheck" TIMEOUT 15)
-    set_property(TEST softline_image_paste APPEND PROPERTY ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+    if(NOT TARGET sl_test_worker_stack AND SL_TARGET_ID MATCHES "-linux-gnu$")
+      set_property(TEST softline_image_paste APPEND PROPERTY ENVIRONMENT
+        "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+    endif()
   endif()
   add_executable(test_osc8 test_osc8.c)
   target_link_libraries(test_osc8 PRIVATE softline util)
@@ -1170,6 +1173,23 @@ endif()
 # These C executable cases own native Memcheck coverage. Terminal engine
 # adapters keep their ordinary scope rather than instrumenting host tools.
 # The RLIMIT_AS budget check measures native memory use, without analysis overhead.
+if(TARGET sl_test_worker_stack)
+  add_executable(test_worker_stack test_worker_stack.c)
+  softline_apply_warnings(test_worker_stack)
+  softline_local_runtime(test_worker_stack)
+  add_test(NAME softline_worker_stack COMMAND test_worker_stack)
+  set_tests_properties(softline_worker_stack PROPERTIES LABELS "runtime" TIMEOUT 10)
+endif()
+
+function(softline_set_worker_stack_test_environment)
+  if(TARGET sl_test_worker_stack)
+    get_property(tests DIRECTORY PROPERTY TESTS)
+    set_property(TEST ${tests} APPEND PROPERTY ENVIRONMENT "SOFTLINE_TEST_WORKER_STACK=1")
+    set_property(TEST ${tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+      "GLIBC_TUNABLES=string_append::glibc.pthread.stack_cache_size=0")
+  endif()
+endfunction()
+
 set(_softline_memcheck_tests softline_history softline_unit softline_readline_edit softline_queue_approval softline_approval_ui
   softline_libmdf_stream softline_examples softline_prompt_frames softline_native_resize)
 # Legacy geometry/interaction fixtures explicitly select immediate previews.
@@ -1196,4 +1216,5 @@ foreach(_softline_test IN LISTS _softline_tests)
     "SOFTLINE_HISTORY_DIR=${PROJECT_BINARY_DIR}/test-history/${_softline_test}")
 endforeach()
 
+softline_set_worker_stack_test_environment()
 add_subdirectory(repros)

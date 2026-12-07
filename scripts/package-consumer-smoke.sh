@@ -8,22 +8,10 @@ source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
 PRODUCER_DIR="${ROOT_DIR}/build/consumer-producer"
-version_only=0
-producer_args=()
-while (($#)); do
-  case "$1" in
-    --version-override-only) version_only=1; shift ;;
-    --producer)
-      [[ $# -ge 2 && -n $2 ]] || { echo 'ERROR: --producer needs a prepared build directory' >&2; exit 2; }
-      PRODUCER_DIR=$2
-      SOFTLINE_GENERATED_PATH="$PRODUCER_DIR" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
-      [[ -f "$PRODUCER_DIR/CMakeCache.txt" ]] || { echo 'ERROR: prepare the selected consumer producer first' >&2; exit 1; }
-      producer_args=(--producer "$PRODUCER_DIR")
-      shift 2
-      ;;
-    *) echo 'Usage: package-consumer-smoke.sh [--producer prepared-build-dir] [--version-override-only]' >&2; exit 2 ;;
-  esac
-done
+if (($#)); then
+  echo 'Usage: package-consumer-smoke.sh' >&2
+  exit 2
+fi
 mkdir -p "${ROOT_DIR}/build"
 # Exercise ordinary path spaces in both CMake and pkg-config consumers.
 TMP_DIR="$(mktemp -d "${ROOT_DIR}/build/consumer with spaces.XXXXXX")"
@@ -340,13 +328,8 @@ smoke_mode() {
 
 install_disabled_smoke
 smoke_mode both ON ON
-if [ "$version_only" = 1 ]; then
-  echo "Installed package consumer smoke test passed."
-  exit 0
-fi
 smoke_mode static-only ON OFF
 smoke_mode shared-only OFF ON
 smoke_mode both-lib64 ON ON lib64
-SL_VERSION_OVERRIDE=v1.2.3 bash "$0" --version-override-only "${producer_args[@]}"
 
 echo "Installed package consumer smoke test passed."

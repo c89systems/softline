@@ -19,11 +19,14 @@ producer_source=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCac
   echo 'ERROR: SDK producer must belong to this checkout' >&2; exit 1;
 }
 version=$("$ROOT_DIR/scripts/release_version.sh")
+archive="$dist/softline-$version-$target.tar.gz"
+SOFTLINE_GENERATED_PATH="$archive" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 stage="$ROOT_DIR/build/package-stage"
 payload="$stage/softline-$version-$target"
 SOFTLINE_GENERATED_PATH="$payload" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 mkdir -p "$stage" "$dist"
-trap 'rm -rf -- "$payload"' EXIT
+temporary=$(mktemp "$stage/sdk.XXXXXX")
+trap 'rm -rf -- "$payload"; rm -f -- "$temporary"' EXIT
 rm -rf -- "$payload"
 cmake --install "$build" --prefix "$payload"
 [[ -f "$payload/include/softline/softline.h" && -f "$payload/share/doc/softline/LICENSE" &&
@@ -31,5 +34,6 @@ cmake --install "$build" --prefix "$payload"
 [[ -d "$payload/lib" || -d "$payload/lib64" ]] || { echo 'ERROR: installed SDK has no library directory' >&2; exit 1; }
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
   --mode='u+rwX,go+rX,go-w' -cf - -C "$stage" "${payload##*/}" | \
-  gzip -n > "$dist/softline-$version-$target.tar.gz"
-echo "SDK archive: $dist/softline-$version-$target.tar.gz"
+  gzip -n > "$temporary"
+mv -fT -- "$temporary" "$archive"
+echo "SDK archive: $archive"

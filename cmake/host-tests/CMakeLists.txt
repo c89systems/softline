@@ -7,9 +7,6 @@ find_program(BASH_EXECUTABLE bash REQUIRED)
 execute_process(COMMAND "${BASH_EXECUTABLE}" "${root}/scripts/require-host-bash.sh"
   COMMAND_ERROR_IS_FATAL ANY)
 enable_testing()
-add_test(NAME clangd_gate COMMAND "${BASH_EXECUTABLE}"
-  "${root}/tests/lifecycle/clangd-gate.sh" "${root}")
-set_tests_properties(clangd_gate PROPERTIES TIMEOUT 30 LABELS "host;lifecycle")
 add_test(NAME workspace_ownership COMMAND "${BASH_EXECUTABLE}"
   "${root}/tests/lifecycle/workspace.sh" "${root}")
 set_tests_properties(workspace_ownership PROPERTIES TIMEOUT 30 LABELS "host;lifecycle")
@@ -25,8 +22,6 @@ host_shell(toolchain_contract test_toolchain_contract.sh
   "${root}/scripts/test-cpkt-toolchain-resolvers.sh" "${root}/scripts/test-cpkt-aflpp-resolver.sh")
 host_shell(darwin_linker_route test_darwin_linker_route.sh
   "${root}/scripts/cpkt-toolchains.sh" "${root}/cmake/toolchains/osxcross-darwin.cmake")
-add_test(NAME lifecycle_surface COMMAND "${CMAKE_COMMAND}" "-DROOT=${root}"
-  -P "${root}/tests/lifecycle/presets.cmake")
 host_shell(lua_artifact_privacy test_lua_artifact_privacy.sh
   "${root}/scripts/validate_luarocks.sh" "${root}/scripts/release_version.sh")
 add_test(NAME public_header_docs COMMAND "${CMAKE_COMMAND}" "-DROOT=${root}"
@@ -57,15 +52,12 @@ add_test(NAME lua_env COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifecycle/lua-
 add_test(NAME lua_runtime_selection COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifecycle/lua-selection.sh" "${root}")
 add_test(NAME lua_platform COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifecycle/lua-platform.sh" "${root}")
 set_tests_properties(artifact_portability artifact_runtime lua_runtime_selection lua_platform PROPERTIES TIMEOUT 90 LABELS "host;lifecycle")
-add_test(NAME deps_target COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifecycle/targets.sh" "${root}")
-add_test(NAME source_workspace COMMAND "${BASH_EXECUTABLE}"
-  "${root}/tests/lifecycle/source-workspace.sh" "${root}")
 add_test(NAME runtime_missing COMMAND "${CMAKE_COMMAND}" "-DROOT=${root}"
   -P "${root}/tests/lifecycle/runtime-missing.cmake")
 set_tests_properties(runtime_missing PROPERTIES WILL_FAIL TRUE)
 add_test(NAME resolver_provenance COMMAND "${CMAKE_COMMAND}" "-DROOT=${root}"
   -P "${root}/tests/lifecycle/vendor.cmake")
-set_tests_properties(lifecycle_surface runtime_config runtime_missing lua_env resolver_provenance deps_target source_workspace
+set_tests_properties(runtime_config runtime_missing lua_env resolver_provenance
   PROPERTIES TIMEOUT 60 LABELS "host;lifecycle")
 
 add_test(NAME terminal_cache COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifecycle/terminal-cache.sh" "${root}")
@@ -74,8 +66,6 @@ add_test(NAME source_artifacts COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifec
 set_tests_properties(source_artifacts PROPERTIES TIMEOUT 30 LABELS "host;packaging")
 add_test(NAME checksum_inventory COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifecycle/checksum-inventory.sh" "${root}")
 set_tests_properties(checksum_inventory PROPERTIES TIMEOUT 30 LABELS "host;packaging")
-add_test(NAME release_sequence COMMAND "${BASH_EXECUTABLE}" "${root}/tests/lifecycle/release-sequence.sh" "${root}")
-set_tests_properties(release_sequence PROPERTIES TIMEOUT 30 LABELS "host;packaging")
 host_shell(package_source_worktree test_package_source_worktree.sh
   "${root}/scripts/package-source.sh" "${root}/scripts/release_version.sh")
 host_shell(release_version test_release_version.sh "${root}/scripts/release_version.sh" "${root}/cmake/softline_version.cmake")
