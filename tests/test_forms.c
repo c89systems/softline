@@ -692,7 +692,8 @@ static int focus_from_watch(struct form_screen *screen, int commands) {
   int master = screen->master;
   CHECK(!expect_frame(screen, "\033[?2004h", NULL));
   CHECK(write(commands, "o", 1) == 1);
-  CHECK(!expect_frame(screen, "unsent", status_label));
+  CHECK(!expect_frame(screen, "unsent", NULL));
+  CHECK(!expect_row_tail_background(screen, status_label, 1));
   CHECK(write(commands, "c", 1) == 1);
   /* The watch can display a confirmation before any keyboard input. */
   CHECK(!expect_frame(screen, "[ Yes ]", "Conversion may change provider"));
