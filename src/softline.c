@@ -5071,7 +5071,9 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
         current_row = i;
         current_col = render->rows[render_row].cols;
       }
-      if (rc == 0 && !dialog && erase && sl_clear_prompt_tail(impl) != 0)
+      /* At the right margin an erase would include the last printed cell. */
+      if (rc == 0 && !dialog && erase && current_col < width &&
+          sl_clear_prompt_tail(impl) != 0)
         rc = -1;
     }
   }
@@ -5116,6 +5118,7 @@ static int sl_render_apply(sl_t *self, const char *prompt) {
   int fd;
   int rc;
   int resizing_width;
+  int columns;
   int width;
   impl = sl_impl(self);
   if (!impl)
@@ -5185,11 +5188,11 @@ retry:
     return rc;
   }
   impl->native_cursor_valid = 0;
-  width = sl_terminal_width(impl);
+  columns = sl_terminal_columns(impl);
+  width = sl_wrap_width(impl, columns);
   resizing_width = impl->rendered_rows > 0 && impl->rendered_width != width;
   if (impl->rendered_rows > 0 &&
       (resizing_width || impl->rendered_height != sl_terminal_height(impl))) {
-    int columns = sl_terminal_columns(impl);
     int height = sl_terminal_height(impl);
     int span, offset, column, editor_offset;
     /* Locate the old frame after terminal reflow. The new layout's row count
@@ -5229,12 +5232,14 @@ retry:
       if (rc == 0 && i < render.count && render.rows[i].len > 0 &&
           sl_write_all(fd, render.rows[i].text, render.rows[i].len) != 0)
         rc = -1;
-      if (rc == 0 && (!render.dialog || i >= render.count) &&
-          (impl->render_reset || i >= render.count ||
-           (resizing_width && i < render.count &&
-            render.rows[i].cols < width) ||
-           (i < old_rows && (impl->rendered_dialog ||
-                             impl->rendered_cols[i] > render.rows[i].cols))) &&
+      if (rc == 0 &&
+          (i >= render.count ||
+           (!render.dialog && render.rows[i].cols < columns &&
+            (impl->render_reset ||
+             (resizing_width && render.rows[i].cols < width) ||
+             (i < old_rows &&
+              (impl->rendered_dialog ||
+               impl->rendered_cols[i] > render.rows[i].cols))))) &&
           sl_clear_prompt_tail(impl) != 0)
         rc = -1;
     }
@@ -6882,6 +6887,11 @@ static int sl_pending_input_take(sl_impl_t *impl, char *ch) {
 
 /* Wait for input and application-owned descriptors together. Watch callbacks
  * are always dispatched on this readline owner's thread. */
+static int sl_form_focus_ready(const sl_impl_t *impl) {
+  return impl->form_focus_pending && !impl->form_paste &&
+         !impl->bracketed_paste && !sl_backend_reading_paste(impl);
+}
+
 static ssize_t sl_read_input_byte(sl_t *self, char *ch, int timeout_ms) {
   enum { SL_WATCH_DISPATCH_BUDGET = 8, SL_UI_TICK_CADENCE_MS = 100 };
   struct pollfd fds[SL_MAX_WATCHES + SL_IMAGE_PASTE_MAX_FDS + 1];
@@ -7003,6 +7013,8 @@ retry:
     if (poll_timeout_ms < 0 || delay < poll_timeout_ms)
       poll_timeout_ms = delay;
   }
+  if (timeout_ms < 0 && sl_form_focus_ready(impl))
+    poll_timeout_ms = 0;
   if (count == 1) {
     ssize_t input_ready;
     input_ready = sl_read_terminal_byte(impl, ch, poll_timeout_ms);
@@ -8267,7 +8279,7 @@ static void sl_commit_completion(sl_t *self) {
 }
 
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
-                               int replayed, unsigned long read_form_epoch) {
+                               int replayed) {
   sl_impl_t *impl = sl_impl(self);
   int result = SL_OK;
   if (*key == SL_KEY_NONE || replayed)
@@ -8329,10 +8341,7 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     unsigned long epoch = impl->form_epoch;
     if (*key >= 128 && *key < 256)
       (void)sl_read_utf8_input(self, (char)*key, bytes, &length);
-    /* A watch can focus a different form while this key is being read.
-     * A decision key from the old view cannot answer the new one. */
-    if (impl->form_epoch == epoch &&
-        (read_form_epoch == epoch || (*key != 'x' && *key != SL_KEY_ENTER)))
+    if (impl->form_epoch == epoch)
       result = sl_form_key(self, *key, bytes, length);
   } else
     return SL_OK;
@@ -8453,7 +8462,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_completion_match_t completion;
     sl_key_action_t action;
-    unsigned long read_form_epoch;
     sl_backend_pump(self);
     sl_edit_end(&impl->edit);
     if (!queue_dispatch)
@@ -8470,7 +8478,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
-    read_form_epoch = impl->form_epoch;
     if (!impl->form_paste && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done))
       replayed = 1;
@@ -8479,9 +8486,15 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       key = sl_read_paste_input(self, paste_bytes, &paste_len);
     else
       key = sl_read_key(self);
+    /* A host can request focus while reading a key. Finish processing the
+     * available input, including a bracketed paste, in the old view. */
+    if (key == SL_KEY_NONE && errno == 0 && !impl->request_submit &&
+        !impl->request_cancel && !impl->request_suspend &&
+        sl_form_focus_ready(impl))
+      sl_form_apply_pending_focus(self);
     review_key = key != SL_KEY_NONE;
-    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
-                            read_form_epoch) != SL_OK) {
+    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed) !=
+        SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
       failed = 1;
       break;

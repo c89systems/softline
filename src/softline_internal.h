@@ -135,7 +135,7 @@ typedef struct sl_history_search {
 } sl_history_search_t;
 
 typedef struct sl_impl {
-  sl_form_live_t *forms, *form;
+  sl_form_live_t *forms, *form, *form_focus_pending;
   unsigned long form_epoch;
   int64_t form_preview_deadline;
   int form_paste;

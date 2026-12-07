@@ -526,6 +526,10 @@ struct focus_host {
   int responses;
 };
 
+static const char status_label[] = "Ready for the next prompt";
+static const char full_status_label[] =
+    "123456789012345678901234567890123456789012345678901234567890FullWidthZ";
+
 static int focus_response(void *context, const sl_form_result_t *result) {
   struct focus_host *host = context;
   switch (host->responses++) {
@@ -574,10 +578,17 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
     return host->provider->focus(host->provider);
   case 'f':
     CHECK(host->responses == 1);
+    CHECK(sl_set_status_element(editor, 0, full_status_label) == SL_OK);
     return host->settings->focus(host->settings);
-  case 'q':
+  case 'q': {
+    static const char in_flight[] = "z\033[200~PASTE\033[201~";
     CHECK(host->responses == 2);
-    return sl_form_focus(host->question);
+    CHECK(sl_set_status_element(editor, 0, status_label) == SL_OK);
+    CHECK(sl_form_focus(host->question) == SL_OK);
+    CHECK(write(host->master, in_flight, sizeof(in_flight) - 1) ==
+          (ssize_t)(sizeof(in_flight) - 1));
+    return SL_OK;
+  }
   case 'n':
     CHECK(host->responses == 3);
     CHECK(sl_form_open(editor, &provider, focus_response, NULL, host,
@@ -591,8 +602,6 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
     return SL_ERROR_INVALID;
   }
 }
-
-static const char status_label[] = "Ready for the next prompt";
 
 static int read_focused_forms(int master, int slave, int commands,
                               int live_output) {
@@ -614,7 +623,7 @@ static int read_focused_forms(int master, int slave, int commands,
   CHECK(sl_watch_add(editor, commands, SL_WATCH_READ, focus_watch, &host,
                      &watch) == SL_OK);
   line = sl_readline(editor, "> ");
-  CHECK(line && !strcmp(line, "unXsent") && host.responses == 4);
+  CHECK(line && !strcmp(line, "unzPASTExXsent") && host.responses == 4);
   sl_free_string(editor, line);
   if (live_output)
     CHECK(sl_output_stream_end(editor) == SL_OK);
@@ -702,20 +711,21 @@ static int focus_from_watch(struct form_screen *screen, int commands) {
   CHECK(write(commands, "f", 1) == 1);
   CHECK(!expect_frame(screen, "Choose the verification settings.", NULL));
   CHECK(write(master, "\025edge\r\rx", 8) == 8);
-  CHECK(!expect_frame(screen, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unsent", full_status_label));
+  CHECK(!expect_row_tail_background(screen, full_status_label, 1));
   CHECK(write(commands, "q", 1) == 1);
   CHECK(!expect_frame(screen, "tunk", "Use `trunk` if ready."));
   CHECK(write(master, "r\r", 2) == 2);
-  CHECK(!expect_frame(screen, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unzPASTEsent", NULL));
   CHECK(write(commands, "n", 1) == 1);
   CHECK(!expect_frame(screen, "[ Yes ]", "\033[1m[ No ]"));
   CHECK(write(master, "\033", 1) == 1);
-  CHECK(!expect_frame(screen, "unsent", status_label));
+  CHECK(!expect_frame(screen, "unzPASTExsent", status_label));
   CHECK(!expect_row_tail_background(screen, status_label, 1));
   CHECK(write(master, "\033a", 2) == 2);
   CHECK(!expect_frame(screen, "[ Yes ]", "\033[1m[ No ]"));
   CHECK(write(master, "x", 1) == 1);
-  CHECK(!expect_frame(screen, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unzPASTExsent", NULL));
   CHECK(write(master, "X\r", 2) == 2);
   return 0;
 }

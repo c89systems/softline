@@ -72,6 +72,17 @@ void sl_form_cycle(sl_t *editor) {
   sl_form_set_active(impl, impl->form ? impl->form->next : impl->forms);
 }
 
+void sl_form_apply_pending_focus(sl_t *editor) {
+  sl_impl_t *impl = editor->impl;
+  sl_form_live_t *form = impl->form_focus_pending;
+  impl->form_focus_pending = NULL;
+  if (!form || impl->form == form)
+    return;
+  impl->prompt_queue.approval_focused = 0;
+  impl->prompt_queue.approval_review = 0;
+  sl_form_set_active(impl, form);
+}
+
 int sl_form_focus(sl_form_t *self) {
   sl_form_live_t *form = self ? self->impl : NULL;
   sl_impl_t *impl;
@@ -80,13 +91,11 @@ int sl_form_focus(sl_form_t *self) {
   if (!form->editor)
     return SL_ERROR_NOT_READY;
   impl = form->editor->impl;
-  if (impl->form == form)
-    return SL_OK;
-  if (impl->form_paste || (impl->form && impl->form->callback_active))
+  if (impl->form != form && impl->form && impl->form->callback_active)
     return SL_ERROR_NOT_READY;
-  impl->prompt_queue.approval_focused = 0;
-  impl->prompt_queue.approval_review = 0;
-  sl_form_set_active(impl, form);
+  impl->form_focus_pending = form;
+  if (!impl->active_readline || impl->form == form)
+    sl_form_apply_pending_focus(form->editor);
   return SL_OK;
 }
 
@@ -501,6 +510,8 @@ void sl_form_detach(sl_form_live_t *form) {
     *slot = form->next;
     if (editor->form == form)
       sl_form_set_active(editor, NULL);
+    if (editor->form_focus_pending == form)
+      editor->form_focus_pending = NULL;
     form->next = NULL;
     form->editor = NULL;
   }
