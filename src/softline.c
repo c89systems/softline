@@ -38,6 +38,7 @@ typedef struct sl_render {
   sl_row_t *rows;
   int cap;
   int count;
+  int dialog;
   int cursor_row;
   int cursor_col;
   int editor_first;
@@ -2698,6 +2699,7 @@ static void sl_render_store_clear(sl_impl_t *impl) {
   impl->rendered_cols = NULL;
   impl->rendered_cap = 0;
   impl->rendered_rows = 0;
+  impl->rendered_dialog = 0;
   impl->prompt_queue.display_visible = 0;
   impl->rendered_editor_first = 0;
   impl->rendered_cursor_row = 0;
@@ -2766,6 +2768,7 @@ static int sl_render_store_update(sl_impl_t *impl, sl_render_t *render,
     impl->rendered_cols[i] = 0;
   }
   impl->rendered_rows = row_count;
+  impl->rendered_dialog = render->dialog;
   impl->rendered_editor_first = render->editor_first - first_row;
   if (impl->rendered_editor_first < 0)
     impl->rendered_editor_first = 0;
@@ -2937,7 +2940,7 @@ static int sl_render_store_reflow(sl_impl_t *impl, int width, int height,
 
 static int sl_row_equal(sl_impl_t *impl, sl_render_t *render, int row,
                         int render_row) {
-  if (impl->render_reset)
+  if (impl->render_reset || impl->rendered_dialog != render->dialog)
     return 0;
   if (row >= impl->rendered_rows || render_row >= render->count)
     return 0;
@@ -4367,7 +4370,8 @@ static int sl_render_layout(sl_t *self, const char *prompt,
   if (width < 1)
     width = 1;
   render->width = width;
-  if (impl->form || sl_queue_reviewing(impl)) {
+  render->dialog = impl->form || sl_queue_reviewing(impl);
+  if (render->dialog) {
     if (sl_render_dialog(impl, render) != 0)
       return -1;
   } else if (sl_render_append_queue_panel(self, render, width) != 0 ||
@@ -4637,7 +4641,7 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
   char input_style[32];
   char dialog_input[48], question_prompt[48];
   const char *prompt_style = sl_prompt_theme_style(impl->prompt_theme);
-  int modal = impl->form || sl_queue_reviewing(impl);
+  int modal = render->dialog;
   const char *background = modal ? sl_dialog_background : "";
   int buttons =
       (impl->form && !sl_form_editing(impl->form)) || sl_queue_reviewing(impl);
@@ -4897,7 +4901,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     return -1;
   if (sl_prompt_input_style(impl, input_style, sizeof(input_style)) != 0)
     return -1;
-  dialog = impl->form || sl_queue_reviewing(impl);
+  dialog = render->dialog;
   input_styled = input_style[0] != '\0' || dialog;
   if (ioctl(impl->output_fd, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 &&
       size.ws_row > 0) {
@@ -5026,13 +5030,14 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     old_row = top + i - old_top;
     if (old_row < 0 || old_row >= old_rows ||
         !sl_row_equal(impl, render, old_row, render_row)) {
+      /* Dialogs paint the blank tail beyond the stored text width. */
+      int erase = impl->render_reset || old_row < 0 || old_row >= old_rows ||
+                  (impl->rendered_dialog && !dialog) ||
+                  impl->rendered_cols[old_row] > render->rows[render_row].cols;
       patch_row = 0;
       prefix_len = 0;
       prefix_col = 0;
-      if (!impl->render_reset && !input_styled && old_row >= 0 &&
-          old_row < old_rows &&
-          impl->rendered_cols[old_row] <= render->rows[render_row].cols &&
-          render_row >= render->editor_first) {
+      if (!erase && !input_styled && render_row >= render->editor_first) {
         prefix_len = sl_row_shared_prefix(
             impl->rendered_lines[old_row], impl->rendered_lens[old_row],
             render->rows[render_row].text, render->rows[render_row].len);
@@ -5045,10 +5050,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
       if (!patch_row) {
         if (sl_write_frame_cursor(impl, height, top + i, 0) != 0)
           rc = -1;
-        if (rc == 0 &&
-            (impl->render_reset || old_row < 0 || old_row >= old_rows ||
-             impl->rendered_cols[old_row] > render->rows[render_row].cols) &&
-            sl_clear_prompt_row(impl) != 0)
+        if (rc == 0 && erase && sl_clear_prompt_row(impl) != 0)
           rc = -1;
         if (rc == 0 && render->rows[render_row].len > 0 &&
             sl_write_all(impl->output_fd, render->rows[render_row].text,
@@ -5069,10 +5071,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
         current_row = i;
         current_col = render->rows[render_row].cols;
       }
-      if (rc == 0 && !dialog &&
-          (impl->render_reset || old_row < 0 || old_row >= old_rows ||
-           impl->rendered_cols[old_row] > render->rows[render_row].cols) &&
-          sl_clear_prompt_tail(impl) != 0)
+      if (rc == 0 && !dialog && erase && sl_clear_prompt_tail(impl) != 0)
         rc = -1;
     }
   }
@@ -5230,13 +5229,13 @@ retry:
       if (rc == 0 && i < render.count && render.rows[i].len > 0 &&
           sl_write_all(fd, render.rows[i].text, render.rows[i].len) != 0)
         rc = -1;
-      if (rc == 0 &&
-          (!(impl->form || sl_queue_reviewing(impl)) || i >= render.count) &&
+      if (rc == 0 && (!render.dialog || i >= render.count) &&
           (impl->render_reset || i >= render.count ||
            (resizing_width && i < render.count &&
             render.rows[i].cols < width) ||
-           (i < old_rows && impl->rendered_cols[i] > render.rows[i].cols)) &&
-          sl_wstr(fd, "\033[0K") != 0)
+           (i < old_rows && (impl->rendered_dialog ||
+                             impl->rendered_cols[i] > render.rows[i].cols))) &&
+          sl_clear_prompt_tail(impl) != 0)
         rc = -1;
     }
     if (rc == 0 && i + 1 < max_rows) {

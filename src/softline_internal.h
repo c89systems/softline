@@ -224,6 +224,7 @@ typedef struct sl_impl {
   int bracketed_paste;
   int cursor_hidden;
   int rendered_rows;
+  int rendered_dialog;
   int rendered_editor_first;
   int rendered_top_row;
   int rendered_cursor_row;

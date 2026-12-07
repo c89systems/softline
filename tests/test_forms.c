@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vterm.h>
 
 #define CHECK(c)                                                               \
   do {                                                                         \
@@ -591,7 +592,10 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
   }
 }
 
-static int read_focused_forms(int master, int slave, int commands) {
+static const char status_label[] = "Ready for the next prompt";
+
+static int read_focused_forms(int master, int slave, int commands,
+                              int live_output) {
   sl_config_t config;
   sl_t *editor;
   sl_watch_id_t watch;
@@ -602,12 +606,18 @@ static int read_focused_forms(int master, int slave, int commands) {
   config.input_fd = config.output_fd = slave;
   editor = sl_create_with_config(&config);
   CHECK(editor);
+  CHECK(sl_set_statusline(editor, 1, 0) == SL_OK);
+  CHECK(sl_set_status_element(editor, 0, status_label) == SL_OK);
+  if (live_output)
+    CHECK(sl_output_stream_begin(editor) == SL_OK);
   CHECK(sl_form_focus(NULL) == SL_ERROR_INVALID);
   CHECK(sl_watch_add(editor, commands, SL_WATCH_READ, focus_watch, &host,
                      &watch) == SL_OK);
   line = sl_readline(editor, "> ");
   CHECK(line && !strcmp(line, "unXsent") && host.responses == 4);
   sl_free_string(editor, line);
+  if (live_output)
+    CHECK(sl_output_stream_end(editor) == SL_OK);
   sl_destroy(editor);
   sl_form_close(host.settings);
   sl_form_close(host.provider);
@@ -616,16 +626,23 @@ static int read_focused_forms(int master, int slave, int commands) {
   return 0;
 }
 
-static int expect_frame(int master, const char *last, const char *also) {
+struct form_screen {
+  int master;
+  VTerm *terminal;
+};
+
+static int expect_frame(struct form_screen *screen, const char *last,
+                        const char *also) {
   char output[8192];
   struct pollfd fd = {0};
   size_t used = 0;
-  fd.fd = master;
+  fd.fd = screen->master;
   fd.events = POLLIN;
   while (used < sizeof(output) - 1 && poll(&fd, 1, 1500) == 1) {
-    ssize_t n = read(master, output + used, sizeof(output) - used - 1);
+    ssize_t n = read(screen->master, output + used, sizeof(output) - used - 1);
     if (n <= 0)
       break;
+    vterm_input_write(screen->terminal, output + used, (size_t)n);
     used += (size_t)n;
     output[used] = '\0';
     if (strstr(output, last)) {
@@ -637,45 +654,75 @@ static int expect_frame(int master, const char *last, const char *also) {
   return 1;
 }
 
-static int focus_from_watch(int master, int commands) {
-  CHECK(!expect_frame(master, "\033[?2004h", NULL));
+static int expect_row_tail_background(struct form_screen *screen,
+                                      const char *label, int is_default) {
+  VTermScreen *cells = vterm_obtain_screen(screen->terminal);
+  int rows, cols, row;
+  vterm_get_size(screen->terminal, &rows, &cols);
+  for (row = 0; row < rows; ++row) {
+    char text[512];
+    VTermRect rect = {row, row + 1, 0, cols};
+    size_t used = vterm_screen_get_text(cells, text, sizeof(text) - 1, rect);
+    text[used] = '\0';
+    if (strstr(text, label)) {
+      VTermScreenCell cell;
+      VTermPos tail = {row, cols - 1};
+      CHECK(vterm_screen_get_cell(cells, tail, &cell));
+      if (VTERM_COLOR_IS_DEFAULT_BG(&cell.bg) != is_default) {
+        fprintf(stderr, "unexpected background after %s\n", label);
+        return 1;
+      }
+      return 0;
+    }
+  }
+  fprintf(stderr, "missing terminal row containing %s\n", label);
+  return 1;
+}
+
+static int focus_from_watch(struct form_screen *screen, int commands) {
+  int master = screen->master;
+  CHECK(!expect_frame(screen, "\033[?2004h", NULL));
   CHECK(write(commands, "o", 1) == 1);
-  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unsent", status_label));
   CHECK(write(commands, "c", 1) == 1);
   /* The watch can display a confirmation before any keyboard input. */
-  CHECK(!expect_frame(master, "[ Yes ]", "Conversion may change provider"));
+  CHECK(!expect_frame(screen, "[ Yes ]", "Conversion may change provider"));
+  CHECK(!expect_row_tail_background(screen, "Convert the saved session?", 0));
   CHECK(write(master, "l", 1) == 1);
-  CHECK(!expect_frame(master, "\033[1m[ Yes ]", NULL));
+  CHECK(!expect_frame(screen, "\033[1m[ Yes ]", NULL));
   CHECK(write(master, "\033a", 2) == 2);
-  CHECK(!expect_frame(master, "Use `trunk` if ready.", NULL));
+  CHECK(!expect_frame(screen, "Use `trunk` if ready.", NULL));
   CHECK(write(master, "\025tunk\001\006\033a", 9) == 9);
-  CHECK(!expect_frame(master, "Choose the verification settings.", NULL));
+  CHECK(!expect_frame(screen, "Choose the verification settings.", NULL));
   CHECK(write(commands, "c", 1) == 1);
-  CHECK(!expect_frame(master, "\033[1m[ Yes ]", NULL));
+  CHECK(!expect_frame(screen, "\033[1m[ Yes ]", NULL));
   CHECK(write(master, "x", 1) == 1);
-  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unsent", status_label));
+  CHECK(!expect_row_tail_background(screen, status_label, 1));
   CHECK(write(commands, "f", 1) == 1);
-  CHECK(!expect_frame(master, "Choose the verification settings.", NULL));
+  CHECK(!expect_frame(screen, "Choose the verification settings.", NULL));
   CHECK(write(master, "\025edge\r\rx", 8) == 8);
-  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unsent", NULL));
   CHECK(write(commands, "q", 1) == 1);
-  CHECK(!expect_frame(master, "tunk", "Use `trunk` if ready."));
+  CHECK(!expect_frame(screen, "tunk", "Use `trunk` if ready."));
   CHECK(write(master, "r\r", 2) == 2);
-  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unsent", NULL));
   CHECK(write(commands, "n", 1) == 1);
-  CHECK(!expect_frame(master, "[ Yes ]", "\033[1m[ No ]"));
+  CHECK(!expect_frame(screen, "[ Yes ]", "\033[1m[ No ]"));
   CHECK(write(master, "\033", 1) == 1);
-  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unsent", status_label));
+  CHECK(!expect_row_tail_background(screen, status_label, 1));
   CHECK(write(master, "\033a", 2) == 2);
-  CHECK(!expect_frame(master, "[ Yes ]", "\033[1m[ No ]"));
+  CHECK(!expect_frame(screen, "[ Yes ]", "\033[1m[ No ]"));
   CHECK(write(master, "x", 1) == 1);
-  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(!expect_frame(screen, "unsent", NULL));
   CHECK(write(master, "X\r", 2) == 2);
   return 0;
 }
 
-static int host_form_focus(void) {
+static int host_form_focus(int live_output) {
   int master, slave, commands[2], failed, status;
+  struct form_screen screen;
   struct winsize size = {18, 72, 0, 0};
   pid_t process;
   CHECK(!openpty(&master, &slave, NULL, NULL, &size));
@@ -684,11 +731,17 @@ static int host_form_focus(void) {
   CHECK(process >= 0);
   if (!process) {
     close(commands[1]);
-    _exit(read_focused_forms(master, slave, commands[0]));
+    _exit(read_focused_forms(master, slave, commands[0], live_output));
   }
   close(slave);
   close(commands[0]);
-  failed = focus_from_watch(master, commands[1]);
+  screen.master = master;
+  screen.terminal = vterm_new(size.ws_row, size.ws_col);
+  CHECK(screen.terminal);
+  vterm_set_utf8(screen.terminal, 1);
+  vterm_screen_reset(vterm_obtain_screen(screen.terminal), 1);
+  failed = focus_from_watch(&screen, commands[1]);
+  vterm_free(screen.terminal);
   if (failed) {
     close(commands[1]);
     close(master);
@@ -703,5 +756,6 @@ static int host_form_focus(void) {
 }
 
 int main(void) {
-  return web_forms() || native_forms(0) || native_forms(1) || host_form_focus();
+  return web_forms() || native_forms(0) || native_forms(1) ||
+         host_form_focus(1) || host_form_focus(0);
 }
