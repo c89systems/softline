@@ -235,7 +235,8 @@ use ABI 5, one increment from released v0.17.0. Terminal handoff, transcripts,
 and tracked browser simulation extend the receivers in ABI 6, one increment
 from released v0.20.0. Queue promotion extends the editor receiver in ABI 7,
 one increment from released v0.22.0. Host-controlled focus extends the form
-receiver in ABI 8, one increment from released v0.23.0. See the
+receiver and the startup banner extends `sl_config_t` in ABI 8, one increment
+from released v0.23.0. See the
 [README](../README.md#build-and-test) for the current SONAME and consumer
 requirements.
 

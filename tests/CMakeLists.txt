@@ -647,6 +647,11 @@ endif()
 
 add_test(NAME softline_unit COMMAND test_softline)
 set_tests_properties(softline_unit PROPERTIES LABELS "unit" TIMEOUT 30)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME softline_startup_banner COMMAND test_softline startup-banner)
+  set_tests_properties(softline_startup_banner PROPERTIES
+    LABELS "integration;terminal;streaming" TIMEOUT 10)
+endif()
 
 # RLIMIT_AS cannot bound ASan's reserved virtual address space.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND

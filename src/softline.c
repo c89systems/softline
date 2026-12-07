@@ -5914,7 +5914,7 @@ static void sl_output_discard_backlog(sl_impl_t *impl) {
   impl->output_backlog = NULL;
 }
 
-static int sl_output_stream_begin_method(sl_t *self) {
+static int sl_output_stream_begin_impl(sl_t *self) {
   sl_impl_t *impl;
   sl_surface_t *previous_surface;
   impl = sl_impl(self);
@@ -6686,13 +6686,48 @@ static int sl_output_stream_end_for_handoff_method(sl_t *self) {
   return result;
 }
 
+static int sl_output_stream_begin_method(sl_t *self) {
+  sl_impl_t *impl = sl_impl(self);
+  const char *banner;
+  int result = sl_output_stream_begin_impl(self);
+
+  if (result != SL_OK || !impl->startup_banner || !isatty(impl->input_fd) ||
+      !isatty(impl->output_fd))
+    return result;
+  banner = impl->startup_banner;
+  impl->startup_banner = NULL;
+  if (!*banner)
+    return SL_OK;
+
+  result = sl_output_stream_write_method(self, banner, strlen(banner));
+  if (result == SL_OK && impl->output_pending_len) {
+    sl_set_error(self, "startup banner ends in an incomplete output sequence");
+    result = SL_ERROR_INVALID;
+  }
+  if (result == SL_OK && !impl->output_trailing_newlines) {
+    const char *line_break = sl_output_line_break(impl->output_fd);
+    result =
+        sl_output_stream_write_method(self, line_break, strlen(line_break));
+  }
+  if (result != SL_OK) {
+    char error[SL_ERROR_LEN];
+    memcpy(error, impl->error, sizeof(error));
+    impl->output_pending_len = 0;
+    sl_surface_reset_native_validation(sl_output_validator(impl));
+    if (sl_output_stream_end_method(self) != SL_OK)
+      sl_terminal_abandon(self);
+    sl_set_error(self, error);
+  }
+  return result;
+}
+
 static int sl_print_above_backlog(sl_t *self, sl_stream_callback_t callback,
                                   void *userdata) {
   sl_impl_t *impl = sl_impl(self);
   int result, ended;
   if (!callback)
     return SL_ERROR_INVALID;
-  result = sl_output_stream_begin_method(self);
+  result = sl_output_stream_begin_impl(self);
   if (result != SL_OK)
     return result;
   for (;;) {
@@ -6738,7 +6773,7 @@ int sl_output_replay_transcript(sl_t *self) {
   sl_surface_reset_native_validation(impl->output_surface);
   if (!sl_surface_is_native(impl->output_surface) && (display || active)) {
     impl->output_stream_active = 0;
-    result = sl_output_stream_begin_method(self);
+    result = sl_output_stream_begin_impl(self);
   }
   if (result == SL_OK && display)
     result = sl_prepare_native_output(self);
@@ -10859,6 +10894,7 @@ void sl_config_init(sl_config_t *config) {
   config->queue_backend_context = NULL;
   config->osc8_mode = SL_OSC8_OFF;
   config->disable_prompt_trim = 0;
+  config->startup_banner = NULL;
 }
 
 static sl_t *sl_create_with_config_impl(const sl_config_t *config) {
@@ -11019,6 +11055,7 @@ static sl_t *sl_create_with_config_impl(const sl_config_t *config) {
   self->queue_backend_recover = sl_queue_backend_recover_impl;
   impl->input_fd = config->input_fd >= 0 ? config->input_fd : STDIN_FILENO;
   impl->output_fd = config->output_fd >= 0 ? config->output_fd : STDOUT_FILENO;
+  impl->startup_banner = config->startup_banner;
   (void)sl_set_osc8_mode_method(self, config->osc8_mode);
   impl->screen_width = config->screen_width;
   impl->line_max_len = config->line_max_len;

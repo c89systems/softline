@@ -109,6 +109,7 @@ int main(void) {
   cfg.input_fd = input_pipe[0];
   cfg.output_fd = output_pipe[1];
   cfg.prompt_queue = 1;
+  cfg.startup_banner = "Welcome to the TUI";
   sl = sl_create_with_config(&cfg);
   if (!sl)
     return 4;

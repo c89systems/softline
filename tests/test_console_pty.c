@@ -136,10 +136,12 @@ cleanup:
 }
 static int live(void) {
   struct editor e;
+  const char *banner;
   int failed = 0, clear;
   for (clear = 0; clear < 2; ++clear) {
     REQUIRE(start(&e, "tests/lua_live_output.lua", clear ? "clear" : "keep",
                   NULL) == 0);
+    REQUIRE(wait_for(&e, "Lua startup banner", 0) == 0);
     REQUIRE(wait_for(&e, "first", 0) == 0);
     REQUIRE(!contains(&e, "second", 0));
     REQUIRE(send_bytes(&e, "draft") == 0);
@@ -147,6 +149,8 @@ static int live(void) {
     REQUIRE(send_bytes(&e, "\r") == 0);
     REQUIRE(wait_for(&e, "RESULT:draft", 0) == 0);
     REQUIRE(finish(&e) == 0);
+    banner = strstr(e.bytes, "Lua startup banner");
+    REQUIRE(banner && strstr(banner + 1, "Lua startup banner") == NULL);
     close_editor(&e);
   }
 cleanup:
