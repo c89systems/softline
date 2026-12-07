@@ -112,6 +112,25 @@ and [remote queue settings](docs/queue-backends.md#two-terminal-demo).
 
 ## Terminal-native chat
 
+Set `config.startup_banner` before calling `sl_create_with_config()` to show a
+banner when the first TUI output stream opens. The editor borrows the
+NUL-terminated string until that open or until the editor is destroyed. It
+adds a line break if needed so replay or chat can start on the next line.
+
+```c
+sl_config_t config;
+sl_t *sl;
+
+sl_config_init(&config);
+config.startup_banner = "Welcome to Softline";
+sl = sl_create_with_config(&config);
+if (sl && sl_output_stream_begin(sl) == SL_OK) {
+    /* Feed replay and live output here. */
+    sl_output_stream_end(sl);
+}
+sl_destroy(sl);
+```
+
 Use a persistent output session to stream above a bottom-anchored prompt.
 The renderer owns formatting and the terminal owns scrollback. Softline
 tracks the output position, anchors the prompt at the bottom and updates its
@@ -306,9 +325,9 @@ of representative implementation files and installed headers.
 for installed C declarations. Lua usage and callback contracts are documented in
 [lua/README.md](lua/README.md) and the facade's source comments.
 
-Shared builds use `SOFTLINE_ABI_VERSION=7` for SONAME/SOVERSION. Queue promotion
-extends the public editor receiver. Rebuild C and Lua consumers against the matching
-header and library. ABI 7 advances from released v0.22.0's ABI 6,
+Shared builds use `SOFTLINE_ABI_VERSION=8` for SONAME/SOVERSION. The startup
+banner extends `sl_config_t`. Rebuild C and Lua consumers against the matching
+header and library. ABI 8 advances from released v0.23.0's ABI 7,
 independently of the project release version.
 The ABI is fixed by the source, not a CMake option. Reconfiguring an existing
 build discards any obsolete cached ABI value before generating library names

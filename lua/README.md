@@ -31,6 +31,8 @@ fields are:
 - `output_fd`
 - `screen_width`
 - `live_scroll_region`
+- `startup_banner` (optional string emitted on the first TUI output stream
+  open, with a final line break added when needed)
 - `disable_image_paste` (default `false`; disables built-in Ctrl-V image capture)
 - `disable_prompt_trim` (default `false`; preserves whitespace at either end of a submitted prompt when `true`)
 - `image_paste_path_template` (default `nil`; XDG cache path)

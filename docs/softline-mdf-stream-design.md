@@ -234,7 +234,8 @@ released v0.15.1's ABI 3 to ABI 4. Image handover and later receiver extensions
 use ABI 5, one increment from released v0.17.0. Terminal handoff, transcripts,
 and tracked browser simulation extend the receivers in ABI 6, one increment
 from released v0.20.0. Queue promotion extends the editor receiver in ABI 7,
-one increment from released v0.22.0. See the [README](../README.md#build-and-test) for the
+one increment from released v0.22.0. The startup banner extends `sl_config_t`
+in ABI 8, one increment from released v0.23.0. See the [README](../README.md#build-and-test) for the
 current SONAME and consumer requirements.
 
 ### Review exception: active-prompt right-edge continuation

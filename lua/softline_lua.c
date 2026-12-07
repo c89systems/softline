@@ -484,7 +484,8 @@ static const char *const softline_lua_config_fields[] = {
     "line_max_len",
     "queue_backend",
     "queue_backend_context",
-    "osc8_mode"};
+    "osc8_mode",
+    "startup_banner"};
 
 static int softline_lua_image_option(lua_State *L) {
   lua_Integer value = lua_isnil(L, -1) ? 0 : luaL_checkinteger(L, -1);
@@ -495,7 +496,7 @@ static int softline_lua_image_option(lua_State *L) {
 }
 
 static void softline_lua_config(lua_State *L, int index, sl_config_t *config,
-                                int *rooted_template, int *backend,
+                                int *banner, int *backend,
                                 int *backend_context) {
   const char *idle_marker;
   size_t idle_marker_len;
@@ -574,7 +575,6 @@ static void softline_lua_config(lua_State *L, int index, sl_config_t *config,
       luaL_error(L, "image_paste_path_template cannot contain NUL bytes");
     /* Keep the Lua string on the stack until sl_create_with_config copies it.
      * Later configuration lookups may invoke __index and collect garbage. */
-    *rooted_template = 1;
   } else
     lua_pop(L, 1);
   lua_getfield(L, index, "clear_prompt_on_exit");
@@ -659,6 +659,16 @@ static void softline_lua_config(lua_State *L, int index, sl_config_t *config,
     *backend_context = lua_gettop(L);
   else
     lua_pop(L, 1);
+  lua_getfield(L, index, "startup_banner");
+  if (!lua_isnil(L, -1)) {
+    size_t length;
+    luaL_checktype(L, -1, LUA_TSTRING);
+    config->startup_banner = lua_tolstring(L, -1, &length);
+    luaL_argcheck(L, strlen(config->startup_banner) == length, index,
+                  "startup_banner cannot contain NUL bytes");
+    *banner = lua_gettop(L);
+  } else
+    lua_pop(L, 1);
 }
 
 /* Lua softline.new([config]) creates an independent editor. It raises a Lua
@@ -666,11 +676,10 @@ static void softline_lua_config(lua_State *L, int index, sl_config_t *config,
 static int softline_lua_new(lua_State *L) {
   sl_config_t config;
   softline_lua_handle_t *handle;
-  int i, rooted_template = 0, backend = 0, backend_context = 0;
+  int i, banner = 0, backend = 0, backend_context = 0;
   sl_config_init(&config);
-  softline_lua_config(L, 1, &config, &rooted_template, &backend,
-                      &backend_context);
-  handle = (softline_lua_handle_t *)lua_newuserdatauv(L, sizeof(*handle), 7);
+  softline_lua_config(L, 1, &config, &banner, &backend, &backend_context);
+  handle = (softline_lua_handle_t *)lua_newuserdatauv(L, sizeof(*handle), 8);
   memset(handle, 0, sizeof(*handle));
   handle->L = L;
   handle->history_callback_active = 0;
@@ -694,6 +703,11 @@ static int softline_lua_new(lua_State *L) {
   softline_lua_clear_watch_error(handle);
   luaL_getmetatable(L, SOFTLINE_LUA_HANDLE);
   lua_setmetatable(L, -2);
+  if (banner) {
+    /* The native editor borrows the existing Lua string. */
+    lua_pushvalue(L, banner);
+    lua_setiuservalue(L, -2, 8);
+  }
   backend_config(L, handle, &config, backend, backend_context);
   if (lua_istable(L, 1)) {
     int receiver = lua_gettop(L);
@@ -773,6 +787,8 @@ static int softline_lua_gc(lua_State *L) {
   lua_setiuservalue(L, 1, 3);
   lua_pushnil(L);
   lua_setiuservalue(L, 1, 7);
+  lua_pushnil(L);
+  lua_setiuservalue(L, 1, 8);
   return 0;
 }
 
@@ -2448,10 +2464,9 @@ static int softline_lua_print_above(lua_State *L) {
 }
 
 /* Lua editor:output_stream_begin(): open one renderer-agnostic session.
- * Reopening a closed native session probes the cursor again. A nonzero column
- * restarts quote separation for an unfinished externally written line;
- * otherwise known spacing remains. An editor retains its continuation state.
- * The transcript starts at the original cursor; the prompt starts at the
+ * The first TTY stream emits the configured startup banner. Reopening retains
+ * a known append point; a newly acquired terminal starts on a fresh bottom
+ * row. The prompt starts at the
  * bottom and follows native resize. Its actual position sets the output margin.
  * A clipped unfinished line resumes at the first visible output row without
  * replay. Rapid tmux resizes can outrun PTY size notifications while output
