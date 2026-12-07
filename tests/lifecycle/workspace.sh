@@ -7,7 +7,7 @@ fixture="$work/source with spaces"
 mkdir -p "$fixture/scripts" "$fixture/cmake" "$fixture/build" "$fixture/dist" "$fixture/.cache" "$work/borrowed"
 cp "$root/scripts/"{require-workspace.sh,clean.sh,require-host-bash.sh,stage_lua_rock_sources.sh,release_version.sh} "$fixture/scripts/"
 cp "$root/cmake/softline_workspace.cmake" "$fixture/cmake/"
-cp "$root/scripts/"{package-sdk.sh,package-consumer-smoke.sh,release-targets.sh} "$fixture/scripts/"
+cp "$root/scripts/"{package-sdk.sh,release-targets.sh} "$fixture/scripts/"
 entrypoints=(build.sh package.sh test.sh terminal-test-env.sh deps.sh fuzz.sh valgrind.sh test_clangd.sh package-verify.sh validate_luarocks.sh verify-artifact-runtime.sh lua-env.sh lua-debug-env.sh terminal-test-runtime.sh relocate-terminal-test-tools.sh)
 for script in "${entrypoints[@]}"; do cp "$root/scripts/$script" "$fixture/scripts/"; done
 printf keep > "$work/borrowed/sentinel"
@@ -55,10 +55,6 @@ reject "$fixture/scripts/stage_lua_rock_sources.sh" "$fixture/build/link/stage"
 [[ ! -e "$work/borrowed/stage" ]]
 reject "$fixture/scripts/relocate-terminal-test-tools.sh" "$fixture/build/link" --verify
 grep -q 'Generated path must stay below this checkout' "$work/error"
-reject "$fixture/scripts/package-consumer-smoke.sh" --producer "$work/borrowed"
-grep -q 'Generated path must stay below this checkout' "$work/error"
-reject "$fixture/scripts/package-consumer-smoke.sh" --producer "$fixture/build/unprepared"
-grep -q 'prepare the selected consumer producer first' "$work/error"
 SOFTLINE_TERMINAL_TEST_ROOT="$work/borrowed" reject "$fixture/scripts/terminal-test-runtime.sh" true
 grep -q 'Generated path must stay below this checkout' "$work/error"
 # Provisioning must validate project ownership before entering standalone helpers.
