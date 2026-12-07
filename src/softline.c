@@ -8233,7 +8233,7 @@ static void sl_commit_completion(sl_t *self) {
 }
 
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
-                               int replayed) {
+                               int replayed, unsigned long read_form_epoch) {
   sl_impl_t *impl = sl_impl(self);
   int result = SL_OK;
   if (*key == SL_KEY_NONE || replayed)
@@ -8254,7 +8254,6 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
                           : -1;
     impl->prompt_queue.approval_focused = 0;
     impl->prompt_queue.approval_review = 0;
-    impl->form_preview_deadline = 0;
     sl_form_cycle(self);
     if (!impl->form && queue_index >= 0) {
       impl->prompt_queue.approval_id =
@@ -8296,7 +8295,10 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     unsigned long epoch = impl->form_epoch;
     if (*key >= 128 && *key < 256)
       (void)sl_read_utf8_input(self, (char)*key, bytes, &length);
-    if (impl->form_epoch == epoch)
+    /* A watch can focus a different form while this key is being read.
+     * A decision key from the old view cannot answer the new one. */
+    if (impl->form_epoch == epoch &&
+        (read_form_epoch == epoch || (*key != 'x' && *key != SL_KEY_ENTER)))
       result = sl_form_key(self, *key, bytes, length);
   } else
     return SL_OK;
@@ -8417,6 +8419,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_completion_match_t completion;
     sl_key_action_t action;
+    unsigned long read_form_epoch;
     sl_backend_pump(self);
     sl_edit_end(&impl->edit);
     if (!queue_dispatch)
@@ -8433,6 +8436,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
+    read_form_epoch = impl->form_epoch;
     if (!impl->form_paste && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done))
       replayed = 1;
@@ -8442,8 +8446,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     else
       key = sl_read_key(self);
     review_key = key != SL_KEY_NONE;
-    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed) !=
-        SL_OK) {
+    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
+                            read_form_epoch) != SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
       failed = 1;
       break;

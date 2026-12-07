@@ -16,7 +16,7 @@ mkdir -p "${ROOT_DIR}/build"
 # Exercise ordinary path spaces in both CMake and pkg-config consumers.
 TMP_DIR="$(mktemp -d "${ROOT_DIR}/build/consumer with spaces.XXXXXX")"
 VERSION="$(bash "${ROOT_DIR}/scripts/release_version.sh")"
-SOFTLINE_ABI_VERSION="${SOFTLINE_ABI_VERSION:-7}"
+SOFTLINE_ABI_VERSION="${SOFTLINE_ABI_VERSION:-8}"
 BOOTLIN_TOOLCHAIN="${ROOT_DIR}/cmake/toolchains/bootlin-linux.cmake"
 BOOTLIN_TARGET=""
 BOOTLIN_TOOLCHAIN_ARG=""
@@ -57,6 +57,7 @@ softline_local_runtime(consumer)
 EOF
 
 cat > "${APP_DIR}/main.c" <<'EOF'
+#include "softline/form.h"
 #include "softline/softline.h"
 
 #include <stdio.h>
@@ -96,6 +97,8 @@ int main(void) {
   sl_prompt_source_t source;
   int stopped;
 
+  if (sl_form_focus(NULL) != SL_ERROR_INVALID)
+    return 1;
   if (pipe(input_pipe) != 0 || pipe(output_pipe) != 0)
     return 2;
   if (write(input_pipe[1], "hello\n", 6) != 6)

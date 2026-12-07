@@ -145,7 +145,9 @@ ID, requesting service, review message, optional typed fields, and per-request
 actions. A zero-field request is a confirmation. The default choices are
 Approve, Decline, and Cancel. With fields, the first choice is Submit.
 
-On the terminal, call `sl_form_open()` on the editor owner thread. Alt+A
+On the terminal, call `sl_form_open()` on the editor owner thread to queue a
+request. Call `sl_form_focus(form)` to show a specific confirmation, question,
+or form on the next redraw, including from a watch callback. Alt+A
 cycles through host requests in arrival order, then the queue and steering
 approval stop. That stop reviews the oldest held prompt first. Escape returns
 to the chat draft. The editor keeps each answer draft and caret when cycling,
@@ -306,9 +308,9 @@ of representative implementation files and installed headers.
 for installed C declarations. Lua usage and callback contracts are documented in
 [lua/README.md](lua/README.md) and the facade's source comments.
 
-Shared builds use `SOFTLINE_ABI_VERSION=7` for SONAME/SOVERSION. Queue promotion
-extends the public editor receiver. Rebuild C and Lua consumers against the matching
-header and library. ABI 7 advances from released v0.22.0's ABI 6,
+Shared builds use `SOFTLINE_ABI_VERSION=8` for SONAME/SOVERSION. Host-controlled form
+focus extends the public form receiver. Rebuild C and Lua consumers against the
+matching header and library. ABI 8 advances from released v0.23.0's ABI 7,
 independently of the project release version.
 The ABI is fixed by the source, not a CMake option. Reconfiguring an existing
 build discards any obsolete cached ABI value before generating library names

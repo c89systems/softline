@@ -7,6 +7,7 @@
 #include <pty.h>
 #endif
 #include <errno.h>
+#include <poll.h>
 #include <softline/form.h>
 #include <softline/www.h>
 #include <stdio.h>
@@ -499,4 +500,208 @@ static int native_forms(int live_output) {
   return 0;
 }
 
-int main(void) { return web_forms() || native_forms(0) || native_forms(1); }
+static const sl_form_action_t yes_no[] = {{"no", "No", SL_FORM_DECLINE},
+                                          {"yes", "Yes", SL_FORM_COLLECT}};
+static const sl_form_request_t provider = {
+    "provider",
+    "Session setup",
+    "Convert the saved session?\n"
+    "Conversion may change provider features.",
+    NULL,
+    0,
+    yes_no,
+    2};
+static const sl_form_request_t settings = {"settings",
+                                           "Build service",
+                                           "Choose the verification settings.",
+                                           fields,
+                                           2,
+                                           actions,
+                                           3};
+
+struct focus_host {
+  sl_form_t *settings, *provider, *question, *retry;
+  int master;
+  int responses;
+};
+
+static int focus_response(void *context, const sl_form_result_t *result) {
+  struct focus_host *host = context;
+  switch (host->responses++) {
+  case 0:
+    CHECK(!strcmp(result->id, provider.id) && !strcmp(result->action, "yes") &&
+          result->count == 0);
+    break;
+  case 1:
+    CHECK(!strcmp(result->id, settings.id) && !strcmp(result->action, "send") &&
+          result->count == 2 && !strcmp(result->values[0].text, "edge") &&
+          !strcmp(result->values[1].text, "1.5"));
+    break;
+  case 2:
+    CHECK(!strcmp(result->id, question.id) &&
+          !strcmp(result->action, "reply") && result->count == 1 &&
+          !strcmp(result->values[0].text, "trunk"));
+    break;
+  case 3:
+    CHECK(!strcmp(result->id, provider.id) && !strcmp(result->action, "no") &&
+          result->count == 0);
+    break;
+  default:
+    CHECK(0);
+  }
+  return SL_OK;
+}
+
+static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
+                       void *context) {
+  struct focus_host *host = context;
+  char command;
+  CHECK(read(event->fd, &command, 1) == 1);
+  switch (command) {
+  case 'o':
+    CHECK(sl_set_buffer(editor, "unsent") == SL_OK &&
+          sl_set_cursor(editor, 2) == SL_OK);
+    CHECK(sl_form_open(editor, &settings, focus_response, NULL, host,
+                       &host->settings) == SL_OK);
+    CHECK(sl_form_open(editor, &provider, focus_response, NULL, host,
+                       &host->provider) == SL_OK);
+    CHECK(sl_form_open(editor, &question, focus_response, NULL, host,
+                       &host->question) == SL_OK);
+    return SL_OK;
+  case 'c':
+    CHECK(sl_form_focus(host->provider) == SL_OK);
+    return host->provider->focus(host->provider);
+  case 'f':
+    CHECK(host->responses == 1);
+    return host->settings->focus(host->settings);
+  case 'q':
+    CHECK(host->responses == 2);
+    return sl_form_focus(host->question);
+  case 'n':
+    CHECK(host->responses == 3);
+    CHECK(sl_form_open(editor, &provider, focus_response, NULL, host,
+                       &host->retry) == SL_OK);
+    CHECK(sl_form_focus(host->retry) == SL_OK);
+    CHECK(sl_form_focus(host->provider) == SL_ERROR_NOT_READY);
+    /* A key becoming readable during this watch still belongs to chat. */
+    CHECK(write(host->master, "x", 1) == 1);
+    return SL_OK;
+  default:
+    return SL_ERROR_INVALID;
+  }
+}
+
+static int read_focused_forms(int master, int slave, int commands) {
+  sl_config_t config;
+  sl_t *editor;
+  sl_watch_id_t watch;
+  struct focus_host host = {0};
+  char *line;
+  host.master = master;
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  editor = sl_create_with_config(&config);
+  CHECK(editor);
+  CHECK(sl_form_focus(NULL) == SL_ERROR_INVALID);
+  CHECK(sl_watch_add(editor, commands, SL_WATCH_READ, focus_watch, &host,
+                     &watch) == SL_OK);
+  line = sl_readline(editor, "> ");
+  CHECK(line && !strcmp(line, "unXsent") && host.responses == 4);
+  sl_free_string(editor, line);
+  sl_destroy(editor);
+  sl_form_close(host.settings);
+  sl_form_close(host.provider);
+  sl_form_close(host.question);
+  sl_form_close(host.retry);
+  return 0;
+}
+
+static int expect_frame(int master, const char *last, const char *also) {
+  char output[8192];
+  struct pollfd fd = {0};
+  size_t used = 0;
+  fd.fd = master;
+  fd.events = POLLIN;
+  while (used < sizeof(output) - 1 && poll(&fd, 1, 1500) == 1) {
+    ssize_t n = read(master, output + used, sizeof(output) - used - 1);
+    if (n <= 0)
+      break;
+    used += (size_t)n;
+    output[used] = '\0';
+    if (strstr(output, last)) {
+      CHECK(!also || strstr(output, also));
+      return 0;
+    }
+  }
+  fprintf(stderr, "form render did not contain %s\n", last);
+  return 1;
+}
+
+static int focus_from_watch(int master, int commands) {
+  CHECK(!expect_frame(master, "\033[?2004h", NULL));
+  CHECK(write(commands, "o", 1) == 1);
+  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(write(commands, "c", 1) == 1);
+  /* The watch can display a confirmation before any keyboard input. */
+  CHECK(!expect_frame(master, "[ Yes ]", "Conversion may change provider"));
+  CHECK(write(master, "l", 1) == 1);
+  CHECK(!expect_frame(master, "\033[1m[ Yes ]", NULL));
+  CHECK(write(master, "\033a", 2) == 2);
+  CHECK(!expect_frame(master, "Use `trunk` if ready.", NULL));
+  CHECK(write(master, "\025tunk\001\006\033a", 9) == 9);
+  CHECK(!expect_frame(master, "Choose the verification settings.", NULL));
+  CHECK(write(commands, "c", 1) == 1);
+  CHECK(!expect_frame(master, "\033[1m[ Yes ]", NULL));
+  CHECK(write(master, "x", 1) == 1);
+  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(write(commands, "f", 1) == 1);
+  CHECK(!expect_frame(master, "Choose the verification settings.", NULL));
+  CHECK(write(master, "\025edge\r\rx", 8) == 8);
+  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(write(commands, "q", 1) == 1);
+  CHECK(!expect_frame(master, "tunk", "Use `trunk` if ready."));
+  CHECK(write(master, "r\r", 2) == 2);
+  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(write(commands, "n", 1) == 1);
+  CHECK(!expect_frame(master, "[ Yes ]", "\033[1m[ No ]"));
+  CHECK(write(master, "\033", 1) == 1);
+  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(write(master, "\033a", 2) == 2);
+  CHECK(!expect_frame(master, "[ Yes ]", "\033[1m[ No ]"));
+  CHECK(write(master, "x", 1) == 1);
+  CHECK(!expect_frame(master, "unsent", NULL));
+  CHECK(write(master, "X\r", 2) == 2);
+  return 0;
+}
+
+static int host_form_focus(void) {
+  int master, slave, commands[2], failed, status;
+  struct winsize size = {18, 72, 0, 0};
+  pid_t process;
+  CHECK(!openpty(&master, &slave, NULL, NULL, &size));
+  CHECK(!pipe(commands));
+  process = fork();
+  CHECK(process >= 0);
+  if (!process) {
+    close(commands[1]);
+    _exit(read_focused_forms(master, slave, commands[0]));
+  }
+  close(slave);
+  close(commands[0]);
+  failed = focus_from_watch(master, commands[1]);
+  if (failed) {
+    close(commands[1]);
+    close(master);
+  }
+  CHECK(waitpid(process, &status, 0) == process);
+  if (!failed) {
+    close(commands[1]);
+    close(master);
+  }
+  CHECK(!failed && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  return 0;
+}
+
+int main(void) {
+  return web_forms() || native_forms(0) || native_forms(1) || host_form_focus();
+}

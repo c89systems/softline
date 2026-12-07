@@ -163,9 +163,11 @@ struct sl_form {
   int (*set_error)(sl_form_t *self, const char *field, const char *message);
   /* Private implementation state. */
   void *impl;
+  /* Focus this pending form on the next redraw. See sl_form_focus(). */
+  int (*focus)(sl_form_t *self);
 };
 
-/* Show a pending review in the TTY editor, including from a watch callback.
+/* Queue a pending review in the TTY editor, including from a watch callback.
  * The chat keeps its draft, cursor and ordinary dispatch. The operator uses
  * Alt-A to browse requests and Escape to return to chat. The request persists
  * across editor reads until answered, closed, or the editor is destroyed.
@@ -176,6 +178,16 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
                  sl_form_callback_t callback,
                  sl_form_question_renderer_t render_question, void *context,
                  sl_form_t **out);
+
+/* Focus this pending TTY form on the next redraw. Call on the editor owner
+ * thread, including from a watch callback. The first visit selects the
+ * first field or action. Later visits, including repeated calls while the
+ * form is active, preserve its edits, cursor, and selection. Escape returns
+ * to the preserved chat draft and cursor. Only operator input can respond.
+ * Returns SL_OK or SL_ERROR_INVALID for NULL. Returns SL_ERROR_NOT_READY
+ * if the form has completed, its editor has been destroyed, or switching
+ * would interrupt a form callback or bracketed paste in a review dialog. */
+int sl_form_focus(sl_form_t *self);
 
 /* Dismiss a native form without an operator decision and free the handle.
  * Call on the editor owner thread. NULL and calls inside the form's callback

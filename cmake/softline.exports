@@ -24,6 +24,7 @@ sl_www_dismiss_form
 sl_www_form_error
 sl_www_form_result
 sl_form_open
+sl_form_focus
 sl_form_close
 sl_form_set_error
 sl_format_answer_prompt

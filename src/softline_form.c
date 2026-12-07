@@ -59,12 +59,35 @@ static int write_question(void *context, const char *bytes, size_t length) {
   return 0;
 }
 
+static void sl_form_set_active(sl_impl_t *impl, sl_form_live_t *form) {
+  impl->form = form;
+  ++impl->form_epoch;
+  impl->form_preview_deadline = 0;
+  if (form && !form->focus)
+    sl_form_select_focus(form, 1);
+}
+
 void sl_form_cycle(sl_t *editor) {
   sl_impl_t *impl = editor->impl;
-  impl->form = impl->form ? impl->form->next : impl->forms;
-  ++impl->form_epoch;
-  if (impl->form && !impl->form->focus)
-    sl_form_select_focus(impl->form, 1);
+  sl_form_set_active(impl, impl->form ? impl->form->next : impl->forms);
+}
+
+int sl_form_focus(sl_form_t *self) {
+  sl_form_live_t *form = self ? self->impl : NULL;
+  sl_impl_t *impl;
+  if (!form)
+    return SL_ERROR_INVALID;
+  if (!form->editor)
+    return SL_ERROR_NOT_READY;
+  impl = form->editor->impl;
+  if (impl->form == form)
+    return SL_OK;
+  if (impl->form_paste || (impl->form && impl->form->callback_active))
+    return SL_ERROR_NOT_READY;
+  impl->prompt_queue.approval_focused = 0;
+  impl->prompt_queue.approval_review = 0;
+  sl_form_set_active(impl, form);
+  return SL_OK;
 }
 
 void sl_form_prepare_question(sl_form_live_t *form, int width) {
@@ -217,8 +240,7 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
   }
   switch (key) {
   case SL_KEY_ESCAPE:
-    impl->form = NULL;
-    ++impl->form_epoch;
+    sl_form_set_active(impl, NULL);
     break;
   case SL_KEY_PASTE_BEGIN:
     impl->form_paste = 1;
@@ -477,10 +499,8 @@ void sl_form_detach(sl_form_live_t *form) {
     while (*slot != form)
       slot = &(*slot)->next;
     *slot = form->next;
-    if (editor->form == form) {
-      editor->form = NULL;
-      ++editor->form_epoch;
-    }
+    if (editor->form == form)
+      sl_form_set_active(editor, NULL);
     form->next = NULL;
     form->editor = NULL;
   }
@@ -594,6 +614,7 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
   self->impl = form;
   self->close = close_form;
   self->set_error = set_error;
+  self->focus = sl_form_focus;
   form->request = request;
   form->callback = callback;
   form->render_question = render_question;
