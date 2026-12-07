@@ -88,19 +88,31 @@ if [[ ! -f "$sdk_archive" || ! -x "$lua_build/lua" ]]; then
   exit 1
 fi
 tar -xzf "$sdk_archive" -C "$TMP_DIR"
+sdk_root="$TMP_DIR/$sdk_name"
+sdk_libdir="$sdk_root/lib"
+if [[ ! -f "$sdk_libdir/libsoftline.so" ]]; then
+  sdk_libdir="$sdk_root/lib64"
+fi
+sdk_library="$sdk_libdir/libsoftline.so"
+if [[ ! -f "$sdk_library" ]]; then
+  echo "ERROR: extracted native SDK lacks libsoftline.so in lib/ or lib64/" >&2
+  exit 1
+fi
 toolchain_env=$("${ROOT_DIR}/scripts/cpkt-toolchains.sh" env "$native")
 eval "$toolchain_env"
 lua_include=$(cat "$lua_build/lua-source-dir.txt")
 mkdir "$TMP_DIR/luarocks-tmp"
 (
   cd "$TMP_DIR"
-  TMPDIR="$TMP_DIR/luarocks-tmp" SOFTLINE_DIR="$TMP_DIR/$sdk_name" \
+  TMPDIR="$TMP_DIR/luarocks-tmp" \
+    SOFTLINE_INCLUDE_DIR="$sdk_root/include" SOFTLINE_LIB_DIR="$sdk_libdir" \
     SOFTLINE_LUA_CC="$CC" SOFTLINE_LUA_INCDIR="$lua_include" \
     luarocks --lua-version 5.5 --tree "$TMP_DIR/rocks" install "$SRC_ROCK" --deps-mode=none
 )
 cmake -S "${ROOT_DIR}/cmake/lua-tests" -B "$TMP_DIR/tests" -G Ninja \
   "-DSOFTLINE_LUA_EXECUTABLE=$lua_build/lua" \
-  "-DSOFTLINE_LUA_RELEASE_SDK=$TMP_DIR/$sdk_name" \
+  "-DSOFTLINE_LUA_RELEASE_SDK=$sdk_root" \
+  "-DSOFTLINE_LUA_RELEASE_LIBRARY=$sdk_library" \
   "-DSOFTLINE_LUA_RELEASE_MODULE=$TMP_DIR/rocks/lib/lua/5.5/softline.so"
 ctest --test-dir "$TMP_DIR/tests" --stop-on-failure --output-on-failure --no-tests=error
 

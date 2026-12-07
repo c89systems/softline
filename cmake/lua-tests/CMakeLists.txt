@@ -14,7 +14,8 @@ string(STRIP "${runtime_root}" runtime_root)
 if(DEFINED SOFTLINE_LUA_RELEASE_SDK)
   softline_check_generated_path("${root}" "${SOFTLINE_LUA_RELEASE_SDK}")
   softline_check_generated_path("${root}" "${SOFTLINE_LUA_RELEASE_MODULE}")
-  set(release_library "${SOFTLINE_LUA_RELEASE_SDK}/lib/libsoftline.so")
+  softline_check_generated_path("${root}" "${SOFTLINE_LUA_RELEASE_LIBRARY}")
+  set(release_library "${SOFTLINE_LUA_RELEASE_LIBRARY}")
   add_test(NAME lua_release_consumer COMMAND "${SOFTLINE_LUA_EXECUTABLE}"
     -E "${root}/tests/lua_release_consumer.lua" "${release_library}" "${SOFTLINE_LUA_RELEASE_MODULE}"
     "${root}/tests/lua_runtime.lua" "${root}/tests/lua_smoke.lua")
