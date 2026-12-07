@@ -173,7 +173,6 @@ typedef struct sl_impl {
   int output_write_active;
   int output_trailing_newlines;
   int output_ansi_state;
-  const char *startup_banner;
   sl_osc8_info_t osc8;
   /* One bounded incomplete control/UTF-8 unit; never producer text. */
   char output_pending[SL_OSC8_MAX_BYTES];

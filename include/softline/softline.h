@@ -1098,11 +1098,6 @@ typedef struct sl_config {
   sl_osc8_mode_t osc8_mode;
   /* Non-zero preserves leading and trailing whitespace on submission. */
   int disable_prompt_trim;
-  /* Optional NUL-terminated banner for the first live TTY output stream.
-   * NULL or empty disables it. Softline borrows the text until it opens
-   * that stream or the editor is destroyed. Use complete live-output
-   * bytes as documented by sl_output_stream_write(). */
-  const char *startup_banner;
 } sl_config_t;
 
 /*
@@ -2071,10 +2066,6 @@ int sl_print_above(sl_t *self, sl_stream_callback_t callback, void *userdata);
  * scrollback cells and spacing.
  * Rapid tmux resizes can leave its grid ahead of the reported PTY size while
  * output is emitted; exact output during that interval is not guaranteed.
- * The first TTY stream writes the configured startup banner, adding a line
- * break if needed. If delivery fails, the call closes the stream and reports
- * the error. A later open does not repeat a banner that may have been partly
- * written.
  * Returns SL_ERROR_INVALID if a session is already open.
  * An ordinary close and reopen keep the tracked append point and quote
  * spacing while Softline has exclusive terminal output. Use the handoff close

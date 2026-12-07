@@ -143,7 +143,6 @@ static void test_config_init(void) {
   sl_config_init(&cfg);
   ASSERT_TRUE(cfg.input_fd == STDIN_FILENO, "input fd default");
   ASSERT_TRUE(cfg.output_fd == STDOUT_FILENO, "output fd default");
-  ASSERT_TRUE(cfg.startup_banner == NULL, "startup banner defaults to off");
   ASSERT_TRUE(cfg.screen_width == 0, "screen width default");
   ASSERT_TRUE(cfg.live_scroll_region == 0, "live scroll region default");
   ASSERT_TRUE(cfg.clear_prompt_on_exit == 0,
@@ -1906,7 +1905,6 @@ static void test_redirected_live_output_validates_stream(void) {
   ASSERT_TRUE(pipe(output) == 0, "pipe failed");
   sl_config_init(&cfg);
   cfg.output_fd = output[1];
-  cfg.startup_banner = "TUI only";
   sl = sl_create_with_config(&cfg);
   ASSERT_TRUE(sl && sl_output_stream_begin(sl) == SL_OK &&
                   sl_output_stream_write(sl, "\xc3", 1) == SL_OK &&
@@ -1943,85 +1941,6 @@ static void test_redirected_live_output_validates_stream(void) {
               "redirected stream did not forward its valid prefix exactly");
   PASS();
 }
-
-#if SL_TEST_PTY
-static void test_native_startup_banner(void) {
-  struct winsize ws = {12, 40, 0, 0};
-  struct one_chunk_once prelude = {"BEFORE\n", 0};
-  char banner[] = "welcome-banner";
-  char output[4096];
-  const char *before, *welcome, *replay, *live, *line_break;
-  sl_config_t config;
-  sl_t *sl;
-  int master, slave;
-
-  TEST("startup banner is borrowed and appears once before replay");
-  ASSERT_TRUE(openpty(&master, &slave, NULL, NULL, &ws) == 0, "openpty failed");
-  sl_config_init(&config);
-  config.input_fd = config.output_fd = slave;
-  config.startup_banner = banner;
-  sl = sl_create_with_config(&config);
-  banner[0] = 'W';
-  ASSERT_TRUE(
-      sl && sl_print_above(sl, one_chunk_once_stream, &prelude) == SL_OK &&
-          sl->output_stream_begin(sl) == SL_OK &&
-          sl_output_stream_write(sl, "REPLAY\n", 7) == SL_OK &&
-          sl_output_stream_end(sl) == SL_OK,
-      "first native stream failed");
-  banner[0] = 'Z';
-  ASSERT_TRUE(sl_output_stream_begin(sl) == SL_OK &&
-                  sl_output_stream_write(sl, "LIVE\n", 5) == SL_OK &&
-                  sl_output_stream_end(sl) == SL_OK,
-              "reopened native stream failed");
-  (void)read_live_pty_output(master, output, sizeof(output));
-  sl_destroy(sl);
-  close(slave);
-  close(master);
-  before = strstr(output, "BEFORE");
-  welcome = strstr(output, "Welcome-banner");
-  replay = strstr(output, "REPLAY");
-  live = strstr(output, "LIVE");
-  ASSERT_TRUE(
-      before && welcome && replay && live && before < welcome &&
-          welcome < replay && replay < live,
-      "finite output, banner, replay and live output appeared out of order");
-  line_break = strchr(welcome, '\n');
-  ASSERT_TRUE(line_break && line_break < replay &&
-                  strstr(welcome + 1, "Welcome-banner") == NULL &&
-                  strstr(output, "welcome-banner") == NULL &&
-                  strstr(output, "Zelcome-banner") == NULL,
-              "banner lacked a line break, used copied bytes or was repeated");
-  ASSERT_TRUE(strstr(output, "\033[6n") == NULL,
-              "startup banner queried the terminal cursor");
-  PASS();
-}
-
-static void test_native_startup_banner_failure(void) {
-  struct winsize ws = {12, 40, 0, 0};
-  sl_config_t config;
-  sl_t *sl;
-  int master, slave;
-
-  TEST("incomplete startup banner leaves the stream closed");
-  ASSERT_TRUE(openpty(&master, &slave, NULL, NULL, &ws) == 0, "openpty failed");
-  sl_config_init(&config);
-  config.input_fd = config.output_fd = slave;
-  config.startup_banner = "Partial banner\033[";
-  sl = sl_create_with_config(&config);
-  ASSERT_TRUE(sl && sl_output_stream_begin(sl) == SL_ERROR_INVALID &&
-                  strstr(sl_last_error(sl), "incomplete") &&
-                  sl_output_stream_write(sl, "closed", 6) == SL_ERROR_INVALID,
-              "invalid banner did not close the failed startup stream");
-  ASSERT_TRUE(sl_output_stream_begin(sl) == SL_OK &&
-                  sl_output_stream_write(sl, "recovered", 9) == SL_OK &&
-                  sl_output_stream_end(sl) == SL_OK,
-              "incomplete banner prevented a subsequent stream");
-  sl_destroy(sl);
-  close(slave);
-  close(master);
-  PASS();
-}
-#endif
 
 static void test_quoted_prompt_output_api(void) {
   static const char expected[] =
@@ -11351,13 +11270,6 @@ int main(int argc, char **argv) {
     test_native_output_without_reported_size();
     return tests_passed == tests_run ? 0 : 1;
   }
-#if SL_TEST_PTY
-  if (argc == 2 && strcmp(argv[1], "startup-banner") == 0) {
-    test_native_startup_banner();
-    test_native_startup_banner_failure();
-    return tests_passed == tests_run ? 0 : 1;
-  }
-#endif
   if (argc == 2 && strcmp(argv[1], "review") == 0) {
     test_live_output_retains_row_with_full_editor(1);
     test_finite_output_recovers_from_partial_sequences();
