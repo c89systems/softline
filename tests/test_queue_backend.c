@@ -24,7 +24,7 @@
 struct bridge {
   sl_t *sl;
   int calls, detached, reentry, failed, stage, master, signal[2], version;
-  int host_discard;
+  int host_discard, changed_after_save;
   int reject_sync;
   int stops, aborts, stop_order, abort_order, reject_abort;
   sl_queue_request_id_t stop_id, abort_id;
@@ -521,6 +521,14 @@ static int edit_watch(sl_t *sl, const sl_watch_event_t *event, void *context) {
   CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
   if (bridge->stage == 6) {
     struct winsize size;
+    if (bridge->changed_after_save) {
+      entry.revision = "v4";
+      entry.text = "concurrent replacement";
+      change.previous_revision = revision;
+      change.revision = "q4";
+      change.request_id = 0;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    }
     memset(&size, 0, sizeof(size));
     size.ws_col = 40;
     size.ws_row = 12;
@@ -587,13 +595,37 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
   case 7:
     CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
           info.id == bridge->local_id && info.held);
-    CHECK(write(bridge->master, "\033n\033a\033y", 6) == 6);
+    if (bridge->host_discard && bridge->calls == 2) {
+      sl_queue_backend_info_t backend;
+      CHECK(sl_queue_backend_info(sl, &backend) == SL_OK);
+      if (backend.pending_count)
+        break;
+    }
+    if (bridge->changed_after_save) {
+      sl_queue_entry_t entry;
+      CHECK(bridge->calls == 2 && !strcmp(sl_buffer(sl), "new"));
+      CHECK(sl_queue_backend_entry(sl, 0, &entry) == SL_OK &&
+            !strcmp(entry.text, "concurrent replacement"));
+      CHECK(strstr(sl_last_error(sl), "changed before it could be approved"));
+      bridge->stage = 18;
+      CHECK(write(bridge->master, "\033n\004", 3) == 3);
+      break;
+    }
+    if (bridge->host_discard) {
+      CHECK(bridge->calls == 3 && !strcmp(sl_buffer(sl), "new"));
+      CHECK(sl_set_buffer(sl, "") == SL_OK);
+    } else {
+      CHECK(bridge->calls == 2);
+      CHECK(write(bridge->master, "\033n\033a\033y", 6) == 6);
+    }
     bridge->stage = 8;
     break;
   case 8:
     if (bridge->calls != 3)
       break;
-    CHECK(bridge->request.operation == SL_QUEUE_APPROVE);
+    CHECK(bridge->request.operation == SL_QUEUE_APPROVE &&
+          !strcmp(bridge->revision, "v3") &&
+          !strcmp(bridge->id, "remote/edit"));
     CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held);
     bridge->stage = 9;
     CHECK(write(bridge->signal[1], "x", 1) == 1);
@@ -670,7 +702,7 @@ static int submit_alt_enter(sl_t *sl, sl_key_t key, void *context,
   *action = SL_KEY_ACTION_SUBMIT;
   return SL_OK;
 }
-static int native_edit(int host_discard, int bound) {
+static int native_edit(int host_discard, int bound, int changed_after_save) {
   struct bridge bridge;
   sl_queue_entry_t entry;
   sl_prompt_queue_entry_info_t info;
@@ -681,6 +713,7 @@ static int native_edit(int host_discard, int bound) {
   memset(&bridge, 0, sizeof(bridge));
   bridge.version = 1;
   bridge.host_discard = host_discard;
+  bridge.changed_after_save = changed_after_save;
   memset(&size, 0, sizeof(size));
   size.ws_col = 80;
   size.ws_row = 24;
@@ -709,7 +742,7 @@ static int native_edit(int host_discard, int bound) {
   CHECK(sl_output_stream_begin(bridge.sl) == SL_OK);
   CHECK(sl_next_prompt(bridge.sl, "> ", &source) == NULL);
   CHECK(source == SL_PROMPT_SOURCE_NONE && bridge.stage == 18 &&
-        !bridge.failed && bridge.calls == 5);
+        !bridge.failed && bridge.calls == (changed_after_save ? 2 : 5));
   CHECK(sl_output_stream_end(bridge.sl) == SL_OK);
   sl_destroy(bridge.sl);
   close(bridge.master);
@@ -1637,7 +1670,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "headless-edit"))
     return headless_edit();
   if (argc == 2 && !strcmp(argv[1], "bound-edit"))
-    return native_edit(1, 1);
+    return native_edit(1, 1, 0);
   if (argc == 3 && !strcmp(argv[1], "edit-reconnect"))
     return reconnect_edit(atoi(argv[2]));
   if (argc == 2 && !strcmp(argv[1], "large-edit"))
@@ -1647,8 +1680,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "reconcile"))
     return delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
-  return api() || failures() || fifo() || native() || native_edit(0, 0) ||
-         native_edit(1, 0) || native_edit(1, 1) || delayed_edit(0) ||
-         delayed_edit(1) || delayed_edit(2) || delayed_edit(3) ||
-         delayed_edit(4);
+  return api() || failures() || fifo() || native() || native_edit(0, 0, 0) ||
+         native_edit(1, 0, 0) || native_edit(1, 1, 0) || native_edit(1, 0, 1) ||
+         delayed_edit(0) || delayed_edit(1) || delayed_edit(2) ||
+         delayed_edit(3) || delayed_edit(4);
 }

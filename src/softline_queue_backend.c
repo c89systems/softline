@@ -12,7 +12,8 @@ typedef struct {
   sl_queue_request_t value;
   sl_queue_request_lease_t *lease;
   int64_t display_started;
-  int pending, seen, want_edit, want_steer, abandoned, sync_requested;
+  int pending, seen, want_edit, want_steer, want_approve, abandoned;
+  int sync_requested;
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
 } backend_pending_t;
@@ -453,9 +454,9 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
     int history_status = SL_OK;
     if (impl->history_auto_add && pending->value.operation == SL_QUEUE_OFFER)
       history_status = sl_history_add(self, pending->value.text);
-    /* Typed acquisitions have no native editor to open. Only native edit
-     * intent (including cancelled intent awaiting release) retains its ACK. */
-    if (!pending->want_edit && !pending->want_steer && !pending->abandoned)
+    /* Retain an acknowledgement while a native action depends on it. */
+    if (!pending->want_edit && !pending->want_steer && !pending->want_approve &&
+        !pending->abandoned)
       request_remove(backend, index);
     return history_status;
   }
@@ -941,7 +942,7 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
   sl_impl_t *impl = editor(self);
   sl_queue_request_t request;
   char *text;
-  int status, empty;
+  int status, empty, approve = 0;
   if (sl_image_pending(impl))
     return SL_ERROR_NOT_READY;
   empty = sl_prompt_is_empty(impl);
@@ -961,6 +962,10 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
         mode == SL_PROMPT_QUEUE_MODE_STEER ? mode : entry->value.mode;
     request.enabled = !empty && mode == SL_PROMPT_QUEUE_MODE_STEER;
     request.edit_token = entry->value.edit_token;
+    approve = request.enabled && entry->value.held;
+    if (approve &&
+        !(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_APPROVE)))
+      return sl_backend_unsupported(self);
   }
   text = sl_prepare_prompt(self, impl->buf);
   if (!text)
@@ -970,6 +975,8 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
   sl_free_string(self, text);
   if (status != SL_OK)
     return status;
+  if (approve)
+    impl->backend->pending[impl->backend->pending_count - 1].want_approve = 1;
   if (impl->prompt_queue.editing.info.id)
     sl_queue_cached_edit_restore(self);
   else {
@@ -1018,7 +1025,7 @@ void sl_backend_cancel_waiting(sl_impl_t *impl) {
     backend_pending_t *p = backend->pending + i;
     if (p->value.operation == SL_QUEUE_BEGIN_EDIT && p->want_edit)
       p->abandoned = 1;
-    p->want_edit = p->want_steer = 0;
+    p->want_edit = p->want_steer = p->want_approve = 0;
     if (!p->abandoned && !p->pending && p->status == SL_QUEUE_ACCEPTED)
       request_remove(backend, i--);
   }
@@ -1069,6 +1076,25 @@ void sl_backend_pump(sl_t *self) {
     backend_pending_t *pending = backend->pending + index;
     backend_entry_t *entry;
     int queue_index;
+    if (!pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
+        pending->want_approve) {
+      sl_prompt_id_t approve = 0;
+      entry = find(backend, pending->result_id);
+      if (!entry || strcmp(entry->value.revision, pending->result_revision) ||
+          entry->value.edit_held ||
+          strcmp(entry->value.text, pending->value.text)) {
+        if (!pending->seen && wait_for_snapshot(self, pending))
+          continue;
+        if (pending->seen)
+          (void)error(self, SL_ERROR_CONFLICT,
+                      "saved draft changed before it could be approved");
+      } else if (entry->value.held)
+        approve = entry->local_id;
+      request_remove(backend, index--);
+      if (approve)
+        (void)sl_backend_action(self, approve, SL_QUEUE_APPROVE);
+      continue;
+    }
     if (!pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
         (pending->value.operation == SL_QUEUE_OFFER ||
          pending->value.operation == SL_QUEUE_SET_INTENT) &&

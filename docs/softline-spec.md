@@ -163,9 +163,10 @@ the queue and clears the editor; Tab on an ordinary empty editor does nothing.
 Submitting or requeueing an empty queued edit deletes that entry. Alt-E
 removes the most recent queue entry and restores it to the active editor for
 editing. In the queued-turns profile, Enter saves the edit with its existing
-delivery intent and stop state. Alt-Enter saves it as a steer and releases that
-entry's stop. When idle, an eligible entry is delivered immediately. Otherwise
-it waits for execution readiness and any required approval. In the default
+delivery intent, approval hold, and stop state. Alt-Enter saves it as a steer,
+explicitly approves the edited entry if held, and releases its stop. When idle,
+an eligible entry is delivered immediately. Otherwise it waits for execution
+readiness. In the default
 profile, with no queue policy, ordinary Enter submits eligible
 recalled edits directly from `readline()` and manual `next_prompt()`. Automatic
 `next_prompt()` dispatches ordinary edits in queue order and returns eligible
@@ -214,9 +215,9 @@ releases all waiting holds as described below.
 
 Alt-E retains the entry's identity, mode and hold while editing and reserves
 its queue slot. `sl_prompt_queue_draft_info()` / `queue_draft_info()` expose
-that origin. Requeueing or submitting a nonempty held edit retains the same ID, hold and
-arrival position for delivery, including when auto-approval releases waiting holds;
-editing is never implicit approval. Empty submission or requeue deletes the
+that origin. Enter and requeueing retain a nonempty held edit's identity, hold,
+and arrival position. Alt-Enter explicitly approves the replacement in FIFO
+order. Empty submission or requeue deletes the
 edited entry, including approvals, without delivering it. Cancellation, EOF or
 read failure restores the original entry, discarding edits. The host may approve or
 reject an active edit by ID; rejection clears its draft. Clearing the queue preserves an active
@@ -269,8 +270,8 @@ focus to the ordinary input without answering. Alt-E edits the full offered
 entry with either focus state,
 even if newer entries exist. Approval headings use `A ` in the two-column
 gutter; normal text and wrapped continuations start with two spaces.
-Editing/submitting/requeueing retains
-its hold until explicit approval or auto-approval. Ctrl-L preserves approval
+Plain Enter and requeueing retain the hold until explicit approval or
+auto-approval. Ctrl-L preserves approval
 focus while recovering layout. Other editing keys return to normal
 editing; plain Y/N are ordinary text even when focused. Focused Alt-Y/Alt-N,
 focus dismissal and offered-entry Alt-E take precedence over application

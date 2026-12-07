@@ -7691,6 +7691,7 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
   sl_prompt_queue_policy_t policy = {0, 0, 1};
   int rc, editing = queue->editing.info.id != 0;
   int promote = mode == SL_PROMPT_QUEUE_MODE_STEER;
+  int approve = editing && promote && queue->editing.info.held;
   int busy_turn = queue->profile == SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS &&
                   impl->statusline.busy &&
                   (promote || (key == SL_KEY_ENTER &&
@@ -7701,6 +7702,9 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
     return SL_ERROR_NOT_READY;
   if (!queue->enabled || sl_prompt_is_empty(impl))
     return SL_OK;
+  if (approve &&
+      sl_prompt_queue_require_fifo(self, impl, &queue->editing.info) != SL_OK)
+    return SL_ERROR_INVALID;
   if (editing) {
     policy = queue->editing.info.policy;
     if (mode == SL_PROMPT_QUEUE_MODE_QUEUED)
@@ -7736,6 +7740,8 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
     pending.mode = mode;
     pending.policy = policy;
     pending.stopped = 0;
+    if (approve)
+      pending.held = 0;
     if (sl_prompt_queue_entry_eligible(queue, &pending, index)) {
       char *text = sl_prepare_prompt_method(self, impl->buf);
       if (!text) {
@@ -7759,6 +7765,11 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
   /* The committed entry occupies its original reserved position after edit. */
   queue->items[index].info.policy = policy;
   queue->items[index].info.mode = mode;
+  if (approve) {
+    queue->items[index].info.held = 0;
+    if (queue->approval_id == queue->items[index].info.id)
+      queue->approval_id = 0;
+  }
   if (!editing || promote)
     queue->items[index].info.stopped = 0;
   sl_prompt_queue_schedule(impl);

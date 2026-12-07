@@ -121,8 +121,12 @@ static int exercise(void) {
   REQUIRE(send_bytes(&e, "\025edited-demo-steer\r") == 0);
   REQUIRE(wait_for(&e, "Alt-E edit / Steering:", mark) == 0);
   REQUIRE(!quoted(&e, "> edited-demo-steer", printed));
-  REQUIRE(send_bytes(&e, "\033a\033y") == 0);
-  REQUIRE(wait_quote(&e, "> edited-demo-steer", printed) == 0);
+  mark = e.length;
+  REQUIRE(send_bytes(&e, "\033a\033e") == 0);
+  REQUIRE(wait_for(&e, "Alt-RET send", mark) == 0);
+  REQUIRE(send_bytes(&e, "\025send-edited-demo-steer\033\r") == 0);
+  REQUIRE(wait_quote(&e, "> send-edited-demo-steer", printed) == 0);
+  REQUIRE(!quoted(&e, "> edited-demo-steer", printed));
   /* Held entries must survive producer seams and completion without being
    * taken or preventing an ordinary user turn from running. */
   REQUIRE(wait_for(&e, "Try another prompt.", mark) == 0);

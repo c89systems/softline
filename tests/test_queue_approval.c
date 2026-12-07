@@ -425,9 +425,9 @@ static void edit_idle(sl_t *sl, void *data) {
       REQUIRE(sl_prompt_queue_approve(sl, state->other) == SL_ERROR_INVALID);
       REQUIRE(sl_prompt_queue_reject(sl, state->other) == SL_ERROR_INVALID);
     }
-    REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
-            info.id == state->id &&
-            info.held == (state->kind != NORMAL_REQUEUE));
+    REQUIRE(
+        sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.id == state->id &&
+        info.held == (state->kind != NORMAL_REQUEUE && state->kind != STEER));
     REQUIRE(info.mode == (state->kind == STEER || state->kind == NORMAL_REQUEUE
                               ? SL_PROMPT_QUEUE_MODE_STEER
                               : SL_PROMPT_QUEUE_MODE_QUEUED));
@@ -436,7 +436,7 @@ static void edit_idle(sl_t *sl, void *data) {
             !strcmp(text, "edited"));
     sl_free_string(sl, text);
     text = NULL;
-    if (state->kind != NORMAL_REQUEUE) {
+    if (state->kind != NORMAL_REQUEUE && state->kind != STEER) {
       REQUIRE(sl_prompt_queue_take(sl, 0, &text) == SL_ERROR_INVALID && !text);
       if (state->kind == FIFO_EDIT) {
         REQUIRE(sl_set_auto_approval(sl, 1) == SL_OK);

@@ -943,7 +943,7 @@ static void steer_edit_submission(int native) {
         CHECK(sl_prompt_queue_set_executable(f.sl, recalled, 0) == SL_OK);
       if (bound)
         CHECK(sl_bind_key(f.sl, SL_KEY_ALT_ENTER, submit_key, NULL) == SL_OK);
-      if (scenario == 0) {
+      if (scenario == 0 || scenario == 2) {
         expect(&f, "\033e!\033\r\033s", "recalled turn!",
                SL_PROMPT_SOURCE_PROMOTED, recalled);
         CHECK(sl_prompt_queue_count(f.sl) == 1);
@@ -993,7 +993,7 @@ static void steer_edit_redraw_failure(void) {
   CHECK(sl_history_set_backend(f.sl, "policy", NULL, history, &f) == SL_OK);
   CHECK(sl_history_set_auto_add(f.sl, 1) == SL_OK);
   CHECK(sl_prompt_queue_append(f.sl, "older", 0, &older) == SL_OK);
-  CHECK(sl_prompt_queue_append(f.sl, "original", 0, &recalled) == SL_OK);
+  CHECK(sl_prompt_queue_append(f.sl, "original", 1, &recalled) == SL_OK);
   CHECK(sl_prompt_queue_stop(f.sl) == SL_OK);
   CHECK(sl_bind_key(f.sl, SL_KEY_ALT_ENTER, fail_promotion_output, &output) ==
         SL_OK);
@@ -1002,7 +1002,7 @@ static void steer_edit_redraw_failure(void) {
         source == SL_PROMPT_SOURCE_NONE && sl_last_prompt_id(f.sl) == 0);
   CHECK(sl_prompt_queue_count(f.sl) == 2 && entry(&f, 0).id == older);
   info = entry(&f, 1);
-  CHECK(info.id == recalled && info.stopped && !info.eligible &&
+  CHECK(info.id == recalled && info.held && info.stopped && !info.eligible &&
         info.mode == SL_PROMPT_QUEUE_MODE_QUEUED);
   CHECK(sl_prompt_queue_peek(f.sl, 1, &text) == SL_OK &&
         !strcmp(text, "original"));

@@ -1797,8 +1797,9 @@ int sl_prompt_queue_info(const sl_t *self, size_t index,
                          sl_prompt_queue_entry_info_t *out);
 /* Inspect a queued edit; id is zero for a draft without a queued origin.
  * Alt-E retains identity, mode and hold, reserving its queue position and
- * capacity. Enter or a submit callback requeues nonempty held edits there
- * without delivering them. Empty submission or requeue deletes the edited
+ * capacity. Enter saves a nonempty held edit there for approval. The mapped
+ * steering key (Alt-Enter in queued-turns) saves and approves the edited
+ * entry for steering delivery. Empty submission or requeue deletes the edited
  * entry, including approvals. Alt-N discards the active queued edit without
  * submission; undo recovers only its text as a fresh draft. Cancellation, EOF
  * or read failure restores the

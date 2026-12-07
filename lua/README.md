@@ -264,8 +264,9 @@ live scroll regions, status lines, and spinners are off; the theme is
   While idle, a fresh draft that submits directly reports
   `PROMPT_SOURCE_DIRECT`. An immediately delivered queued edit or promoted
   entry reports `PROMPT_SOURCE_PROMOTED`. Enter on a queued edit saves in
-  place. Alt-Enter saves it as a steer and releases that entry's stop, subject
-  to its remaining delivery gates. A new direct turn resumes the backlog.
+  place. Alt-Enter saves it as a steer, approves the edited entry if held,
+  and releases its stop. Execution readiness still applies. A new direct
+  turn resumes the backlog.
 - `sl:queue_keys()` returns a table with `enqueue_draft`, `edit_newest`, and
   `submit_or_promote_newest`; pass a table with those fields to
   `sl:set_queue_keys(keys)` to override built-in actions. Use `nil` for a
