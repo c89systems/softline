@@ -20,20 +20,17 @@ function(_softline_osxcross_value key output)
 endfunction()
 
 _softline_osxcross_value(status _softline_osxcross_status)
-if(NOT _softline_osxcross_status STREQUAL "ready")
+# An optional packaging probe checks the local Apple tools before provisioning
+# MIG. The resolver reports a root for that case, even if MIG is still missing.
+if(NOT _softline_osxcross_status STREQUAL "ready" AND
+    (NOT CMAKE_SCRIPT_MODE_FILE OR NOT SOFTLINE_DARWIN_LOCAL_PROBE OR
+     NOT _softline_osxcross_description MATCHES "(^|\n)root=[^\r\n]+"))
   message(FATAL_ERROR
     "Darwin osxcross toolchain is unavailable:\n${_softline_osxcross_description}")
 endif()
 
 _softline_osxcross_value(root _softline_osxcross_root)
 _softline_osxcross_value(prefix _softline_osxcross_host)
-_softline_osxcross_value(cc _softline_osxcross_cc)
-_softline_osxcross_value(cxx _softline_osxcross_cxx)
-_softline_osxcross_value(ld _softline_osxcross_ld)
-_softline_osxcross_value(ar _softline_osxcross_ar)
-_softline_osxcross_value(ranlib _softline_osxcross_ranlib)
-_softline_osxcross_value(strip _softline_osxcross_strip)
-_softline_osxcross_value(otool _softline_osxcross_otool)
 set(_softline_osxcross_install_name_tool
   "${_softline_osxcross_root}/bin/${_softline_osxcross_host}-install_name_tool")
 execute_process(COMMAND test -x "${_softline_osxcross_install_name_tool}"
@@ -57,6 +54,14 @@ endif()
 if(CMAKE_SCRIPT_MODE_FILE)
   return()
 endif()
+
+_softline_osxcross_value(cc _softline_osxcross_cc)
+_softline_osxcross_value(cxx _softline_osxcross_cxx)
+_softline_osxcross_value(ld _softline_osxcross_ld)
+_softline_osxcross_value(ar _softline_osxcross_ar)
+_softline_osxcross_value(ranlib _softline_osxcross_ranlib)
+_softline_osxcross_value(strip _softline_osxcross_strip)
+_softline_osxcross_value(otool _softline_osxcross_otool)
 
 get_filename_component(_softline_osxcross_bin
   "${_softline_osxcross_cc}" DIRECTORY)

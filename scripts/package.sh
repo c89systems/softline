@@ -39,16 +39,16 @@ fi
 for target in ${TARGETS}; do
   preset="${target}-release"
   build_dir="${ROOT_DIR}/build/${preset}"
-  echo "Building ${target}..."
   if [ "${target}" = "arm64-apple-darwin" ] && [ "${REQUIRE_DARWIN}" = "0" ]; then
-    description=$("${ROOT_DIR}/scripts/cpkt-toolchains.sh" discover "$target")
-    # An installed SDK may still need the build-owned host MIG collection.
-    if ! grep -q '^root=' <<< "$description"; then
+    if ! diagnostic=$(cmake -DSOFTLINE_DARWIN_LOCAL_PROBE=ON \
+      -P "$ROOT_DIR/cmake/toolchains/osxcross-darwin.cmake" 2>&1); then
       echo "SKIP: ${target}: optional osxcross toolchain unavailable"
+      printf '%s\n' "$diagnostic"
       SKIPPED_TARGETS="${SKIPPED_TARGETS} ${target}"
       continue
     fi
   fi
+  echo "Building ${target}..."
   if [[ "$target" != arm64-apple-darwin || "$REQUIRE_DARWIN" != 1 ]]; then
     "$ROOT_DIR/scripts/cpkt-toolchains.sh" ensure "$target" >/dev/null
   fi
