@@ -1,3 +1,5 @@
+#include <softline/transcript.h>
+
 #include "softline_internal.h"
 
 static int sl_form_choose(sl_form_live_t *form, const sl_form_action_t *action);
@@ -94,7 +96,8 @@ int sl_form_focus(sl_form_t *self) {
   if (impl->form != form && impl->form && impl->form->callback_active)
     return SL_ERROR_NOT_READY;
   impl->form_focus_pending = form;
-  if (!impl->active_readline || impl->form == form)
+  if (!impl->active_readline ||
+      (impl->form == form && !sl_transcript_visible(form->editor)))
     sl_form_apply_pending_focus(form->editor);
   return SL_OK;
 }

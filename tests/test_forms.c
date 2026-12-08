@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <softline/form.h>
+#include <softline/transcript.h>
 #include <softline/www.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -605,9 +606,11 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
 
 static int read_focused_forms(int master, int slave, int commands,
                               int live_output) {
+  static const char log[] = "Verification output";
   sl_config_t config;
   sl_t *editor;
   sl_watch_id_t watch;
+  sl_transcript_id_t transcript;
   struct focus_host host = {0};
   char *line;
   host.master = master;
@@ -617,6 +620,10 @@ static int read_focused_forms(int master, int slave, int commands,
   CHECK(editor);
   CHECK(sl_set_statusline(editor, 1, 0) == SL_OK);
   CHECK(sl_set_status_element(editor, 0, status_label) == SL_OK);
+  CHECK(sl_transcript_add(editor, "Verification log", 1, 72, &transcript) ==
+        SL_OK);
+  CHECK(sl_transcript_write(editor, transcript, SL_TRANSCRIPT_TEXT, log,
+                            sizeof(log) - 1) == SL_OK);
   if (live_output)
     CHECK(sl_output_stream_begin(editor) == SL_OK);
   CHECK(sl_form_focus(NULL) == SL_ERROR_INVALID);
@@ -694,12 +701,19 @@ static int focus_from_watch(struct form_screen *screen, int commands) {
   CHECK(write(commands, "o", 1) == 1);
   CHECK(!expect_frame(screen, "unsent", NULL));
   CHECK(!expect_row_tail_background(screen, status_label, 1));
+  CHECK(write(master, "\024", 1) == 1);
+  CHECK(!expect_frame(screen, "Verification output", NULL));
   CHECK(write(commands, "c", 1) == 1);
-  /* The watch can display a confirmation before any keyboard input. */
+  /* The watch can reveal the form and leave the transcript on its own. */
   CHECK(!expect_frame(screen, "[ Yes ]", "Conversion may change provider"));
   CHECK(!expect_row_tail_background(screen, "Convert the saved session?", 0));
   CHECK(write(master, "l", 1) == 1);
   CHECK(!expect_frame(screen, "\033[1m[ Yes ]", NULL));
+  CHECK(write(master, "\024", 1) == 1);
+  CHECK(!expect_frame(screen, "Verification output", NULL));
+  CHECK(write(commands, "c", 1) == 1);
+  CHECK(!expect_frame(screen, "\033[?1049l", NULL));
+  CHECK(!expect_row_tail_background(screen, "Convert the saved session?", 0));
   CHECK(write(master, "\033a", 2) == 2);
   CHECK(!expect_frame(screen, "Use `trunk` if ready.", NULL));
   CHECK(write(master, "\025tunk\001\006\033a", 9) == 9);
@@ -750,6 +764,7 @@ static int host_form_focus(int live_output) {
   screen.terminal = vterm_new(size.ws_row, size.ws_col);
   CHECK(screen.terminal);
   vterm_set_utf8(screen.terminal, 1);
+  vterm_screen_enable_altscreen(vterm_obtain_screen(screen.terminal), 1);
   vterm_screen_reset(vterm_obtain_screen(screen.terminal), 1);
   failed = focus_from_watch(&screen, commands[1]);
   vterm_free(screen.terminal);

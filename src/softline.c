@@ -8501,8 +8501,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * available input, including a bracketed paste, in the old view. */
     if (key == SL_KEY_NONE && errno == 0 && !impl->request_submit &&
         !impl->request_cancel && !impl->request_suspend &&
-        sl_form_focus_ready(impl))
+        sl_form_focus_ready(impl)) {
+      if (sl_transcript_visible(self) && sl_transcript_leave(self)) {
+        sl_set_error(self, "failed to leave terminal transcript");
+        failed = 1;
+        break;
+      }
       sl_form_apply_pending_focus(self);
+    }
     review_key = key != SL_KEY_NONE;
     if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed) !=
         SL_OK) {

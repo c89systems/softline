@@ -180,11 +180,11 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
                  sl_form_t **out);
 
 /* Focus this pending TTY form on redraw after processing available input
- * in the current view. Call on the editor owner thread, including from a
- * watch callback. The first visit selects the
- * first field or action. Later visits, including repeated calls while the
- * form is active, preserve its edits, cursor, and selection. Escape returns
- * to the preserved chat draft and cursor. Only operator input can respond.
+ * in the current view. Focusing a form leaves any open transcript. Call on
+ * the editor owner thread, including from a watch callback. The first visit
+ * selects the first field or action. Later visits preserve the form's edits,
+ * cursor, and selection. Escape returns to the preserved chat draft and
+ * cursor. Only operator input can respond.
  * Returns SL_OK or SL_ERROR_INVALID for NULL. Returns SL_ERROR_NOT_READY
  * if the form has completed, its editor has been destroyed, or switching
  * would interrupt a form callback. */
