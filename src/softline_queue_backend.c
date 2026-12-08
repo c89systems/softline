@@ -6,7 +6,7 @@ typedef struct {
   sl_queue_entry_t value;
   sl_prompt_id_t local_id;
   int64_t display_started;
-  int approval_handoff_failed;
+  int automatic_approval_failed;
 } backend_entry_t;
 
 typedef struct {
@@ -14,6 +14,7 @@ typedef struct {
   sl_queue_request_lease_t *lease;
   int64_t display_started;
   int pending, seen, want_edit, want_steer, want_approve, abandoned;
+  int automatic_approval;
   int sync_requested;
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
@@ -451,6 +452,11 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   }
   if (result->reason)
     (void)error(self, SL_OK, result->reason);
+  if (result->status == SL_QUEUE_REJECTED && pending->automatic_approval) {
+    backend_entry_t *entry = find(backend, pending->value.item_id);
+    if (entry && entry->value.held)
+      entry->automatic_approval_failed = 1;
+  }
   if (result->status == SL_QUEUE_ACCEPTED) {
     int history_status = SL_OK;
     if (impl->history_auto_add && pending->value.operation == SL_QUEUE_OFFER)
@@ -496,9 +502,8 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (before) {
       entries[index].local_id = before->local_id;
       entries[index].display_started = before->display_started;
-      if (before->approval_handoff_failed && entries[index].value.held &&
-          !strcmp(before->value.revision, entries[index].value.revision))
-        entries[index].approval_handoff_failed = 1;
+      entries[index].automatic_approval_failed =
+          before->automatic_approval_failed && entries[index].value.held;
       if (before->local_id == queue->approval_preview_id &&
           (strcmp(before->value.text, entries[index].value.text) ||
            before->value.mode != entries[index].value.mode))
@@ -1108,10 +1113,13 @@ int sl_backend_pump(sl_t *self) {
       } else if (entry->value.held)
         approve = entry->local_id;
       request_remove(backend, index--);
-      if (approve &&
-          sl_backend_action(self, approve, SL_QUEUE_APPROVE) != SL_OK) {
-        entry->approval_handoff_failed = 1;
-        redraw = 1;
+      if (approve) {
+        if (sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
+          backend->pending[backend->pending_count - 1].automatic_approval = 1;
+        } else {
+          entry->automatic_approval_failed = 1;
+          redraw = 1;
+        }
       }
       continue;
     }
@@ -1197,7 +1205,7 @@ const char *sl_backend_approval_notice(const sl_impl_t *impl) {
   size_t index;
   if (backend)
     for (index = 0; index < backend->count; ++index)
-      if (backend->entries[index].approval_handoff_failed)
+      if (backend->entries[index].automatic_approval_failed)
         return "Edit saved. Approval failed. Alt+A to review.";
   return NULL;
 }
