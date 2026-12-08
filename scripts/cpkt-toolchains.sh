@@ -123,24 +123,11 @@ bootlin_ready() {
 }
 
 osxcross_candidate() {
-  local root=${OSXCROSS_ROOT:-${HOME:-}/.local/cross/osxcross} sdk=${OSXCROSS_SDKROOT:-}
-  local prefix candidate required
-  local -a prefixes=() sdks=()
+  local root=${OSXCROSS_ROOT:-${HOME:-}/.local/cross/osxcross} prefix candidate sdk required
+  local -a prefixes=()
+  [[ ! -v OSXCROSS_SDKROOT || ${OSXCROSS_SDKROOT:-} == /* ]] || return 1
   [[ -d "$root" ]] || return 1
   root=$(CDPATH= cd -- "$root" && pwd -P) || return 1
-  if [[ -v OSXCROSS_SDKROOT ]]; then
-    [[ "$sdk" == /* && -d "$sdk" ]] || return 1
-    sdk=$(CDPATH= cd -- "$sdk" && pwd -P) || return 1
-  else
-    for candidate in "$root"/SDK/MacOSX*.sdk; do
-      [[ -d "$candidate" ]] && sdks+=("$candidate")
-    done
-    ((${#sdks[@]})) || return 1
-    sdk=$(printf '%s\n' "${sdks[@]}" | LC_ALL=C sort -V | tail -n 1)
-  fi
-  for required in usr/include/stdio.h usr/lib/libSystem.tbd; do
-    [[ -f "$sdk/$required" && -s "$sdk/$required" ]] || return 1
-  done
   if [[ -n ${CPKT_OSXCROSS_HOST:-} ]]; then
     prefixes=("$CPKT_OSXCROSS_HOST")
   else
@@ -161,6 +148,14 @@ osxcross_candidate() {
       [[ -x "$root/bin/$prefix-ranlib" ]] && [[ -x "$root/bin/$prefix-strip" ]] &&
       [[ -f "$root/bin/$prefix-install_name_tool" && -x "$root/bin/$prefix-install_name_tool" ]] &&
       [[ -x "$root/bin/$prefix-nm" ]] && [[ -x "$root/bin/$prefix-otool" ]] || continue
+    # Query the selected compiler wrapper's own configuration.
+    sdk=$("$root/bin/$prefix-clang" -foc-run-prog=osxcross-conf 2>/dev/null |
+      sed -n 's/^export OSXCROSS_SDK="\(.*\)"$/\1/p') || continue
+    [[ "$sdk" == /* && -d "$sdk" ]] || continue
+    sdk=$(CDPATH= cd -- "$sdk" && pwd -P) || continue
+    for required in usr/include/stdio.h usr/lib/libSystem.tbd; do
+      [[ -f "$sdk/$required" && -s "$sdk/$required" ]] || continue 2
+    done
     printf 'osxcross|%s|%s|%s\n' "$root" "$prefix" "$sdk"
     return 0
   done
