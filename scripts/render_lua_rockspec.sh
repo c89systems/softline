@@ -20,5 +20,6 @@ sed \
   -e "s|@SOURCE_URL@|${SOURCE_URL}|g" \
   -e "s|@SOURCE_DIR@|${SOURCE_DIR}|g" \
   "${ROOT_DIR}/softline.rockspec.in" > "$temporary"
+chmod =rw "$temporary"
 mv -fT -- "$temporary" "${OUT}"
 echo "${OUT}"

@@ -58,5 +58,6 @@ trap 'rm -f -- "$temporary"' EXIT
   else shasum -a 256 "${artifacts[@]}"; fi
 ) > "$temporary"
 LC_ALL=C sort -k2 "$temporary" -o "$temporary"
+chmod =rw "$temporary"
 mv -fT -- "$temporary" "$manifest"
 echo "Checksums written to $manifest ($scope inventory)"

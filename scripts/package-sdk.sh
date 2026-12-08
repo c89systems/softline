@@ -35,5 +35,7 @@ cmake --install "$build" --prefix "$payload"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
   --mode='u+rwX,go+rX,go-w' -cf - -C "$stage" "${payload##*/}" | \
   gzip -n > "$temporary"
+# Apply the caller's umask to the finished archive.
+chmod =rw "$temporary"
 mv -fT -- "$temporary" "$archive"
 echo "SDK archive: $archive"
