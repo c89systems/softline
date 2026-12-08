@@ -319,7 +319,7 @@ EOF
       exit 1
     fi
     PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" --ld-path="${LINKER}" \
-      -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
+      -isysroot "${CPKT_TOOLCHAIN_SYSROOT}" -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
       "${consumer_dir}/main.c" "${shared_args[@]}" -o "${consumer_dir}/pkg-config-consumer"
   else
     "${CC}" -Wl,--fatal-warnings -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
@@ -328,7 +328,8 @@ EOF
   fi
 
   if [ "${target}" = arm64-apple-darwin ]; then
-    PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" --ld-path="${LINKER}" -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
+    PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" --ld-path="${LINKER}" \
+      -isysroot "${CPKT_TOOLCHAIN_SYSROOT}" -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
       "${consumer_dir}/main.c" "${static_args[@]}" -o "${consumer_dir}/static-consumer"
   else
     "${CC}" -Wl,--fatal-warnings -static -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \

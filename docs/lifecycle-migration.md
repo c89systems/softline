@@ -116,9 +116,8 @@ native runner exists.
 
 The lifecycle helpers and shared resolver fixtures are vendored unchanged.
 Softline's native-host policy lives in `scripts/native-linux-target.sh`. Its
-Darwin adapter checks for executable `install_name_tool` in the selected
-installation and reads the SDK path from `osxcross-conf`. The final-release
-preflight uses that same adapter before cleanup.
+Darwin adapter uses the SDK and compiler tools selected by the shared resolver.
+The final-release preflight uses that same adapter before cleanup.
 There is no local fork of the shared resolver interface. Python remains limited
 to the declared generators and small input servers described above.
 The vendored helpers execute independently of an installed cpkt command, SDK,

@@ -123,8 +123,24 @@ bootlin_ready() {
 }
 
 osxcross_candidate() {
-  local root=${OSXCROSS_ROOT:-${HOME:-}/.local/cross/osxcross} prefix candidate
-  local -a prefixes=()
+  local root=${OSXCROSS_ROOT:-${HOME:-}/.local/cross/osxcross} sdk=${OSXCROSS_SDKROOT:-}
+  local prefix candidate required
+  local -a prefixes=() sdks=()
+  [[ -d "$root" ]] || return 1
+  root=$(CDPATH= cd -- "$root" && pwd -P) || return 1
+  if [[ -v OSXCROSS_SDKROOT ]]; then
+    [[ "$sdk" == /* && -d "$sdk" ]] || return 1
+    sdk=$(CDPATH= cd -- "$sdk" && pwd -P) || return 1
+  else
+    for candidate in "$root"/SDK/MacOSX*.sdk; do
+      [[ -d "$candidate" ]] && sdks+=("$candidate")
+    done
+    ((${#sdks[@]})) || return 1
+    sdk=$(printf '%s\n' "${sdks[@]}" | LC_ALL=C sort -V | tail -n 1)
+  fi
+  for required in usr/include/stdio.h usr/lib/libSystem.tbd; do
+    [[ -f "$sdk/$required" && -s "$sdk/$required" ]] || return 1
+  done
   if [[ -n ${CPKT_OSXCROSS_HOST:-} ]]; then
     prefixes=("$CPKT_OSXCROSS_HOST")
   else
@@ -143,8 +159,9 @@ osxcross_candidate() {
     [[ -x "$root/bin/$prefix-clang" ]] && [[ -x "$root/bin/$prefix-clang++" ]] &&
       [[ -x "$root/bin/$prefix-ld" ]] && [[ -x "$root/bin/$prefix-ar" ]] &&
       [[ -x "$root/bin/$prefix-ranlib" ]] && [[ -x "$root/bin/$prefix-strip" ]] &&
+      [[ -f "$root/bin/$prefix-install_name_tool" && -x "$root/bin/$prefix-install_name_tool" ]] &&
       [[ -x "$root/bin/$prefix-nm" ]] && [[ -x "$root/bin/$prefix-otool" ]] || continue
-    printf 'osxcross|%s|%s\n' "$root" "$prefix"
+    printf 'osxcross|%s|%s|%s\n' "$root" "$prefix" "$sdk"
     return 0
   done
   return 1
@@ -282,10 +299,13 @@ print_bootlin_target() {
 }
 
 print_darwin_target() {
-  local candidate source root prefix values revision sha256 archive_name mig_root
+  local candidate source root prefix sysroot values revision sha256 archive_name mig_root
   printf 'target=arm64-apple-darwin\ncache=%s\nsource=osxcross+bootlin-host-mig\ndownloadable=partially\n' "${resolved_cache}"
-  if ! candidate=$(osxcross_candidate); then printf 'status=missing\nnote=Configure OSXCROSS_ROOT with a complete local osxcross SDK toolchain, then run: %s ensure arm64-apple-darwin\n' "$0"; return; fi
-  IFS='|' read -r source root prefix <<<"$candidate"
+  if ! candidate=$(osxcross_candidate); then
+    printf 'status=missing\nnote=Check OSXCROSS_ROOT, CPKT_OSXCROSS_HOST and any OSXCROSS_SDKROOT override for a complete local osxcross toolchain and SDK, then run: %s ensure arm64-apple-darwin\n' "$0"
+    return
+  fi
+  IFS='|' read -r source root prefix sysroot <<<"$candidate"
   values=$(host_mig_values)
   IFS='|' read -r revision sha256 archive_name mig_root <<<"$values"
   if ! host_mig_ready "$mig_root"; then
@@ -293,13 +313,23 @@ print_darwin_target() {
       "$root" "$prefix" "$revision" "$0"
     return
   fi
-  printf 'status=ready\nroot=%s\nprefix=%s\ncc=%s\ncxx=%s\nld=%s\nar=%s\nranlib=%s\nstrip=%s\nnm=%s\notool=%s\nmig=%s\nmigcom=%s\nmig_root=%s\nmig_revision=%s\n' \
-    "$root" "$prefix" "$root/bin/$prefix-clang" "$root/bin/$prefix-clang++" "$root/bin/$prefix-ld" "$root/bin/$prefix-ar" "$root/bin/$prefix-ranlib" "$root/bin/$prefix-strip" "$root/bin/$prefix-nm" "$root/bin/$prefix-otool" \
+  printf 'status=ready\nroot=%s\nprefix=%s\nsysroot=%s\ncc=%s\ncxx=%s\nld=%s\nar=%s\nranlib=%s\nstrip=%s\nnm=%s\notool=%s\nmig=%s\nmigcom=%s\nmig_root=%s\nmig_revision=%s\n' \
+    "$root" "$prefix" "$sysroot" "$root/bin/$prefix-clang" "$root/bin/$prefix-clang++" "$root/bin/$prefix-ld" "$root/bin/$prefix-ar" "$root/bin/$prefix-ranlib" "$root/bin/$prefix-strip" "$root/bin/$prefix-nm" "$root/bin/$prefix-otool" \
     "$mig_root/bin/mig" "$mig_root/libexec/migcom" "$mig_root" "$revision"
 }
 
 report_target() { require_target "$1"; if is_linux_target "$1"; then print_bootlin_target "$1"; else print_darwin_target; fi; }
-ensure_target() { require_target "$1"; if is_linux_target "$1"; then install_bootlin "$1"; else osxcross_candidate >/dev/null || die 'arm64-apple-darwin requires a complete local osxcross SDK toolchain'; install_host_mig; fi; report_target "$1"; }
+ensure_target() {
+  require_target "$1"
+  if is_linux_target "$1"; then
+    install_bootlin "$1"
+  else
+    osxcross_candidate >/dev/null ||
+      die 'arm64-apple-darwin requires a complete local osxcross toolchain and SDK; check OSXCROSS_ROOT, CPKT_OSXCROSS_HOST and any OSXCROSS_SDKROOT override'
+    install_host_mig
+  fi
+  report_target "$1"
+}
 
 print_env() {
   local target=$1 description status key value

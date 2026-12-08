@@ -440,11 +440,11 @@ the declared shared cpkt caches: checkout-local overrides would belong to the
 parent checkout and cannot be reused by the extracted source. Incompatible
 cache selections fail before extraction or release cleanup.
 
-osxcross discovery selects the newest complete `arm64-apple-darwin25.x`
-compiler prefix, including installations with only dotted executable names.
-Softline also requires that prefix's `install_name_tool` and an SDK reported by
-`osxcross-conf`. Set `OSXCROSS_ROOT` to select the installation and
-`CPKT_OSXCROSS_HOST` to select a specific prefix.
+The lifecycle resolver selects the newest complete `arm64-apple-darwin25.x`
+osxcross prefix, including installations with only dotted executable names.
+It requires the prefix's `install_name_tool` and a usable local macOS SDK.
+Set `OSXCROSS_ROOT` to select the installation, `CPKT_OSXCROSS_HOST` to select
+a specific prefix, or `OSXCROSS_SDKROOT` to select an SDK by absolute path.
 
 Linux clipboard protocol tests run without an X server. They check request and
 reply sequence wraparound, I/O failures, final property deletion for direct and
