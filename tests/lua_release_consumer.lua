@@ -1,5 +1,3 @@
-local library, module, runtime, smoke = table.unpack(arg)
-assert(package.loadlib(library, "*"))
-package.preload.softline = assert(package.loadlib(module, "luaopen_softline"))
+local runtime, smoke = table.unpack(arg)
 dofile(runtime)
 dofile(smoke)

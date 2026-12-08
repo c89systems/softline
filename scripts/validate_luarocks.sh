@@ -111,6 +111,7 @@ mkdir "$TMP_DIR/luarocks-tmp"
 )
 cmake -S "${ROOT_DIR}/cmake/lua-tests" -B "$TMP_DIR/tests" -G Ninja \
   "-DSOFTLINE_LUA_EXECUTABLE=$lua_build/lua" \
+  "-DSOFTLINE_LUA_RELEASE_SYSROOT=$CPKT_SYSROOT" \
   "-DSOFTLINE_LUA_RELEASE_SDK=$sdk_root" \
   "-DSOFTLINE_LUA_RELEASE_LIBRARY=$sdk_library" \
   "-DSOFTLINE_LUA_RELEASE_MODULE=$TMP_DIR/rocks/lib/lua/5.5/softline.so"
