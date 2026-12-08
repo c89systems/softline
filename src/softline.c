@@ -4125,6 +4125,7 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
   int focused;
   char summary[64];
   char backend_notice[192];
+  const char *approval_notice;
   int64_t now;
   impl = sl_impl(self);
   if (!impl || !render)
@@ -4148,6 +4149,10 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
                                     backend_notice, width, style) != 0)
       return -1;
   }
+  approval_notice = sl_backend_approval_notice(impl);
+  if (approval_notice &&
+      sl_render_queue_text(render, approval_notice, width, "  ", style, 0) != 0)
+    return -1;
   if (queue->len == 0 && !queue->editing.info.id)
     return 0;
   held = 0;
@@ -8473,7 +8478,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_completion_match_t completion;
     sl_key_action_t action;
-    sl_backend_pump(self);
+    int redraw_backend = sl_backend_pump(self);
     sl_edit_end(&impl->edit);
     if (!queue_dispatch)
       impl->request_queue_dispatch = 0;
@@ -8486,6 +8491,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     render_prompt =
         impl->history_search_active && search.prompt ? search.prompt : prompt;
     impl->active_prompt = render_prompt;
+    if (redraw_backend && sl_render_apply(self, render_prompt) != 0) {
+      failed = 1;
+      break;
+    }
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);

@@ -314,7 +314,7 @@ void sl_history_nav_reset(sl_impl_t *impl);
 int sl_backend_create(sl_t *self, const sl_config_t *config);
 void sl_backend_destroy(sl_t *self);
 int sl_backend_callback_active(const sl_impl_t *impl);
-void sl_backend_pump(sl_t *self);
+int sl_backend_pump(sl_t *self);
 int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode);
 int sl_backend_edit(sl_t *self, int index);
 int sl_backend_promote_newest(sl_t *self);
@@ -345,6 +345,7 @@ int sl_queue_display_ready(const sl_impl_t *impl, int64_t started, int64_t now,
                            int64_t *deadline);
 int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,
                       int *visible, char *text, size_t size);
+const char *sl_backend_approval_notice(const sl_impl_t *impl);
 int sl_queue_backend_request_impl(sl_t *, const sl_queue_request_t *,
                                   sl_queue_request_id_t *);
 int sl_queue_backend_result_impl(sl_t *, const sl_queue_result_t *);

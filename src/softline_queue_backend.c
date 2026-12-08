@@ -6,6 +6,7 @@ typedef struct {
   sl_queue_entry_t value;
   sl_prompt_id_t local_id;
   int64_t display_started;
+  int approval_handoff_failed;
 } backend_entry_t;
 
 typedef struct {
@@ -495,6 +496,9 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (before) {
       entries[index].local_id = before->local_id;
       entries[index].display_started = before->display_started;
+      if (before->approval_handoff_failed && entries[index].value.held &&
+          !strcmp(before->value.revision, entries[index].value.revision))
+        entries[index].approval_handoff_failed = 1;
       if (before->local_id == queue->approval_preview_id &&
           (strcmp(before->value.text, entries[index].value.text) ||
            before->value.mode != entries[index].value.mode))
@@ -1074,16 +1078,17 @@ static int wait_for_snapshot(sl_t *self, backend_pending_t *pending) {
   return 1;
 }
 
-void sl_backend_pump(sl_t *self) {
+int sl_backend_pump(sl_t *self) {
   sl_impl_t *impl = editor(self);
   sl_backend_t *backend = impl ? impl->backend : NULL;
   sl_queue_request_t request;
   size_t index;
+  int redraw = 0;
   if (!backend || backend->callback_active)
-    return;
+    return 0;
   request_synchronization(self);
   if (!backend->synchronized)
-    return;
+    return 0;
   for (index = 0; index < backend->pending_count; ++index) {
     backend_pending_t *pending = backend->pending + index;
     backend_entry_t *entry;
@@ -1103,8 +1108,11 @@ void sl_backend_pump(sl_t *self) {
       } else if (entry->value.held)
         approve = entry->local_id;
       request_remove(backend, index--);
-      if (approve)
-        (void)sl_backend_action(self, approve, SL_QUEUE_APPROVE);
+      if (approve &&
+          sl_backend_action(self, approve, SL_QUEUE_APPROVE) != SL_OK) {
+        entry->approval_handoff_failed = 1;
+        redraw = 1;
+      }
       continue;
     }
     if (!pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
@@ -1181,6 +1189,17 @@ void sl_backend_pump(sl_t *self) {
         sl_queue_cached_edit_begin(self, queue_index) == SL_OK)
       request_remove(backend, index--);
   }
+  return redraw;
+}
+
+const char *sl_backend_approval_notice(const sl_impl_t *impl) {
+  const sl_backend_t *backend = impl->backend;
+  size_t index;
+  if (backend)
+    for (index = 0; index < backend->count; ++index)
+      if (backend->entries[index].approval_handoff_failed)
+        return "Edit saved. Approval failed. Alt+A to review.";
+  return NULL;
 }
 
 int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,

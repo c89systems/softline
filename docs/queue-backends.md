@@ -94,6 +94,8 @@ approval after the backend acknowledges the save and the mirror contains
 that same revision and text. A queue-wide state update can arrive before the
 saved item and leaves the approval pending. A rejected or superseded
 replacement leaves approval to the operator.
+If the bridge refuses the automatic approval request, the queue panel reports
+that the edit was saved and offers Alt+A to review the held prompt.
 Late results never overwrite a newer draft. Rejected text can be recovered into
 an empty editor with Alt-E or `sl_queue_backend_recover()`, without resubmitting.
 If a deferred edit/promotion is accepted but its item has not appeared, native
