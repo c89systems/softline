@@ -39,6 +39,8 @@ TZ=UTC touch -t 198001010000 "${ZIP_STAGE}/"*
   cd "${ZIP_STAGE}"
   TZ=UTC zip -X -q "${SRC_ROCK##*/}" "${ROCKSPEC##*/}" "${SOURCE_ARCHIVE##*/}"
 )
+# Publish the finished standalone archive with the caller's umask.
+chmod =rw "${ZIP_STAGE}/${SOURCE_ARCHIVE##*/}"
 mv -fT -- "${ZIP_STAGE}/${SOURCE_ARCHIVE##*/}" "${SOURCE_ARCHIVE}"
 mv -fT -- "${ZIP_STAGE}/${SRC_ROCK##*/}" "${SRC_ROCK}"
 
