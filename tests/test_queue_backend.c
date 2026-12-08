@@ -26,6 +26,8 @@ struct bridge {
   int calls, detached, reentry, failed, stage, master, signal[2], version;
   int host_discard, changed_after_save;
   int reject_sync;
+  int wake_requests;
+  int state_before_save;
   int stops, aborts, stop_order, abort_order, reject_abort;
   sl_queue_request_id_t stop_id, abort_id;
   sl_prompt_id_t local_id;
@@ -72,7 +74,10 @@ static int request(void *context, const sl_queue_request_t *value) {
     sl_destroy(bridge->sl);
     CHECK(bridge->sl && !bridge->detached);
   }
-  return bridge->failed ? SL_ERROR_IO : SL_OK;
+  if (bridge->failed ||
+      (bridge->wake_requests && write(bridge->signal[1], "r", 1) != 1))
+    return SL_ERROR_IO;
+  return SL_OK;
 }
 
 static void detach(void *context) {
@@ -744,6 +749,130 @@ static int native_edit(int host_discard, int bound, int changed_after_save) {
   CHECK(source == SL_PROMPT_SOURCE_NONE && bridge.stage == 18 &&
         !bridge.failed && bridge.calls == (changed_after_save ? 2 : 5));
   CHECK(sl_output_stream_end(bridge.sl) == SL_OK);
+  sl_destroy(bridge.sl);
+  close(bridge.master);
+  close(slave);
+  close(bridge.signal[0]);
+  close(bridge.signal[1]);
+  return 0;
+}
+
+static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
+                            void *context) {
+  struct bridge *bridge = context;
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_result_t result = {0};
+  char byte, drain[2048];
+  CHECK(read(event->fd, &byte, 1) == 1);
+  while (read(bridge->master, drain, sizeof(drain)) > 0) {
+  }
+  entry.id = "remote/edit";
+  entry.mode = SL_PROMPT_QUEUE_MODE_STEER;
+  entry.held = 1;
+  result.request_id = bridge->request.request_id;
+  change.kind = SL_QUEUE_UPSERT;
+  change.entries = &entry;
+  change.count = change.total_count = 1;
+  change.request_id = result.request_id;
+  switch (bridge->calls) {
+  case 0:
+    CHECK(write(bridge->master, "\033a\033e", 4) == 4);
+    return SL_OK;
+  case 1:
+    CHECK(bridge->request.operation == SL_QUEUE_BEGIN_EDIT);
+    entry.revision = "v2";
+    entry.text = "original";
+    entry.edit_held = 1;
+    entry.edit_token = "owned";
+    change.previous_revision = "q1";
+    change.revision = "q2";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    result.item_id = entry.id;
+    result.item_revision = entry.revision;
+    result.edit_token = entry.edit_token;
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    CHECK(write(bridge->master, "\005!\033\r", 4) == 4);
+    return SL_OK;
+  case 2:
+    CHECK(bridge->request.operation == SL_QUEUE_END_EDIT);
+    CHECK(!strcmp(bridge->text, "original!"));
+    result.item_id = entry.id;
+    result.item_revision = "v3";
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    if (bridge->state_before_save) {
+      /* The acknowledgement and a queue-wide change precede the item delta. */
+      change.kind = SL_QUEUE_STATE;
+      change.previous_revision = "q2";
+      change.revision = "q3";
+      change.entries = NULL;
+      change.count = 0;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    }
+    return SL_OK;
+  case 3:
+    CHECK(bridge->request.operation == SL_QUEUE_SYNCHRONIZE);
+    entry.revision = "v3";
+    entry.text = "original!";
+    if (bridge->state_before_save) {
+      change.previous_revision = "q3";
+      change.revision = "q4";
+      change.request_id = 0;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    } else {
+      /* Recover a dropped item update with a fresh snapshot. */
+      CHECK(snapshot(sl, "q3", &entry, 1) == SL_OK);
+    }
+    return sl_queue_backend_result(sl, &result);
+  case 4:
+    CHECK(bridge->request.operation == SL_QUEUE_APPROVE);
+    CHECK(!strcmp(bridge->revision, "v3"));
+    entry.revision = "v4";
+    entry.text = "original!";
+    entry.held = 0;
+    change.previous_revision = bridge->state_before_save ? "q4" : "q3";
+    change.revision = bridge->state_before_save ? "q5" : "q4";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    result.item_id = entry.id;
+    result.item_revision = entry.revision;
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    CHECK(write(bridge->master, "\004", 1) == 1);
+    return SL_OK;
+  default:
+    return SL_ERROR_INVALID;
+  }
+}
+
+static int recover_saved_edit(int state_before_save) {
+  struct bridge bridge = {0};
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entry = {0};
+  sl_prompt_queue_entry_info_t info;
+  sl_prompt_source_t source;
+  sl_watch_id_t watch;
+  int slave;
+  CHECK(openpty(&bridge.master, &slave, NULL, NULL, &size) == 0);
+  CHECK(fcntl(bridge.master, F_SETFL, O_NONBLOCK) == 0 &&
+        pipe(bridge.signal) == 0);
+  bridge.wake_requests = 1;
+  bridge.state_before_save = state_before_save;
+  CHECK(create(&bridge, slave, slave, 8));
+  CHECK(sl_set_prompt_queue_profile(
+            bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  CHECK(sl_set_prompt_queue_display_delay(bridge.sl, 0) == SL_OK);
+  entry.id = "remote/edit";
+  entry.revision = "v1";
+  entry.text = "original";
+  entry.mode = SL_PROMPT_QUEUE_MODE_STEER;
+  entry.held = 1;
+  CHECK(snapshot(bridge.sl, "q1", &entry, 1) == SL_OK);
+  CHECK(sl_watch_add(bridge.sl, bridge.signal[0], SL_WATCH_READ,
+                     watch_saved_edit, &bridge, &watch) == SL_OK);
+  CHECK(write(bridge.signal[1], "s", 1) == 1);
+  CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
+  CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_EOF);
+  CHECK(source == SL_PROMPT_SOURCE_NONE && bridge.calls == 4);
+  CHECK(sl_prompt_queue_info(bridge.sl, 0, &info) == SL_OK && !info.held);
   sl_destroy(bridge.sl);
   close(bridge.master);
   close(slave);
@@ -1683,5 +1812,6 @@ int main(int argc, char **argv) {
   return api() || failures() || fifo() || native() || native_edit(0, 0, 0) ||
          native_edit(1, 0, 0) || native_edit(1, 1, 0) || native_edit(1, 0, 1) ||
          delayed_edit(0) || delayed_edit(1) || delayed_edit(2) ||
-         delayed_edit(3) || delayed_edit(4);
+         delayed_edit(3) || delayed_edit(4) || recover_saved_edit(0) ||
+         recover_saved_edit(1);
 }

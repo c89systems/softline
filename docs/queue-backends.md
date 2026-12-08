@@ -91,8 +91,9 @@ draft clears, while a provisional record preserves its text until an outcome.
 During an edit, Enter saves with the existing intent and hold. Alt-Enter saves
 and requests steering delivery. For a held edit, Softline also issues an
 approval after the backend acknowledges the save and the mirror contains
-that same revision and text. A rejected or superseded replacement leaves
-approval to the operator.
+that same revision and text. A queue-wide state update can arrive before the
+saved item and leaves the approval pending. A rejected or superseded
+replacement leaves approval to the operator.
 Late results never overwrite a newer draft. Rejected text can be recovered into
 an empty editor with Alt-E or `sl_queue_backend_recover()`, without resubmitting.
 If a deferred edit/promotion is accepted but its item has not appeared, native

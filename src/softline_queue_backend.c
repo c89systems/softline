@@ -477,6 +477,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   sl_prompt_queue_t *queue = &impl->prompt_queue;
   sl_backend_t *backend = impl->backend;
   sl_prompt_queue_entry_t *items, edited;
+  const char *changed_item = NULL;
   sl_prompt_id_t serial = queue->serial;
   size_t index, other, used = 0;
   int editing_index = -1;
@@ -551,15 +552,23 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     backend->needs_sync = 0;
     backend->sync_pending = 0;
   }
-  for (index = 0; index < backend->pending_count; ++index)
-    if (backend->pending[index].value.request_id == change->request_id)
-      backend->pending[index].seen = 1;
-    else if (change->kind == SL_QUEUE_SNAPSHOT &&
-             !backend->pending[index].pending &&
-             backend->pending[index].status == SL_QUEUE_ACCEPTED &&
-             (backend->pending[index].value.operation == SL_QUEUE_BEGIN_EDIT ||
-              backend->pending[index].sync_requested))
-      backend->pending[index].seen = 1;
+  if (change->kind == SL_QUEUE_UPSERT)
+    changed_item = change->entries[0].id;
+  else if (change->kind == SL_QUEUE_REMOVE)
+    changed_item = change->item_id;
+  for (index = 0; index < backend->pending_count; ++index) {
+    backend_pending_t *pending = backend->pending + index;
+    /* A save can cause a queue-wide change before its item delta arrives. */
+    if (pending->value.request_id == change->request_id &&
+        (!pending->want_approve ||
+         (changed_item && !strcmp(changed_item, pending->value.item_id))))
+      pending->seen = 1;
+    else if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
+             pending->status == SL_QUEUE_ACCEPTED &&
+             (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
+              pending->sync_requested))
+      pending->seen = 1;
+  }
   return SL_OK;
 invalid:
   for (index = 0; index < used; ++index)
@@ -1031,19 +1040,36 @@ void sl_backend_cancel_waiting(sl_impl_t *impl) {
   }
 }
 
+static void request_synchronization(sl_t *self) {
+  sl_backend_t *backend = editor(self)->backend;
+  sl_queue_request_t request = {0};
+  size_t index;
+  if (!backend->needs_sync || backend->sync_pending)
+    return;
+  /* The previous snapshot can arrive before its acknowledgement. Wait for
+   * that reserved request slot to become available. */
+  for (index = 0; index < backend->pending_count; ++index)
+    if (backend->pending[index].value.operation == SL_QUEUE_SYNCHRONIZE)
+      return;
+  request.operation = SL_QUEUE_SYNCHRONIZE;
+  if (sl_queue_backend_request_impl(self, &request, NULL) != SL_OK)
+    backend->needs_sync = 0;
+}
+
 /* Results can precede ordered state. Query once after acceptance rather than
  * trusting a pre-acceptance reconnect snapshot or waiting for a lost delta. */
 static int wait_for_snapshot(sl_t *self, backend_pending_t *pending) {
   sl_backend_t *backend = editor(self)->backend;
+  if (!backend->sync_pending && !pending->sync_requested) {
+    pending->sync_requested = 1;
+    backend->needs_sync = 1;
+    request_synchronization(self);
+  }
   if (pending->sync_requested && !backend->sync_pending &&
       !backend->needs_sync) {
     (void)error(self, SL_ERROR_NOT_READY,
                 "accepted item is unavailable; queue synchronization failed");
     return 0;
-  }
-  if (!backend->sync_pending && !pending->sync_requested) {
-    pending->sync_requested = 1;
-    backend->needs_sync = 1;
   }
   return 1;
 }
@@ -1055,21 +1081,7 @@ void sl_backend_pump(sl_t *self) {
   size_t index;
   if (!backend || backend->callback_active)
     return;
-  if (backend->needs_sync && !backend->sync_pending) {
-    int outstanding = 0;
-    for (index = 0; index < backend->pending_count; ++index)
-      if (backend->pending[index].value.operation == SL_QUEUE_SYNCHRONIZE)
-        outstanding = 1;
-    /* The previous snapshot can arrive before its request's acknowledgement.
-     * Wait for that reserved control slot rather than treating it as failure.
-     */
-    if (!outstanding) {
-      memset(&request, 0, sizeof(request));
-      request.operation = SL_QUEUE_SYNCHRONIZE;
-      if (sl_queue_backend_request_impl(self, &request, NULL) != SL_OK)
-        backend->needs_sync = 0;
-    }
-  }
+  request_synchronization(self);
   if (!backend->synchronized)
     return;
   for (index = 0; index < backend->pending_count; ++index) {
