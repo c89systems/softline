@@ -251,7 +251,9 @@ Disabling it does not revoke approvals. `sl_get_auto_approval()` / Lua
 Softline renders and handles inline approval controls. The oldest held entry
 is offered only when the input buffer is empty and pending terminal input has
 been consumed; paste, history search and an active queued edit defer it.
-A nonempty draft defers a new question and shows a passive pending count.
+A nonempty draft defers new inline questions and shows a passive pending count.
+Alt-A can open the oldest held entry in the review dialog while preserving the
+draft and cursor.
 Once offered, a question stays visible when typing resumes; the input keeps
 its contents, cursor and keyboard focus. Sending or clearing a draft permits
 a new question at the next empty input boundary. Editing, requeueing, cancellation

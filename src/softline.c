@@ -601,16 +601,21 @@ static int sl_prompt_held_index(const sl_impl_t *impl, sl_prompt_id_t id) {
   return -1;
 }
 
-/* Legacy approvals normally focus at an empty editing boundary. The explicit
- * review cycle can also focus its oldest item while a draft is present. */
-static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
-  if (!impl || !impl->active_readline ||
-      (impl->len && !(impl->prompt_queue.approval_review &&
-                      impl->prompt_queue.approval_focused)) ||
-      impl->prompt_queue.editing.info.id || impl->history_search_active ||
-      impl->bracketed_paste)
+static int sl_prompt_review_index(const sl_impl_t *impl, sl_prompt_id_t id) {
+  if (!impl || !impl->active_readline || impl->prompt_queue.editing.info.id ||
+      impl->history_search_active || impl->bracketed_paste)
     return -1;
   return sl_prompt_held_index(impl, id);
+}
+
+/* Offer inline approvals at an empty editing boundary. Explicit review can
+ * keep a held item focused while the operator's draft is present. */
+static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
+  if (impl && impl->len &&
+      !(impl->prompt_queue.approval_review &&
+        impl->prompt_queue.approval_focused))
+    return -1;
+  return sl_prompt_review_index(impl, id);
 }
 
 static char *sl_prompt_queue_deliver_raw(sl_prompt_queue_t *queue, int index) {
@@ -8310,10 +8315,7 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     return SL_OK;
   else if (*key == SL_KEY_ALT_A && (impl->forms || sl_queue_reviewing(impl))) {
     int after_last = impl->form && !impl->form->next;
-    int queue_index = after_last && !impl->prompt_queue.editing.info.id &&
-                              !impl->history_search_active
-                          ? sl_prompt_held_index(impl, 0)
-                          : -1;
+    int queue_index = after_last ? sl_prompt_review_index(impl, 0) : -1;
     impl->prompt_queue.approval_focused = 0;
     impl->prompt_queue.approval_review = 0;
     sl_form_cycle(self);
@@ -8916,15 +8918,16 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           sl_prompt_queue_bell(impl);
         break;
       }
-      if (key == SL_KEY_ALT_A &&
-          sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0) {
-        int index =
-            sl_prompt_approval_index(impl, impl->prompt_queue.approval_id);
-        impl->prompt_queue.approval_id =
-            impl->prompt_queue.items[index].info.id;
-        impl->prompt_queue.approval_focused = 1;
-        impl->prompt_queue.approval_review = 0;
-        break;
+      if (key == SL_KEY_ALT_A) {
+        int index = sl_prompt_review_index(impl, 0);
+        if (index >= 0) {
+          impl->prompt_queue.approval_id =
+              impl->prompt_queue.items[index].info.id;
+          impl->prompt_queue.approval_focused = 1;
+          impl->prompt_queue.approval_review = impl->len != 0;
+          impl->prompt_queue.approval_reject = 0;
+          break;
+        }
       }
       impl->prompt_queue.approval_focused = 0;
       if (impl->history_search_active) {

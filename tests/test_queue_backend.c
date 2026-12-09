@@ -794,7 +794,12 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     CHECK(sl_queue_backend_entry(sl, 0, &saved) == SL_OK && saved.held &&
           !strcmp(saved.revision, rejected ? "v4" : "v3") &&
           !strcmp(saved.text, "original!"));
-    CHECK(write(bridge->master, "\033a\033y", 4) == 4);
+    if (rejected) {
+      CHECK(!strcmp(sl_buffer(sl), "new draft") && sl_cursor(sl) == 3);
+      CHECK(write(bridge->master, "\033ax", 3) == 3);
+    } else {
+      CHECK(write(bridge->master, "\033a\033y", 4) == 4);
+    }
     return SL_OK;
   }
   entry.id = "remote/edit";
@@ -861,6 +866,8 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
                   rejected && bridge->calls == 5 ? "v4" : "v3"));
     entry.text = "original!";
     if (rejected && bridge->calls == 4) {
+      CHECK(sl_set_buffer(sl, "new draft") == SL_OK);
+      CHECK(sl_set_cursor(sl, 3) == SL_OK);
       result.status = SL_QUEUE_REJECTED;
       result.reason = "approval revision changed";
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
@@ -872,6 +879,8 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       CHECK(write(bridge->signal[1], "f", 1) == 1);
       return SL_OK;
     }
+    if (rejected)
+      CHECK(!strcmp(sl_buffer(sl), "new draft") && sl_cursor(sl) == 3);
     entry.revision = rejected ? "v5" : "v4";
     entry.held = 0;
     change.previous_revision =
@@ -882,7 +891,10 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     result.item_id = entry.id;
     result.item_revision = entry.revision;
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-    CHECK(write(bridge->master, "\004", 1) == 1);
+    if (rejected)
+      CHECK(write(bridge->master, "\001\013\004", 3) == 3);
+    else
+      CHECK(write(bridge->master, "\004", 1) == 1);
     return SL_OK;
   default:
     return SL_ERROR_INVALID;
