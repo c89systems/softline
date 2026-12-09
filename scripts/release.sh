@@ -33,18 +33,18 @@ fi
 # Ordinary host/hardening proof stays in the checkout. Delivered source owns
 # the native Release lane; other target configurations retain their own graph.
 make -C "$ROOT_DIR" prerelease-runtime-checks
-"$ROOT_DIR/scripts/package-source.sh"
-version=$("$ROOT_DIR/scripts/release_version.sh")
-source=$("$ROOT_DIR/scripts/extract-release-source.sh" \
-  "$ROOT_DIR/dist/softline-$version.tar.gz" "$ROOT_DIR/build/release-source")
-SOFTLINE_PACKAGE_TARGETS=x86_64-linux-gnu SOFTLINE_REQUIRE_DARWIN=0 "$source/scripts/package.sh"
-mv -- "$source/dist/softline-$version-x86_64-linux-gnu.tar.gz" "$ROOT_DIR/dist/"
 source "$ROOT_DIR/scripts/release-targets.sh"
 cross_targets=
 for target in $SOFTLINE_RELEASE_TARGETS; do
   [[ "$target" == x86_64-linux-gnu ]] || cross_targets+=" $target"
 done
 SOFTLINE_PACKAGE_TARGETS="$cross_targets" SOFTLINE_REQUIRE_DARWIN=1 "$ROOT_DIR/scripts/package.sh"
+"$ROOT_DIR/scripts/package-source.sh"
+version=$("$ROOT_DIR/scripts/release_version.sh")
+source=$("$ROOT_DIR/scripts/extract-release-source.sh" \
+  "$ROOT_DIR/dist/softline-$version.tar.gz" "$ROOT_DIR/build/release-source")
+SOFTLINE_PACKAGE_TARGETS=x86_64-linux-gnu SOFTLINE_REQUIRE_DARWIN=0 "$source/scripts/package.sh"
+mv -- "$source/dist/softline-$version-x86_64-linux-gnu.tar.gz" "$ROOT_DIR/dist/"
 "$ROOT_DIR/scripts/release_lua_artifacts.sh"
 "$ROOT_DIR/scripts/package-checksums.sh" all
 "$ROOT_DIR/scripts/package-verify.sh"

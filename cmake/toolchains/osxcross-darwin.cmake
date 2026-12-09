@@ -20,11 +20,7 @@ function(_softline_osxcross_value key output)
 endfunction()
 
 _softline_osxcross_value(status _softline_osxcross_status)
-# An optional packaging probe checks the local Apple tools before provisioning
-# MIG. The resolver reports a root for that case, even if MIG is still missing.
-if(NOT _softline_osxcross_status STREQUAL "ready" AND
-    (NOT CMAKE_SCRIPT_MODE_FILE OR NOT SOFTLINE_DARWIN_LOCAL_PROBE OR
-     NOT _softline_osxcross_description MATCHES "(^|\n)root=[^\r\n]+"))
+if(NOT _softline_osxcross_status STREQUAL "ready")
   message(FATAL_ERROR
     "Darwin osxcross toolchain is unavailable:\n${_softline_osxcross_description}")
 endif()

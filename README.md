@@ -445,6 +445,8 @@ osxcross prefix, including installations with only dotted executable names.
 It requires the prefix's `install_name_tool` and a usable local macOS SDK.
 Set `OSXCROSS_ROOT` to select the installation, `CPKT_OSXCROSS_HOST` to select
 a specific prefix, or `OSXCROSS_SDKROOT` to select an SDK by absolute path.
+An unusable explicit SDK selection stops packaging. When Darwin is selected,
+packaging compiles, links, and inspects a Mach-O smoke executable before staging.
 
 Linux clipboard protocol tests run without an X server. They check request and
 reply sequence wraparound, I/O failures, final property deletion for direct and
