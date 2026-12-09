@@ -6,6 +6,7 @@ typedef struct {
   sl_queue_entry_t value;
   sl_prompt_id_t local_id;
   int64_t display_started;
+  sl_queue_request_id_t automatic_approval_id;
   int automatic_approval_failed;
 } backend_entry_t;
 
@@ -14,7 +15,6 @@ typedef struct {
   sl_queue_request_lease_t *lease;
   int64_t display_started;
   int pending, seen, want_edit, want_steer, want_approve, abandoned;
-  int automatic_approval;
   int sync_requested;
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
@@ -452,9 +452,11 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   }
   if (result->reason)
     (void)error(self, SL_OK, result->reason);
-  if (result->status == SL_QUEUE_REJECTED && pending->automatic_approval) {
+  if (result->status == SL_QUEUE_REJECTED &&
+      pending->value.operation == SL_QUEUE_APPROVE) {
     backend_entry_t *entry = find(backend, pending->value.item_id);
-    if (entry && entry->value.held)
+    if (entry && entry->value.held &&
+        entry->automatic_approval_id == result->request_id)
       entry->automatic_approval_failed = 1;
   }
   if (result->status == SL_QUEUE_ACCEPTED) {
@@ -502,8 +504,12 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (before) {
       entries[index].local_id = before->local_id;
       entries[index].display_started = before->display_started;
-      entries[index].automatic_approval_failed =
-          before->automatic_approval_failed && entries[index].value.held;
+      if (entries[index].value.held &&
+          !strcmp(before->value.text, entries[index].value.text)) {
+        entries[index].automatic_approval_id = before->automatic_approval_id;
+        entries[index].automatic_approval_failed =
+            before->automatic_approval_failed;
+      }
       if (before->local_id == queue->approval_preview_id &&
           (strcmp(before->value.text, entries[index].value.text) ||
            before->value.mode != entries[index].value.mode))
@@ -550,17 +556,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   queue->editing_index = editing_index < 0 ? 0 : editing_index;
   queue->stopped = change->stopped;
   queue->auto_approval = change->auto_approval;
-  entries_free(backend->entries, backend->count);
-  backend->entries = entries;
-  backend->count = count;
-  backend->total = change->total_count;
-  free(backend->revision);
-  backend->revision = revision;
-  backend->synchronized = 1;
-  if (change->kind == SL_QUEUE_SNAPSHOT) {
-    backend->needs_sync = 0;
-    backend->sync_pending = 0;
-  }
+  /* The caller can borrow these IDs from the current mirror. */
   if (change->kind == SL_QUEUE_UPSERT)
     changed_item = change->entries[0].id;
   else if (change->kind == SL_QUEUE_REMOVE)
@@ -577,6 +573,17 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
              (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
               pending->sync_requested))
       pending->seen = 1;
+  }
+  entries_free(backend->entries, backend->count);
+  backend->entries = entries;
+  backend->count = count;
+  backend->total = change->total_count;
+  free(backend->revision);
+  backend->revision = revision;
+  backend->synchronized = 1;
+  if (change->kind == SL_QUEUE_SNAPSHOT) {
+    backend->needs_sync = 0;
+    backend->sync_pending = 0;
   }
   return SL_OK;
 invalid:
@@ -1105,17 +1112,22 @@ int sl_backend_pump(sl_t *self) {
       if (!entry || strcmp(entry->value.revision, pending->result_revision) ||
           entry->value.edit_held ||
           strcmp(entry->value.text, pending->value.text)) {
-        if (!pending->seen && wait_for_snapshot(self, pending))
+        if (!pending->seen) {
+          /* A refused snapshot cannot disprove a save. The live subscription
+           * can still deliver its revision without another recovery request. */
+          if (!pending->sync_requested)
+            (void)wait_for_snapshot(self, pending);
           continue;
-        if (pending->seen)
-          (void)error(self, SL_ERROR_CONFLICT,
-                      "saved draft changed before it could be approved");
+        }
+        (void)error(self, SL_ERROR_CONFLICT,
+                    "saved draft changed before it could be approved");
       } else if (entry->value.held)
         approve = entry->local_id;
       request_remove(backend, index--);
       if (approve) {
         if (sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
-          backend->pending[backend->pending_count - 1].automatic_approval = 1;
+          entry->automatic_approval_id =
+              backend->pending[backend->pending_count - 1].value.request_id;
         } else {
           entry->automatic_approval_failed = 1;
           redraw = 1;

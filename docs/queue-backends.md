@@ -97,13 +97,17 @@ replacement leaves approval to the operator.
 If the bridge refuses or the backend rejects the automatic approval, the queue
 panel reports that the edit was saved. Alt+A reviews the oldest held prompt
 while preserving any newer draft and its cursor.
+The notice follows the saved text through metadata updates and clears when
+that text is replaced or the hold is lifted.
 Late results never overwrite a newer draft. Rejected text can be recovered into
 an empty editor with Alt-E or `sl_queue_backend_recover()`, without resubmitting.
 If a deferred edit/promotion is accepted but its item has not appeared, native
 dispatch requests one fresh snapshot after acceptance. Absence in that view
 retires the intent and releases deferred input; consumed work is never recreated.
-A refused or rejected synchronization also releases that intent without retrying
-the offer. Ordinary deltas do not cancel an outstanding snapshot request.
+A refused or rejected synchronization releases deferred edit or promotion
+input without retrying the offer. An automatic approval still waits for the
+saved revision on the synchronized subscription. Ordinary deltas do not
+cancel an outstanding snapshot request.
 
 Alt-E requests an exact ID/revision hold; only an acknowledged owned hold opens
 the edit. A claim that wins leaves the editor untouched. Nonempty submission

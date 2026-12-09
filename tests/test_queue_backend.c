@@ -24,8 +24,11 @@
 enum approval_outcome {
   APPROVAL_ACCEPTED,
   APPROVAL_REFUSED,
-  APPROVAL_REJECTED
+  APPROVAL_REJECTED,
+  APPROVAL_REPLACED
 };
+
+enum sync_outcome { SYNC_SNAPSHOT, SYNC_REFUSED, SYNC_REJECTED };
 
 struct bridge {
   sl_t *sl;
@@ -35,6 +38,8 @@ struct bridge {
   int wake_requests;
   int state_before_save;
   enum approval_outcome approval_outcome;
+  enum sync_outcome save_sync;
+  sl_queue_request_id_t save_request;
   int stops, aborts, stop_order, abort_order, reject_abort;
   sl_queue_request_id_t stop_id, abort_id;
   sl_prompt_id_t local_id;
@@ -61,6 +66,11 @@ static int request(void *context, const sl_queue_request_t *value) {
   bridge->request = *value;
   if (bridge->reject_sync && value->operation == SL_QUEUE_SYNCHRONIZE)
     return SL_ERROR_NOT_READY;
+  if (value->operation == SL_QUEUE_SYNCHRONIZE &&
+      bridge->save_sync == SYNC_REFUSED) {
+    CHECK(write(bridge->signal[1], "d", 1) == 1);
+    return SL_ERROR_NOT_READY;
+  }
   snprintf(bridge->text, sizeof(bridge->text), "%s",
            value->text ? value->text : "");
   snprintf(bridge->id, sizeof(bridge->id), "%s",
@@ -775,13 +785,16 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   sl_queue_entry_t entry = {0};
   sl_queue_change_t change = {0};
   sl_queue_result_t result = {0};
-  int rejected = bridge->approval_outcome == APPROVAL_REJECTED;
+  int replaced = bridge->approval_outcome == APPROVAL_REPLACED;
+  int rejected = bridge->approval_outcome == APPROVAL_REJECTED || replaced;
+  int save_delta;
   const char *saved_queue_revision = bridge->state_before_save ? "q4" : "q3";
   const char *advanced_queue_revision = bridge->state_before_save ? "q5" : "q4";
   char byte, drain[2048];
   size_t used = 0;
   ssize_t n;
   CHECK(read(event->fd, &byte, 1) == 1);
+  save_delta = byte == 'd';
   while (used < sizeof(drain) - 1 && (n = read(bridge->master, drain + used,
                                                sizeof(drain) - 1 - used)) > 0) {
     used += (size_t)n;
@@ -794,12 +807,21 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     CHECK(sl_queue_backend_entry(sl, 0, &saved) == SL_OK && saved.held &&
           !strcmp(saved.revision, rejected ? "v4" : "v3") &&
           !strcmp(saved.text, "original!"));
-    if (rejected) {
+    if (replaced) {
+      CHECK(write(bridge->master, "\033e", 2) == 2);
+    } else if (rejected) {
       CHECK(!strcmp(sl_buffer(sl), "new draft") && sl_cursor(sl) == 3);
       CHECK(write(bridge->master, "\033ax", 3) == 3);
     } else {
       CHECK(write(bridge->master, "\033a\033y", 4) == 4);
     }
+    return SL_OK;
+  }
+  if (byte == 'v') {
+    drain[used] = '\0';
+    CHECK(strstr(drain, "Replacement saved"));
+    CHECK(!strstr(drain, "Approval failed"));
+    CHECK(write(bridge->master, "\004", 1) == 1);
     return SL_OK;
   }
   entry.id = "remote/edit";
@@ -832,6 +854,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   case 2:
     CHECK(bridge->request.operation == SL_QUEUE_END_EDIT);
     CHECK(!strcmp(bridge->text, "original!"));
+    bridge->save_request = result.request_id;
     result.item_id = entry.id;
     result.item_revision = "v3";
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
@@ -847,27 +870,54 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     return SL_OK;
   case 3:
     CHECK(bridge->request.operation == SL_QUEUE_SYNCHRONIZE);
+    if (!save_delta && bridge->save_sync == SYNC_REJECTED) {
+      result.status = SL_QUEUE_REJECTED;
+      CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      CHECK(write(bridge->signal[1], "d", 1) == 1);
+      return SL_OK;
+    }
     entry.revision = "v3";
     entry.text = "original!";
-    if (bridge->state_before_save) {
-      change.previous_revision = "q3";
-      change.revision = "q4";
-      change.request_id = 0;
+    if (bridge->state_before_save || save_delta) {
+      sl_queue_entry_t borrowed;
+      CHECK(sl_queue_backend_entry(sl, 0, &borrowed) == SL_OK);
+      entry.id = borrowed.id;
+      change.previous_revision = bridge->state_before_save ? "q3" : "q2";
+      change.revision = saved_queue_revision;
+      change.request_id = save_delta ? 0 : bridge->save_request;
       CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
     } else {
       /* Recover a dropped item update with a fresh snapshot. */
       CHECK(snapshot(sl, "q3", &entry, 1) == SL_OK);
     }
-    return sl_queue_backend_result(sl, &result);
+    return save_delta ? SL_OK : sl_queue_backend_result(sl, &result);
   case 4:
   case 5:
+    if (replaced && bridge->calls == 5) {
+      CHECK(bridge->request.operation == SL_QUEUE_BEGIN_EDIT);
+      entry.revision = "v5";
+      entry.text = "original!";
+      entry.edit_held = 1;
+      entry.edit_token = "second";
+      change.previous_revision = advanced_queue_revision;
+      change.revision = "q5";
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      result.item_id = entry.id;
+      result.item_revision = entry.revision;
+      result.edit_token = entry.edit_token;
+      CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      CHECK(write(bridge->master, "\001\013replacement\r", 14) == 14);
+      return SL_OK;
+    }
     CHECK(bridge->request.operation == SL_QUEUE_APPROVE);
     CHECK(!strcmp(bridge->revision,
                   rejected && bridge->calls == 5 ? "v4" : "v3"));
     entry.text = "original!";
     if (rejected && bridge->calls == 4) {
-      CHECK(sl_set_buffer(sl, "new draft") == SL_OK);
-      CHECK(sl_set_cursor(sl, 3) == SL_OK);
+      if (!replaced) {
+        CHECK(sl_set_buffer(sl, "new draft") == SL_OK);
+        CHECK(sl_set_cursor(sl, 3) == SL_OK);
+      }
       result.status = SL_QUEUE_REJECTED;
       result.reason = "approval revision changed";
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
@@ -896,13 +946,29 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     else
       CHECK(write(bridge->master, "\004", 1) == 1);
     return SL_OK;
+  case 6:
+    CHECK(replaced && bridge->request.operation == SL_QUEUE_END_EDIT);
+    CHECK(!bridge->request.enabled && !strcmp(bridge->text, "replacement"));
+    entry.revision = "v6";
+    entry.text = "replacement";
+    change.previous_revision = "q5";
+    change.revision = "q6";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    result.item_id = entry.id;
+    result.item_revision = entry.revision;
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    CHECK(sl_set_prompt_theme(sl, SL_PROMPT_THEME_PLAIN) == SL_OK);
+    CHECK(sl_set_status_message(sl, "Replacement saved") == SL_OK);
+    CHECK(write(bridge->signal[1], "v", 1) == 1);
+    return SL_OK;
   default:
     return SL_ERROR_INVALID;
   }
 }
 
 static int recover_saved_edit(int state_before_save,
-                              enum approval_outcome outcome) {
+                              enum approval_outcome outcome,
+                              enum sync_outcome sync) {
   struct bridge bridge = {0};
   struct winsize size = {24, 80, 0, 0};
   sl_queue_entry_t entry = {0};
@@ -916,6 +982,7 @@ static int recover_saved_edit(int state_before_save,
   bridge.wake_requests = 1;
   bridge.state_before_save = state_before_save;
   bridge.approval_outcome = outcome;
+  bridge.save_sync = sync;
   CHECK(create(&bridge, slave, slave, 8));
   CHECK(sl_set_prompt_queue_profile(
             bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
@@ -932,8 +999,11 @@ static int recover_saved_edit(int state_before_save,
   CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
   CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_EOF);
   CHECK(source == SL_PROMPT_SOURCE_NONE &&
-        bridge.calls == (outcome == APPROVAL_ACCEPTED ? 4 : 5));
-  CHECK(sl_prompt_queue_info(bridge.sl, 0, &info) == SL_OK && !info.held);
+        bridge.calls == (outcome == APPROVAL_ACCEPTED   ? 4
+                         : outcome == APPROVAL_REPLACED ? 6
+                                                        : 5));
+  CHECK(sl_prompt_queue_info(bridge.sl, 0, &info) == SL_OK &&
+        info.held == (outcome == APPROVAL_REPLACED));
   sl_destroy(bridge.sl);
   close(bridge.master);
   close(slave);
@@ -1874,8 +1944,11 @@ int main(int argc, char **argv) {
          native_edit(1, 0, 0) || native_edit(1, 1, 0) || native_edit(1, 0, 1) ||
          delayed_edit(0) || delayed_edit(1) || delayed_edit(2) ||
          delayed_edit(3) || delayed_edit(4) ||
-         recover_saved_edit(0, APPROVAL_ACCEPTED) ||
-         recover_saved_edit(1, APPROVAL_ACCEPTED) ||
-         recover_saved_edit(0, APPROVAL_REFUSED) ||
-         recover_saved_edit(0, APPROVAL_REJECTED);
+         recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
+         recover_saved_edit(1, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
+         recover_saved_edit(0, APPROVAL_REFUSED, SYNC_SNAPSHOT) ||
+         recover_saved_edit(0, APPROVAL_REJECTED, SYNC_SNAPSHOT) ||
+         recover_saved_edit(0, APPROVAL_REPLACED, SYNC_SNAPSHOT) ||
+         recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REFUSED) ||
+         recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REJECTED);
 }
