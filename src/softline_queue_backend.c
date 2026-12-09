@@ -568,6 +568,12 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
         (!pending->want_approve ||
          (changed_item && !strcmp(changed_item, pending->value.item_id))))
       pending->seen = 1;
+    /* A later update can replace this revision before the next editor pump. */
+    else if (change->kind == SL_QUEUE_UPSERT && pending->want_approve &&
+             !pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
+             !strcmp(changed_item, pending->result_id) &&
+             !strcmp(change->entries[0].revision, pending->result_revision))
+      pending->seen = 1;
     else if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
              pending->status == SL_QUEUE_ACCEPTED &&
              (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||

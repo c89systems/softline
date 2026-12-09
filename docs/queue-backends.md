@@ -92,8 +92,10 @@ During an edit, Enter saves with the existing intent and hold. Alt-Enter saves
 and requests steering delivery. For a held edit, Softline also issues an
 approval after the backend acknowledges the save and the mirror contains
 that same revision and text. A queue-wide state update can arrive before the
-saved item and leaves the approval pending. A rejected or superseded
-replacement leaves approval to the operator.
+saved item and leaves the approval pending. If another update supersedes the
+observed saved revision before dispatch, Softline releases the request slot
+and leaves approval to the operator. A rejected save also leaves approval
+to the operator.
 If the bridge refuses or the backend rejects the automatic approval, the queue
 panel reports that the edit was saved. Alt+A reviews the oldest held prompt
 while preserving any newer draft and its cursor.
