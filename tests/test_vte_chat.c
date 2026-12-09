@@ -362,7 +362,17 @@ static int approval_case(const char *example, const char *kind) {
       REQUIRE(strstr(s.text, "A 4 awaiting approval / Alt-A focus"));
       REQUIRE(strstr(s.text, "  Demo queued request #1:"));
       REQUIRE(s.column == 7);
-      send_input(&c, "\033a\033y\033n!");
+      send_input(&c, "\002\002");
+      REQUIRE(wait_column(&c, 5) == 0);
+      send_input(&c, "\033a");
+      REQUIRE(wait_frame(&c, "x choose", NULL, 0, 2) == 0);
+      s = frame(&c);
+      REQUIRE(strstr(s.text, "Demo queued request #1:"));
+      send_input(&c, "\033");
+      REQUIRE(wait_frame(&c, "A 4 awaiting approval / Alt-A focus", "> draft\n",
+                         0, 2) == 0);
+      REQUIRE(frame(&c).column == 5);
+      send_input(&c, "\033n!");
       REQUIRE(wait_frame(&c, NULL, "> !\n", 0, 2) == 0);
       s = frame(&c);
       REQUIRE(strstr(s.text, "A 4 awaiting approval / Alt-A focus"));
@@ -372,7 +382,7 @@ static int approval_case(const char *example, const char *kind) {
        * the clear without approving/rejecting the visible queued request. */
       send_input(&c, "\037\037");
       REQUIRE(wait_frame(&c, NULL, "> draft\n", 0, 2) == 0);
-      send_input(&c, "\025");
+      send_input(&c, "\005\025");
       REQUIRE(wait_frame(&c, "A 4 awaiting approval", "> \n", 0, 2) == 0);
     } else {
       int edit;
