@@ -596,8 +596,8 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
                        &host->retry) == SL_OK);
     CHECK(sl_form_focus(host->retry) == SL_OK);
     CHECK(sl_form_focus(host->provider) == SL_ERROR_NOT_READY);
-    /* A key becoming readable during this watch still belongs to chat. */
-    CHECK(write(host->master, "x", 1) == 1);
+    /* Ctrl+Space is ignored, but its NUL byte does not end the input drain. */
+    CHECK(write(host->master, "\0x", 2) == 2);
     return SL_OK;
   default:
     return SL_ERROR_INVALID;

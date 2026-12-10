@@ -7188,7 +7188,7 @@ static int sl_read_utf8_input(sl_t *self, char first, char *buf, size_t *len) {
   return 0;
 }
 
-static int sl_read_key(sl_t *self) {
+static int sl_read_key(sl_t *self, int *idle_read) {
   sl_impl_t *impl;
   char ch;
   ssize_t n;
@@ -7197,6 +7197,7 @@ static int sl_read_key(sl_t *self) {
     return SL_KEY_NONE;
   errno = 0;
   n = sl_read_input_byte(self, &ch, -1);
+  *idle_read = n == 0;
   if (n <= 0)
     return SL_KEY_NONE;
   if (ch != '\033')
@@ -8477,6 +8478,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int deferred_input = 0;
     int binding_done = 0;
     int completion_committed = 0;
+    int idle_read = 0;
     int review_key;
     sl_completion_match_t completion;
     sl_key_action_t action;
@@ -8507,10 +8509,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
              (waiting_edit && sl_backend_reading_paste(impl)))
       key = sl_read_paste_input(self, paste_bytes, &paste_len);
     else
-      key = sl_read_key(self);
+      key = sl_read_key(self, &idle_read);
     /* A host can request focus while reading a key. Finish processing the
      * available input, including a bracketed paste, in the old view. */
-    if (key == SL_KEY_NONE && errno == 0 && !impl->request_submit &&
+    if (idle_read && errno == 0 && !impl->request_submit &&
         !impl->request_cancel && !impl->request_suspend &&
         sl_form_focus_ready(impl)) {
       if (sl_transcript_visible(self) && sl_transcript_leave(self)) {
