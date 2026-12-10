@@ -12,22 +12,27 @@ DIST_DIR="${SOFTLINE_DIST_DIR:-${ROOT_DIR}/dist}"
 
 VERSION="$(bash "${ROOT_DIR}/scripts/release_version.sh")"
 REQUIRE_DARWIN="${SOFTLINE_REQUIRE_DARWIN:-0}"
-TARGETS="${SOFTLINE_PACKAGE_TARGETS:-${SOFTLINE_RELEASE_TARGETS}}"
+target_list="${SOFTLINE_PACKAGE_TARGETS:-${SOFTLINE_RELEASE_TARGETS}}"
+IFS=$' \t\n' read -r -a targets <<< "${target_list//$'\n'/ }"
+darwin_selected=0
 BUILT_TARGETS=""
 SKIPPED_TARGETS=""
 resolver="$ROOT_DIR/scripts/cpkt-toolchains.sh"
 package_state="$ROOT_DIR/build/package-state"
 
-for target in ${TARGETS}; do
+for target in "${targets[@]}"; do
   case " ${SOFTLINE_RELEASE_TARGETS} " in
     *" ${target} "*) ;;
     *) echo "ERROR: unknown package target: ${target}" >&2; exit 2 ;;
   esac
+  if [[ "$target" == arm64-apple-darwin ]]; then
+    darwin_selected=1
+  fi
   SOFTLINE_GENERATED_PATH="$DIST_DIR/softline-$VERSION-$target.tar.gz" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 done
 SOFTLINE_GENERATED_PATH="$package_state" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 mkdir -p "$package_state"
-if [[ " ${TARGETS} " == *" arm64-apple-darwin "* ]]; then
+if [[ "$darwin_selected" == 1 ]]; then
   if [[ "$REQUIRE_DARWIN" = 0 && ! -v OSXCROSS_SDKROOT ]]; then
     description=$("$resolver" discover arm64-apple-darwin)
     # A reported root is usable once host MIG is provisioned.
@@ -48,7 +53,7 @@ elif [[ "$REQUIRE_DARWIN" = 1 ]]; then
 fi
 : > "$package_state/targets"
 
-for target in ${TARGETS}; do
+for target in "${targets[@]}"; do
   preset="${target}-release"
   build_dir="${ROOT_DIR}/build/${preset}"
   if [[ "$target" == arm64-apple-darwin && -n "$SKIPPED_TARGETS" ]]; then
