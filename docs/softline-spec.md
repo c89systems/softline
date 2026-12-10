@@ -253,7 +253,9 @@ is offered only when the input buffer is empty and pending terminal input has
 been consumed; paste, history search and an active queued edit defer it.
 A nonempty draft defers new inline questions and shows a passive pending count.
 Alt-A can open the oldest held entry in the review dialog while preserving the
-draft and cursor.
+draft and cursor. An approval or rejection applies to the displayed revision.
+If the entry changes while a decision key is being read, Softline redraws the
+review and waits for another decision.
 Once offered, a question stays visible when typing resumes; the input keeps
 its contents, cursor and keyboard focus. Sending or clearing a draft permits
 a new question at the next empty input boundary. Editing, requeueing, cancellation

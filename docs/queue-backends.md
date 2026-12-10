@@ -108,8 +108,10 @@ dispatch requests one fresh snapshot after acceptance. Absence in that view
 retires the intent and releases deferred input; consumed work is never recreated.
 A refused or rejected synchronization releases deferred edit or promotion
 input without retrying the offer. An automatic approval still waits for the
-saved revision on the synchronized subscription. Ordinary deltas do not
-cancel an outstanding snapshot request.
+saved revision on the synchronized subscription. After failed synchronization,
+that wait uses one continuation per visible item, separate from ordinary request
+capacity. A late matching revision can be approved when a mutation slot is free.
+Ordinary deltas do not cancel an outstanding snapshot request.
 If the connection drops after the save is acknowledged and before the approval
 is sent, the reconnect snapshot determines whether to approve. Softline sends
 approval only if the held item still has the acknowledged revision and text.

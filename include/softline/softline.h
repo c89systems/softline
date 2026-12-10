@@ -863,7 +863,10 @@ typedef struct sl_queue_backend {
   unsigned long capabilities;
   /* Bound on ordinary retained requests; zero selects 16. Three additional
    * slots reserve one SYNCHRONIZE, RESOLVE and STOP each, so ordinary pressure
-   * cannot prevent reconciliation or stopping before an edit is released. */
+   * cannot prevent reconciliation or stopping before an edit is released.
+   * After failed synchronization, an acknowledged save awaiting automatic
+   * approval can wait separately, with at most one continuation per visible
+   * queue item. */
   size_t max_pending_requests;
 } sl_queue_backend_t;
 

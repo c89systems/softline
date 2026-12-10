@@ -787,6 +787,107 @@ static int native_edit(int host_discard, int bound, int changed_after_save) {
   return 0;
 }
 
+static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
+                                 void *context) {
+  struct bridge *bridge = context;
+  char byte, frame[8192];
+  size_t used = 0;
+  ssize_t n;
+  CHECK(read(event->fd, &byte, 1) == 1);
+  while (used < sizeof(frame) - 1 &&
+         (n = read(bridge->master, frame + used, sizeof(frame) - 1 - used)) > 0)
+    used += (size_t)n;
+  frame[used] = '\0';
+  switch (byte) {
+  case 's':
+    CHECK(sl_set_buffer(sl, "unsent draft") == SL_OK);
+    CHECK(sl_set_cursor(sl, 3) == SL_OK);
+    bridge->stage = 1;
+    CHECK(write(bridge->master, "\033a", 2) == 2);
+    return SL_OK;
+  case 'u': {
+    sl_queue_entry_t entry = {0};
+    sl_queue_change_t change = {0};
+    CHECK(strstr(frame, "Original plan"));
+    CHECK(write(bridge->master, "x", 1) == 1);
+    entry.id = "remote/review";
+    entry.revision = "v2";
+    entry.text = "Replacement plan";
+    entry.held = 1;
+    change.kind = SL_QUEUE_UPSERT;
+    change.previous_revision = "q1";
+    change.revision = "q2";
+    change.entries = &entry;
+    change.count = change.total_count = 1;
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    CHECK(write(bridge->signal[1], "n", 1) == 1);
+    return SL_OK;
+  }
+  case 'n':
+    CHECK(bridge->calls == 0);
+    CHECK(strstr(frame, "Replacement plan"));
+    CHECK(write(bridge->master, "x", 1) == 1);
+    return SL_OK;
+  case 'r':
+    CHECK(bridge->calls == 1 && bridge->request.operation == SL_QUEUE_APPROVE);
+    CHECK(!strcmp(bridge->id, "remote/review") &&
+          !strcmp(bridge->revision, "v2"));
+    CHECK(!strcmp(sl_buffer(sl), "unsent draft") && sl_cursor(sl) == 3);
+    CHECK(sl_set_buffer(sl, "") == SL_OK);
+    CHECK(write(bridge->master, "\004", 1) == 1);
+    return SL_OK;
+  default:
+    return SL_ERROR_INVALID;
+  }
+}
+
+static void idle_review_revision(sl_t *sl, void *context) {
+  struct bridge *bridge = context;
+  if (bridge->stage != 1)
+    return;
+  bridge->stage = 2;
+  if (write(bridge->signal[1], "u", 1) != 1) {
+    bridge->failed = 1;
+    (void)sl_suspend(sl);
+  }
+}
+
+static int review_revision(void) {
+  struct bridge bridge = {0};
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entry = {0};
+  sl_prompt_source_t source;
+  sl_watch_id_t watch;
+  int slave;
+  CHECK(openpty(&bridge.master, &slave, NULL, NULL, &size) == 0);
+  CHECK(fcntl(bridge.master, F_SETFL, O_NONBLOCK) == 0 &&
+        pipe(bridge.signal) == 0);
+  bridge.wake_requests = 1;
+  CHECK(create(&bridge, slave, slave, 1));
+  CHECK(sl_set_prompt_queue_profile(
+            bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  entry.id = "remote/review";
+  entry.revision = "v1";
+  entry.text = "Original plan";
+  entry.held = 1;
+  CHECK(snapshot(bridge.sl, "q1", &entry, 1) == SL_OK);
+  CHECK(sl_watch_add(bridge.sl, bridge.signal[0], SL_WATCH_READ,
+                     watch_review_revision, &bridge, &watch) == SL_OK);
+  CHECK(sl_set_idle_callback(bridge.sl, idle_review_revision, &bridge) ==
+        SL_OK);
+  CHECK(write(bridge.signal[1], "s", 1) == 1);
+  CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
+  CHECK(!bridge.failed &&
+        sl_last_readline_status(bridge.sl) == SL_READLINE_EOF &&
+        bridge.calls == 1);
+  sl_destroy(bridge.sl);
+  close(bridge.master);
+  close(slave);
+  close(bridge.signal[0]);
+  close(bridge.signal[1]);
+  return 0;
+}
+
 static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
                             void *context) {
   struct bridge *bridge = context;
@@ -797,6 +898,9 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   int superseded = bridge->approval_outcome == APPROVAL_SUPERSEDED;
   int rejected = bridge->approval_outcome == APPROVAL_REJECTED || replaced;
   int reconnect = bridge->save_sync == SYNC_RECONNECT;
+  int check_capacity =
+      bridge->approval_outcome == APPROVAL_ACCEPTED &&
+      (bridge->save_sync == SYNC_REFUSED || bridge->save_sync == SYNC_REJECTED);
   int save_delta;
   const char *saved_queue_revision = bridge->state_before_save ? "q4" : "q3";
   const char *advanced_queue_revision = bridge->state_before_save ? "q5" : "q4";
@@ -846,6 +950,20 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     CHECK(bridge->calls == 3 && bridge->request.operation == SL_QUEUE_APPROVE);
     return SL_OK;
   }
+  if (check_capacity && save_delta && bridge->calls == 3) {
+    sl_queue_request_t offer = {0};
+    offer.operation = SL_QUEUE_OFFER;
+    offer.text = "unrelated prompt";
+    CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+    return SL_OK;
+  }
+  if (byte == 'a') {
+    CHECK(bridge->calls == 4 && bridge->request.operation == SL_QUEUE_OFFER);
+    result.request_id = bridge->request.request_id;
+    result.item_id = "remote/next";
+    result.item_revision = "v1";
+    return sl_queue_backend_result(sl, &result);
+  }
   entry.id = "remote/edit";
   entry.mode = SL_PROMPT_QUEUE_MODE_STEER;
   entry.held = 1;
@@ -854,7 +972,9 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   change.entries = &entry;
   change.count = change.total_count = 1;
   change.request_id = result.request_id;
-  switch (reconnect && bridge->calls == 3 ? 4 : bridge->calls) {
+  switch (reconnect && bridge->calls == 3        ? 4
+          : check_capacity && bridge->calls == 4 ? 3
+                                                 : bridge->calls) {
   case 0:
     CHECK(write(bridge->master, "\033a\033e", 4) == 4);
     return SL_OK;
@@ -898,7 +1018,12 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     }
     return SL_OK;
   case 3:
-    CHECK(bridge->request.operation == SL_QUEUE_SYNCHRONIZE);
+    if (check_capacity && bridge->calls == 4) {
+      CHECK(bridge->request.operation == SL_QUEUE_OFFER);
+      CHECK(write(bridge->signal[1], "a", 1) == 1);
+      save_delta = 1;
+    } else
+      CHECK(bridge->request.operation == SL_QUEUE_SYNCHRONIZE);
     if (!save_delta && bridge->save_sync == SYNC_REJECTED) {
       result.status = SL_QUEUE_REJECTED;
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
@@ -1025,6 +1150,8 @@ static int recover_saved_edit(int state_before_save,
   sl_prompt_source_t source;
   sl_watch_id_t watch;
   int slave;
+  int check_capacity = outcome == APPROVAL_ACCEPTED &&
+                       (sync == SYNC_REFUSED || sync == SYNC_REJECTED);
   CHECK(openpty(&bridge.master, &slave, NULL, NULL, &size) == 0);
   CHECK(fcntl(bridge.master, F_SETFL, O_NONBLOCK) == 0 &&
         pipe(bridge.signal) == 0);
@@ -1032,9 +1159,11 @@ static int recover_saved_edit(int state_before_save,
   bridge.state_before_save = state_before_save;
   bridge.approval_outcome = outcome;
   bridge.save_sync = sync;
-  CHECK(
-      create(&bridge, slave, slave,
-             sync == SYNC_RECONNECT || outcome == APPROVAL_SUPERSEDED ? 1 : 8));
+  CHECK(create(&bridge, slave, slave,
+               sync == SYNC_RECONNECT || outcome == APPROVAL_SUPERSEDED ||
+                       check_capacity
+                   ? 1
+                   : 8));
   CHECK(sl_set_prompt_queue_profile(
             bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
   CHECK(sl_set_prompt_queue_display_delay(bridge.sl, 0) == SL_OK);
@@ -1050,7 +1179,7 @@ static int recover_saved_edit(int state_before_save,
   CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
   CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_EOF);
   CHECK(source == SL_PROMPT_SOURCE_NONE &&
-        bridge.calls + (sync == SYNC_RECONNECT) ==
+        bridge.calls + (sync == SYNC_RECONNECT) - check_capacity ==
             (outcome == APPROVAL_ACCEPTED || outcome == APPROVAL_SUPERSEDED ? 4
              : outcome == APPROVAL_REPLACED ? 6
                                             : 5));
@@ -1974,6 +2103,8 @@ static int native_history(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "review-revision"))
+    return review_revision();
   if (argc == 2 && !strcmp(argv[1], "history"))
     return native_history();
   if (argc == 2 && !strcmp(argv[1], "stop-capacity"))
@@ -2011,5 +2142,6 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
-         recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT);
+         recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT) ||
+         review_revision();
 }

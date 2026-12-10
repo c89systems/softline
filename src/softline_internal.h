@@ -66,6 +66,7 @@ typedef struct sl_prompt_queue {
   int auto_approval;
   sl_prompt_id_t approval_id;
   sl_prompt_id_t approval_preview_id;
+  unsigned long approval_epoch, approval_rendered_epoch;
   int approval_overflow;
   int approval_focused;
   int approval_review;

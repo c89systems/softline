@@ -5119,6 +5119,13 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
   return rc;
 }
 
+static void sl_queue_rendered(sl_prompt_queue_t *queue,
+                              const sl_render_t *render) {
+  queue->display_deadline = render->queue_deadline;
+  queue->display_visible = render->queue_visible;
+  queue->approval_rendered_epoch = queue->approval_epoch;
+}
+
 static int sl_render_apply(sl_t *self, const char *prompt) {
   sl_impl_t *impl;
   sl_render_t render;
@@ -5186,10 +5193,8 @@ retry:
   }
   if (sl_prompt_uses_absolute_rows(impl)) {
     rc = sl_render_apply_absolute(self, &render);
-    if (rc == 0) {
-      impl->prompt_queue.display_deadline = render.queue_deadline;
-      impl->prompt_queue.display_visible = render.queue_visible;
-    }
+    if (rc == 0)
+      sl_queue_rendered(&impl->prompt_queue, &render);
     sl_render_free(&render);
     if (rc == 1)
       goto retry;
@@ -5221,8 +5226,7 @@ retry:
                               render.cursor_col, -1)) {
     impl->rendered_width = width;
     impl->rendered_height = sl_terminal_height(impl);
-    impl->prompt_queue.display_deadline = render.queue_deadline;
-    impl->prompt_queue.display_visible = render.queue_visible;
+    sl_queue_rendered(&impl->prompt_queue, &render);
     sl_render_free(&render);
     return 0;
   }
@@ -5273,8 +5277,7 @@ retry:
   if (rc == 0) {
     impl->rendered_width = width;
     impl->rendered_height = sl_terminal_height(impl);
-    impl->prompt_queue.display_deadline = render.queue_deadline;
-    impl->prompt_queue.display_visible = render.queue_visible;
+    sl_queue_rendered(&impl->prompt_queue, &render);
   }
   sl_render_free(&render);
   if (rc != 0)
@@ -8300,6 +8303,11 @@ static void sl_commit_completion(sl_t *self) {
   }
 }
 
+static int sl_approval_answer_key(int key) {
+  return key == SL_KEY_ALT_Y || key == SL_KEY_ALT_BASE + 'Y' ||
+         key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N';
+}
+
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
                                int replayed) {
   sl_impl_t *impl = sl_impl(self);
@@ -8329,8 +8337,7 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     } else if (!impl->form)
       sl_form_cycle(self);
   } else if (sl_queue_reviewing(impl)) {
-    if (*key == 'x' || *key == SL_KEY_ALT_Y || *key == SL_KEY_ALT_BASE + 'Y' ||
-        *key == SL_KEY_ALT_BASE + 'n' || *key == SL_KEY_ALT_BASE + 'N') {
+    if (*key == 'x' || sl_approval_answer_key(*key)) {
       sl_prompt_id_t id = impl->prompt_queue.approval_id;
       int reject = *key == 'x' ? impl->prompt_queue.approval_reject
                                : *key == SL_KEY_ALT_BASE + 'n' ||
@@ -8480,6 +8487,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int completion_committed = 0;
     int idle_read = 0;
     int review_key;
+    sl_prompt_id_t reviewed_id;
+    unsigned long reviewed_epoch;
+    int was_reviewing;
     sl_completion_match_t completion;
     sl_key_action_t action;
     int redraw_backend = sl_backend_pump(self);
@@ -8502,6 +8512,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
+    reviewed_id = impl->prompt_queue.approval_focused && !impl->form &&
+                          !sl_transcript_visible(self)
+                      ? impl->prompt_queue.approval_id
+                      : 0;
+    reviewed_epoch = impl->prompt_queue.approval_rendered_epoch;
+    was_reviewing = sl_queue_reviewing(impl);
     if (!impl->form_paste && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done))
       replayed = 1;
@@ -8523,6 +8539,16 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       sl_form_apply_pending_focus(self);
     }
     review_key = key != SL_KEY_NONE;
+    /* A watch can update and repaint the queue while reading a decision
+     * intended for the previous frame. Discard that key. */
+    if (reviewed_id &&
+        (sl_approval_answer_key(key) || (key == 'x' && was_reviewing)) &&
+        (reviewed_epoch != impl->prompt_queue.approval_epoch ||
+         reviewed_id != impl->prompt_queue.approval_id ||
+         sl_prompt_approval_index(impl, reviewed_id) < 0)) {
+      key = SL_KEY_NONE;
+      errno = 0;
+    }
     if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed) !=
         SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
@@ -8751,9 +8777,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           break;
         }
         if ((key == SL_KEY_ALT_E && !impl->len) ||
-            (queue->approval_focused &&
-             (key == SL_KEY_ALT_BASE + 'y' || key == SL_KEY_ALT_BASE + 'Y' ||
-              key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N'))) {
+            (queue->approval_focused && sl_approval_answer_key(key))) {
           int index = sl_prompt_approval_index(impl, queue->approval_id);
           sl_prompt_id_t id = queue->items[index].info.id;
           int rc;
@@ -10044,8 +10068,12 @@ static int sl_prompt_queue_replace_method(sl_t *self, size_t index,
     sl_set_error(self, "failed to replace prompt queue entry");
     return SL_ERROR_NOMEM;
   }
-  if (queue->approval_preview_id == entry->info.id && strcmp(entry->text, text))
-    queue->approval_preview_id = 0;
+  if (strcmp(entry->text, text)) {
+    if (queue->approval_preview_id == entry->info.id)
+      queue->approval_preview_id = 0;
+    if (queue->approval_id == entry->info.id)
+      ++queue->approval_epoch;
+  }
   free(entry->text);
   entry->text = copy;
   entry->info.policy = policy;
@@ -10136,6 +10164,8 @@ static int sl_prompt_queue_update_mode(sl_t *self, size_t index,
                                        sl_prompt_queue_mode_t mode,
                                        int promote) {
   sl_impl_t *impl = sl_impl(self);
+  sl_prompt_queue_t *queue;
+  sl_prompt_queue_entry_t *entry;
   if (impl && impl->backend)
     return sl_backend_unsupported(self);
   if (!impl || !sl_prompt_queue_enabled(impl) ||
@@ -10145,13 +10175,17 @@ static int sl_prompt_queue_update_mode(sl_t *self, size_t index,
     sl_set_error(self, "invalid prompt queue mode update");
     return SL_ERROR_INVALID;
   }
-  if (impl->prompt_queue.items[index].info.mode != mode &&
-      impl->prompt_queue.approval_preview_id ==
-          impl->prompt_queue.items[index].info.id)
-    impl->prompt_queue.approval_preview_id = 0;
-  impl->prompt_queue.items[index].info.mode = mode;
+  queue = &impl->prompt_queue;
+  entry = &queue->items[index];
+  if (entry->info.mode != mode) {
+    if (queue->approval_preview_id == entry->info.id)
+      queue->approval_preview_id = 0;
+    if (queue->approval_id == entry->info.id)
+      ++queue->approval_epoch;
+  }
+  entry->info.mode = mode;
   if (promote)
-    impl->prompt_queue.items[index].info.stopped = 0;
+    entry->info.stopped = 0;
   sl_prompt_queue_schedule(impl);
   return SL_OK;
 }

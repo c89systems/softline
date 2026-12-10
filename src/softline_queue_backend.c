@@ -16,6 +16,7 @@ typedef struct {
   int64_t display_started;
   int pending, seen, want_edit, want_steer, want_approve, abandoned;
   int sync_requested, await_reconnect_snapshot;
+  int deferred_approval;
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
 } backend_pending_t;
@@ -216,12 +217,18 @@ int sl_backend_create(sl_t *self, const sl_config_t *config) {
       !config->queue_backend->request ||
       !(config->queue_backend->capabilities & (1UL << SL_QUEUE_OFFER)) ||
       !(config->queue_backend->capabilities & (1UL << SL_QUEUE_SYNCHRONIZE)) ||
-      limit > (size_t)INT_MAX / sizeof(backend_pending_t) - 3)
+      limit > (size_t)INT_MAX / sizeof(backend_pending_t) - 3 ||
+      (size_t)config->prompt_queue_max_entries >
+          (size_t)-1 / sizeof(backend_pending_t) - limit - 3)
     return SL_ERROR_INVALID;
   backend = calloc(1, sizeof(*backend));
   if (!backend)
     return SL_ERROR_NOMEM;
-  backend->pending = calloc(limit + 3, sizeof(*backend->pending));
+  /* A failed recovery may leave one acknowledged approval waiting per item
+   * in the bounded mirror, independent of the mutation and control slots. */
+  backend->pending =
+      calloc(limit + 3 + (size_t)config->prompt_queue_max_entries,
+             sizeof(*backend->pending));
   if (!backend->pending) {
     free(backend);
     return SL_ERROR_NOMEM;
@@ -265,6 +272,17 @@ int sl_backend_callback_active(const sl_impl_t *impl) {
   return impl && impl->backend && impl->backend->callback_active;
 }
 
+static int ordinary_slot_available(const sl_backend_t *backend) {
+  size_t index, ordinary = 0;
+  for (index = 0; index < backend->pending_count; ++index) {
+    const backend_pending_t *pending = backend->pending + index;
+    if (!pending->deferred_approval &&
+        !reserved_operation(pending->value.operation))
+      ++ordinary;
+  }
+  return ordinary < backend->pending_limit;
+}
+
 int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
                                   sl_queue_request_id_t *out) {
   sl_impl_t *impl = editor(self);
@@ -303,20 +321,14 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
       return error(self, SL_ERROR_INVALID,
                    "RESOLVE needs an original unknown request identity");
   }
-  {
-    size_t index, ordinary = 0;
-    int control = reserved_operation(input->operation);
-    for (index = 0; index < backend->pending_count; ++index) {
-      sl_queue_operation_t op = backend->pending[index].value.operation;
-      if (!reserved_operation(op))
-        ++ordinary;
-      else if (control && op == input->operation)
+  if (reserved_operation(input->operation)) {
+    size_t index;
+    for (index = 0; index < backend->pending_count; ++index)
+      if (backend->pending[index].value.operation == input->operation)
         return error(self, SL_ERROR_NOT_READY,
                      "backend control request already outstanding");
-    }
-    if (!control && ordinary == backend->pending_limit)
-      return error(self, SL_ERROR_FULL, "backend request retention is full");
-  }
+  } else if (!ordinary_slot_available(backend))
+    return error(self, SL_ERROR_FULL, "backend request retention is full");
   if (backend->serial == ULONG_MAX)
     return error(self, SL_ERROR_FULL, "backend request identities exhausted");
   entry = find(backend, input->item_id);
@@ -491,6 +503,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   size_t index, other, used = 0;
   int editing_index = -1;
   int preview_changed = 0;
+  int approval_changed = 0;
   memset(&edited, 0, sizeof(edited));
   items = calloc(count + 1, sizeof(*items));
   if (!items)
@@ -510,10 +523,17 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
         entries[index].automatic_approval_failed =
             before->automatic_approval_failed;
       }
-      if (before->local_id == queue->approval_preview_id &&
-          (strcmp(before->value.text, entries[index].value.text) ||
-           before->value.mode != entries[index].value.mode))
-        preview_changed = 1;
+      if (before->local_id == queue->approval_id ||
+          before->local_id == queue->approval_preview_id) {
+        int changed = strcmp(before->value.text, entries[index].value.text) ||
+                      before->value.mode != entries[index].value.mode;
+        if (before->local_id == queue->approval_preview_id && changed)
+          preview_changed = 1;
+        if (before->local_id == queue->approval_id &&
+            (changed ||
+             strcmp(before->value.revision, entries[index].value.revision)))
+          approval_changed = 1;
+      }
     } else {
       if (serial == ULONG_MAX)
         goto invalid;
@@ -549,6 +569,8 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   queue->serial = serial;
   if (preview_changed)
     queue->approval_preview_id = 0;
+  if (approval_changed)
+    ++queue->approval_epoch;
   if (queue->editing.info.id && editing_index < 0)
     (void)error(self, SL_ERROR_CONFLICT,
                 "backend edit ended; unsent text remains in the draft");
@@ -556,7 +578,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   queue->editing_index = editing_index < 0 ? 0 : editing_index;
   queue->stopped = change->stopped;
   queue->auto_approval = change->auto_approval;
-  /* The caller can borrow these IDs from the current mirror. */
+  /* Match borrowed IDs before releasing mirror or request storage. */
   if (change->kind == SL_QUEUE_UPSERT)
     changed_item = change->entries[0].id;
   else if (change->kind == SL_QUEUE_REMOVE)
@@ -590,6 +612,13 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   if (change->kind == SL_QUEUE_SNAPSHOT) {
     backend->needs_sync = 0;
     backend->sync_pending = 0;
+  }
+  if (change->kind == SL_QUEUE_SNAPSHOT || change->kind == SL_QUEUE_REMOVE) {
+    for (index = 0; index < backend->pending_count; ++index) {
+      const backend_pending_t *pending = backend->pending + index;
+      if (pending->deferred_approval && !find(backend, pending->result_id))
+        request_remove(backend, index--);
+    }
   }
   return SL_OK;
 invalid:
@@ -1102,6 +1131,22 @@ static int wait_for_snapshot(sl_t *self, backend_pending_t *pending) {
   return 1;
 }
 
+static size_t defer_approval(sl_backend_t *backend, size_t index) {
+  backend_pending_t *pending = backend->pending + index;
+  size_t other;
+  pending->deferred_approval = 1;
+  for (other = 0; other < backend->pending_count; ++other) {
+    const backend_pending_t *other_save = backend->pending + other;
+    if (other != index && other_save->deferred_approval &&
+        !strcmp(other_save->result_id, pending->result_id)) {
+      /* Only the newest accepted save for the item can still need approval. */
+      request_remove(backend, other < index ? other : index);
+      return index - 1;
+    }
+  }
+  return index;
+}
+
 int sl_backend_pump(sl_t *self) {
   sl_impl_t *impl = editor(self);
   sl_backend_t *backend = impl ? impl->backend : NULL;
@@ -1125,16 +1170,26 @@ int sl_backend_pump(sl_t *self) {
           entry->value.edit_held ||
           strcmp(entry->value.text, pending->value.text)) {
         if (!pending->seen) {
-          /* A refused snapshot cannot disprove a save. The live subscription
-           * can still deliver its revision without another recovery request. */
-          if (!pending->sync_requested)
-            (void)wait_for_snapshot(self, pending);
+          /* A failed snapshot leaves the live subscription able to deliver
+           * the saved revision. Waiting for it does not reserve a mutation. */
+          if (!pending->deferred_approval &&
+              !wait_for_snapshot(self, pending)) {
+            if (entry && entry->value.held)
+              index = defer_approval(backend, index);
+            else
+              request_remove(backend, index--);
+          }
           continue;
         }
         (void)error(self, SL_ERROR_CONFLICT,
                     "saved draft changed before it could be approved");
-      } else if (entry->value.held)
+      } else if (entry->value.held) {
+        if (pending->deferred_approval && !ordinary_slot_available(backend)) {
+          pending->seen = 1;
+          continue;
+        }
         approve = entry->local_id;
+      }
       request_remove(backend, index--);
       if (approve) {
         if (sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
