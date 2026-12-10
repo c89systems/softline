@@ -597,10 +597,23 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
              !strcmp(change->entries[0].revision, pending->result_revision))
       pending->seen = 1;
     else if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
-             pending->status == SL_QUEUE_ACCEPTED &&
-             (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
-              pending->sync_requested || pending->await_reconnect_snapshot))
-      pending->seen = 1;
+             pending->status == SL_QUEUE_ACCEPTED) {
+      if (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
+          pending->sync_requested || pending->await_reconnect_snapshot)
+        pending->seen = 1;
+      else if (pending->want_approve) {
+        /* Any ordered snapshot can expose the saved revision before a
+         * following delta supersedes it. */
+        for (other = 0; other < count; ++other) {
+          const sl_queue_entry_t *item = &entries[other].value;
+          if (!strcmp(item->id, pending->result_id) &&
+              !strcmp(item->revision, pending->result_revision)) {
+            pending->seen = 1;
+            break;
+          }
+        }
+      }
+    }
   }
   entries_free(backend->entries, backend->count);
   backend->entries = entries;

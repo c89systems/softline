@@ -33,7 +33,8 @@ enum sync_outcome {
   SYNC_SNAPSHOT,
   SYNC_REFUSED,
   SYNC_REJECTED,
-  SYNC_RECONNECT
+  SYNC_RECONNECT,
+  SYNC_GAP
 };
 
 struct bridge {
@@ -1000,7 +1001,15 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     result.item_id = entry.id;
     result.item_revision = "v3";
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-    if (reconnect) {
+    if (bridge->save_sync == SYNC_GAP) {
+      /* Force recovery for the subscription, independently of the save. */
+      change.kind = SL_QUEUE_STATE;
+      change.previous_revision = "missed";
+      change.revision = "gap";
+      change.count = 0;
+      change.request_id = 0;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_ERROR_CONFLICT);
+    } else if (reconnect) {
       change.kind = SL_QUEUE_DISCONNECTED;
       CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
       entry.revision = superseded ? "v4" : "v3";
@@ -1051,7 +1060,10 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       entry.text = "superseding edit";
       change.previous_revision = saved_queue_revision;
       change.revision = advanced_queue_revision;
+      change.request_id = 0;
       CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      if (bridge->save_sync == SYNC_GAP)
+        CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
       CHECK(write(bridge->signal[1], "o", 1) == 1);
       return SL_OK;
     }
@@ -2141,6 +2153,7 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REFUSED) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_REJECTED) ||
+         recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_GAP) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT) ||
          review_revision();
