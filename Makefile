@@ -344,8 +344,6 @@ prerelease-hardening: prerelease ## Run the deterministic preparation gate
 
 .PHONY: release
 release: ## Final tagged release only: clean, reconstruct source, verify complete artifacts
-	@./scripts/release.sh preflight
-	@$(MAKE) clean
 	@./scripts/release.sh
 
 .PHONY: prerelease-checks prerelease-runtime-checks

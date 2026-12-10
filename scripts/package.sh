@@ -6,7 +6,7 @@ esac || exit $?
 set -euo pipefail
 source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR=$(cd "${BASH_SOURCE[0]%/*}/.." && pwd -P)
 DIST_DIR="${SOFTLINE_DIST_DIR:-${ROOT_DIR}/dist}"
 . "${ROOT_DIR}/scripts/release-targets.sh"
 
@@ -43,7 +43,10 @@ if [[ "$darwin_selected" == 1 ]]; then
       SKIPPED_TARGETS=" arm64-apple-darwin"
     fi
   fi
-  if [[ -z "$SKIPPED_TARGETS" ]]; then
+  # Standalone packaging always checks Darwin. The final release sources this
+  # script in the same operation after its early compile/link check passes.
+  if [[ -z "$SKIPPED_TARGETS" &&
+        ( ${BASH_SOURCE[0]} == "$0" || ${1:-} != darwin-preflight-passed ) ]]; then
     "$resolver" ensure arm64-apple-darwin >/dev/null
     "$resolver" smoke arm64-apple-darwin "$package_state"
   fi

@@ -117,7 +117,9 @@ native runner exists.
 The lifecycle helpers and shared resolver fixtures are vendored unchanged.
 Softline's native-host policy lives in `scripts/native-linux-target.sh`. Its
 Darwin adapter uses the SDK and compiler tools selected by the shared resolver.
-The final-release preflight uses that same adapter before cleanup.
+The final-release preflight uses the shared resolver to compile, link, and
+inspect a Darwin executable before cleanup. Packaging reuses the result in that
+release invocation.
 There is no local fork of the shared resolver interface. Python remains limited
 to the declared generators and small input servers described above.
 The vendored helpers execute independently of an installed cpkt command, SDK,

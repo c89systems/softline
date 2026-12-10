@@ -407,12 +407,12 @@ signed commit attached to the default branch resolved by `origin/HEAD`, without
 a candidate version override. Complete implementation and review on one
 development branch, then squash onto the local default branch before engineer
 amendment/signing. Keep remote refs unchanged during preparation. The gate
-verifies the signature, branch, tag, workstation tools, and cache locations,
-then prepares the pinned toolchains and AFL++ before `make clean`,
-then builds fresh local proof and all
-seven SDK targets. Delivered source supplies the native Release lane; cross
-lanes stay in the checkout. All source/Lua products and SDKs must appear in the
-complete checksum manifest. Packaged Darwin bytes require target-correct Mach-O
+verifies the signature, branch, tag, workstation tools, and cache locations.
+It prepares the pinned toolchains and AFL++ and runs the Darwin compile/link
+smoke check before `make clean`. It reuses that check while building fresh local
+proof and all seven SDK targets. Delivered source supplies the native Release
+lane. Cross lanes stay in the checkout. The complete checksum manifest must
+include all source/Lua products and SDKs. Packaged Darwin bytes require target-correct Mach-O
 inspection. A failed release stops; repair is a separate iteration.
 
 Only after that complete local gate passes may an explicitly authorized release
@@ -446,7 +446,8 @@ It requires the prefix's `install_name_tool` and a usable local macOS SDK.
 Set `OSXCROSS_ROOT` to select the installation, `CPKT_OSXCROSS_HOST` to select
 a specific prefix, or `OSXCROSS_SDKROOT` to select an SDK by absolute path.
 An unusable explicit SDK selection stops packaging. When Darwin is selected,
-packaging compiles, links, and inspects a Mach-O smoke executable before staging.
+standalone packaging compiles, links, and inspects a Mach-O smoke executable
+before staging.
 
 Linux clipboard protocol tests run without an X server. They check request and
 reply sequence wraparound, I/O failures, final property deletion for direct and
