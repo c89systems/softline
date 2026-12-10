@@ -15,7 +15,7 @@ typedef struct {
   sl_queue_request_lease_t *lease;
   int64_t display_started;
   int pending, seen, want_edit, want_steer, want_approve, abandoned;
-  int sync_requested;
+  int sync_requested, await_reconnect_snapshot;
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
 } backend_pending_t;
@@ -577,7 +577,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     else if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
              pending->status == SL_QUEUE_ACCEPTED &&
              (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
-              pending->sync_requested))
+              pending->sync_requested || pending->await_reconnect_snapshot))
       pending->seen = 1;
   }
   entries_free(backend->entries, backend->count);
@@ -621,17 +621,23 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
     backend->needs_sync = 0;
     backend->sync_pending = 0;
     for (index = 0; index < backend->pending_count; ++index) {
-      backend->pending[index].sync_requested = 0;
-      backend->pending[index].seen = 0;
-      if (backend->pending[index].value.operation == SL_QUEUE_SYNCHRONIZE ||
-          backend->pending[index].value.operation == SL_QUEUE_RESOLVE) {
+      backend_pending_t *pending = backend->pending + index;
+      pending->sync_requested = 0;
+      pending->seen = 0;
+      if (pending->value.operation == SL_QUEUE_SYNCHRONIZE ||
+          pending->value.operation == SL_QUEUE_RESOLVE) {
         request_remove(backend, index--);
         continue;
       }
-      if (backend->pending[index].pending ||
-          backend->pending[index].status == SL_QUEUE_ACCEPTED) {
-        backend->pending[index].pending = 0;
-        backend->pending[index].status = SL_QUEUE_UNKNOWN;
+      /* The save already succeeded. Reconcile only the remaining approval. */
+      pending->await_reconnect_snapshot =
+          !pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
+          pending->want_approve;
+      if (pending->await_reconnect_snapshot)
+        continue;
+      if (pending->pending || pending->status == SL_QUEUE_ACCEPTED) {
+        pending->pending = 0;
+        pending->status = SL_QUEUE_UNKNOWN;
       }
     }
     return error(self, SL_OK,

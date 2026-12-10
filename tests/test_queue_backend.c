@@ -29,7 +29,12 @@ enum approval_outcome {
   APPROVAL_SUPERSEDED
 };
 
-enum sync_outcome { SYNC_SNAPSHOT, SYNC_REFUSED, SYNC_REJECTED };
+enum sync_outcome {
+  SYNC_SNAPSHOT,
+  SYNC_REFUSED,
+  SYNC_REJECTED,
+  SYNC_RECONNECT
+};
 
 struct bridge {
   sl_t *sl;
@@ -129,6 +134,8 @@ static sl_t *create(struct bridge *bridge, int input, int output,
   backend.request = request;
   backend.detach = detach;
   backend.capabilities = (1UL << (SL_QUEUE_RESOLVE + 1)) - 1;
+  if (bridge->save_sync == SYNC_RECONNECT)
+    backend.capabilities &= ~(1UL << SL_QUEUE_RESOLVE);
   backend.max_pending_requests = limit;
   config.input_fd = input;
   config.output_fd = output;
@@ -789,6 +796,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   int replaced = bridge->approval_outcome == APPROVAL_REPLACED;
   int superseded = bridge->approval_outcome == APPROVAL_SUPERSEDED;
   int rejected = bridge->approval_outcome == APPROVAL_REJECTED || replaced;
+  int reconnect = bridge->save_sync == SYNC_RECONNECT;
   int save_delta;
   const char *saved_queue_revision = bridge->state_before_save ? "q4" : "q3";
   const char *advanced_queue_revision = bridge->state_before_save ? "q5" : "q4";
@@ -828,10 +836,14 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   }
   if (byte == 'o') {
     sl_queue_request_t offer = {0};
-    CHECK(bridge->calls == 3);
+    CHECK(bridge->calls == (reconnect ? 2 : 3));
     offer.operation = SL_QUEUE_OFFER;
     offer.text = "next prompt";
     CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+    return SL_OK;
+  }
+  if (byte == 'c') {
+    CHECK(bridge->calls == 3 && bridge->request.operation == SL_QUEUE_APPROVE);
     return SL_OK;
   }
   entry.id = "remote/edit";
@@ -842,7 +854,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   change.entries = &entry;
   change.count = change.total_count = 1;
   change.request_id = result.request_id;
-  switch (bridge->calls) {
+  switch (reconnect && bridge->calls == 3 ? 4 : bridge->calls) {
   case 0:
     CHECK(write(bridge->master, "\033a\033e", 4) == 4);
     return SL_OK;
@@ -868,7 +880,14 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     result.item_id = entry.id;
     result.item_revision = "v3";
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-    if (bridge->state_before_save) {
+    if (reconnect) {
+      change.kind = SL_QUEUE_DISCONNECTED;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      entry.revision = superseded ? "v4" : "v3";
+      entry.text = superseded ? "superseding edit" : "original!";
+      CHECK(snapshot(sl, superseded ? "q4" : "q3", &entry, 1) == SL_OK);
+      CHECK(write(bridge->signal[1], superseded ? "o" : "c", 1) == 1);
+    } else if (bridge->state_before_save) {
       /* The acknowledgement and a queue-wide change precede the item delta. */
       change.kind = SL_QUEUE_STATE;
       change.previous_revision = "q2";
@@ -1013,7 +1032,9 @@ static int recover_saved_edit(int state_before_save,
   bridge.state_before_save = state_before_save;
   bridge.approval_outcome = outcome;
   bridge.save_sync = sync;
-  CHECK(create(&bridge, slave, slave, outcome == APPROVAL_SUPERSEDED ? 1 : 8));
+  CHECK(
+      create(&bridge, slave, slave,
+             sync == SYNC_RECONNECT || outcome == APPROVAL_SUPERSEDED ? 1 : 8));
   CHECK(sl_set_prompt_queue_profile(
             bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
   CHECK(sl_set_prompt_queue_display_delay(bridge.sl, 0) == SL_OK);
@@ -1029,7 +1050,7 @@ static int recover_saved_edit(int state_before_save,
   CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
   CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_EOF);
   CHECK(source == SL_PROMPT_SOURCE_NONE &&
-        bridge.calls ==
+        bridge.calls + (sync == SYNC_RECONNECT) ==
             (outcome == APPROVAL_ACCEPTED || outcome == APPROVAL_SUPERSEDED ? 4
              : outcome == APPROVAL_REPLACED ? 6
                                             : 5));
@@ -1988,5 +2009,7 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_REPLACED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REFUSED) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REJECTED) ||
-         recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_REJECTED);
+         recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_REJECTED) ||
+         recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
+         recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT);
 }

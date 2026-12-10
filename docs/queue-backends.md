@@ -110,6 +110,10 @@ A refused or rejected synchronization releases deferred edit or promotion
 input without retrying the offer. An automatic approval still waits for the
 saved revision on the synchronized subscription. Ordinary deltas do not
 cancel an outstanding snapshot request.
+If the connection drops after the save is acknowledged and before the approval
+is sent, the reconnect snapshot determines whether to approve. Softline sends
+approval only if the held item still has the acknowledged revision and text.
+Otherwise it releases the pending request slot. The save is never resent.
 
 Alt-E requests an exact ID/revision hold; only an acknowledged owned hold opens
 the edit. A claim that wins leaves the editor untouched. Nonempty submission
