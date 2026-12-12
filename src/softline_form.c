@@ -95,9 +95,10 @@ int sl_form_focus(sl_form_t *self) {
   impl = form->editor->impl;
   if (impl->form != form && impl->form && impl->form->callback_active)
     return SL_ERROR_NOT_READY;
+  /* A live stream can preserve typeahead between reads. Switch views only
+   * after the input loop has drained the previous view. */
   impl->form_focus_pending = form;
-  if (!impl->active_readline ||
-      (impl->form == form && !sl_transcript_visible(form->editor)))
+  if (impl->form == form && !sl_transcript_visible(form->editor))
     sl_form_apply_pending_focus(form->editor);
   return SL_OK;
 }

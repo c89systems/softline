@@ -525,6 +525,7 @@ struct focus_host {
   sl_form_t *settings, *provider, *question, *retry;
   int master;
   int responses;
+  int between_reads_accepted;
 };
 
 static const char status_label[] = "Ready for the next prompt";
@@ -551,6 +552,11 @@ static int focus_response(void *context, const sl_form_result_t *result) {
   case 3:
     CHECK(!strcmp(result->id, provider.id) && !strcmp(result->action, "no") &&
           result->count == 0);
+    break;
+  case 4:
+    host->between_reads_accepted = !strcmp(result->id, provider.id) &&
+                                   !strcmp(result->action, "yes") &&
+                                   result->count == 0;
     break;
   default:
     CHECK(0);
@@ -632,8 +638,17 @@ static int read_focused_forms(int master, int slave, int commands,
   line = sl_readline(editor, "> ");
   CHECK(line && !strcmp(line, "unzPASTExXsent") && host.responses == 4);
   sl_free_string(editor, line);
-  if (live_output)
+  if (live_output) {
+    sl_form_close(host.retry);
+    CHECK(sl_form_open(editor, &provider, focus_response, NULL, &host,
+                       &host.retry) == SL_OK);
+    CHECK(sl_form_focus(host.retry) == SL_OK);
+    line = sl_readline(editor, "> ");
+    CHECK(line && !strcmp(line, "xnext") && host.responses == 5 &&
+          host.between_reads_accepted);
+    sl_free_string(editor, line);
     CHECK(sl_output_stream_end(editor) == SL_OK);
+  }
   sl_destroy(editor);
   sl_form_close(host.settings);
   sl_form_close(host.provider);
@@ -695,7 +710,8 @@ static int expect_row_tail_background(struct form_screen *screen,
   return 1;
 }
 
-static int focus_from_watch(struct form_screen *screen, int commands) {
+static int exercise_host_focus(struct form_screen *screen, int commands,
+                               int live_output) {
   int master = screen->master;
   CHECK(!expect_frame(screen, "\033[?2004h", NULL));
   CHECK(write(commands, "o", 1) == 1);
@@ -741,7 +757,15 @@ static int focus_from_watch(struct form_screen *screen, int commands) {
   CHECK(!expect_frame(screen, "[ Yes ]", "\033[1m[ No ]"));
   CHECK(write(master, "x", 1) == 1);
   CHECK(!expect_frame(screen, "unzPASTExsent", NULL));
-  CHECK(write(master, "X\r", 2) == 2);
+  if (live_output) {
+    /* Submit chat and leave a decision key buffered for the next read. */
+    CHECK(write(master, "X\rx", 3) == 3);
+    CHECK(!expect_frame(screen, "[ Yes ]", "\033[1m[ No ]"));
+    CHECK(write(master, "l", 1) == 1);
+    CHECK(!expect_frame(screen, "\033[1m[ Yes ]", NULL));
+    CHECK(write(master, "xnext\r", 6) == 6);
+  } else
+    CHECK(write(master, "X\r", 2) == 2);
   return 0;
 }
 
@@ -766,7 +790,7 @@ static int host_form_focus(int live_output) {
   vterm_set_utf8(screen.terminal, 1);
   vterm_screen_enable_altscreen(vterm_obtain_screen(screen.terminal), 1);
   vterm_screen_reset(vterm_obtain_screen(screen.terminal), 1);
-  failed = focus_from_watch(&screen, commands[1]);
+  failed = exercise_host_focus(&screen, commands[1], live_output);
   vterm_free(screen.terminal);
   if (failed) {
     close(commands[1]);
