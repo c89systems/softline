@@ -6902,7 +6902,8 @@ static int sl_pending_input_take(sl_impl_t *impl, char *ch) {
  * are always dispatched on this readline owner's thread. */
 static int sl_form_focus_ready(const sl_impl_t *impl) {
   return impl->form_focus_pending && !impl->form_paste &&
-         !impl->bracketed_paste && !sl_backend_reading_paste(impl);
+         !impl->bracketed_paste && !sl_backend_reading_paste(impl) &&
+         !sl_backend_has_keys(impl);
 }
 
 static ssize_t sl_read_input_byte(sl_t *self, char *ch, int timeout_ms) {
@@ -8487,8 +8488,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int completion_committed = 0;
     int idle_read = 0;
     int review_key;
-    sl_prompt_id_t reviewed_id;
-    unsigned long reviewed_epoch;
+    sl_review_target_t review;
     int was_reviewing;
     sl_completion_match_t completion;
     sl_key_action_t action;
@@ -8512,14 +8512,15 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
-    reviewed_id = impl->prompt_queue.approval_focused && !impl->form &&
-                          !sl_transcript_visible(self)
-                      ? impl->prompt_queue.approval_id
-                      : 0;
-    reviewed_epoch = impl->prompt_queue.approval_rendered_epoch;
+    review.id = impl->prompt_queue.approval_focused && !impl->form &&
+                        !sl_transcript_visible(self)
+                    ? impl->prompt_queue.approval_id
+                    : 0;
+    review.epoch = impl->prompt_queue.approval_rendered_epoch;
     was_reviewing = sl_queue_reviewing(impl);
     if (!impl->form_paste && !waiting_edit &&
-        sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done))
+        sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
+                           &review))
       replayed = 1;
     else if (impl->form_paste || impl->bracketed_paste ||
              (waiting_edit && sl_backend_reading_paste(impl)))
@@ -8541,11 +8542,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     review_key = key != SL_KEY_NONE;
     /* A watch can update and repaint the queue while reading a decision
      * intended for the previous frame. Discard that key. */
-    if (reviewed_id &&
+    if (review.id &&
         (sl_approval_answer_key(key) || (key == 'x' && was_reviewing)) &&
-        (reviewed_epoch != impl->prompt_queue.approval_epoch ||
-         reviewed_id != impl->prompt_queue.approval_id ||
-         sl_prompt_approval_index(impl, reviewed_id) < 0)) {
+        (review.epoch != impl->prompt_queue.approval_epoch ||
+         review.id != impl->prompt_queue.approval_id ||
+         !impl->prompt_queue.approval_focused ||
+         sl_prompt_approval_index(impl, review.id) < 0)) {
       key = SL_KEY_NONE;
       errno = 0;
     }
@@ -8609,8 +8611,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
          key == (int)impl->prompt_queue.keys.submit_or_promote_newest)) {
       if (!paste_len && key >= 128 && key < 256)
         (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
-      if (sl_backend_push_key(self, key, paste_bytes, paste_len,
-                              binding_done) != SL_OK) {
+      if (sl_backend_push_key(self, key, paste_bytes, paste_len, binding_done,
+                              review) != SL_OK) {
         failed = done = 1;
         break;
       }
@@ -8877,7 +8879,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           (sl_backend_wait_keys(impl) || sl_backend_wait_key(impl, key))) {
         if (!paste_len && key >= 128 && key < 256)
           (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
-        if (sl_backend_push_key(self, key, paste_bytes, paste_len, 1) !=
+        if (sl_backend_push_key(self, key, paste_bytes, paste_len, 1, review) !=
             SL_OK) {
           failed = done = 1;
           break;

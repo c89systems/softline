@@ -26,6 +26,7 @@ struct sl_queue_request_lease {
 typedef struct {
   int key;
   int binding_done;
+  sl_review_target_t review;
   size_t len;
   char bytes[8];
 } backend_key_t;
@@ -942,9 +943,12 @@ static int pending_item(const sl_impl_t *impl) {
   }
   return 0;
 }
+int sl_backend_has_keys(const sl_impl_t *impl) {
+  return impl->backend && impl->backend->key_count;
+}
 int sl_backend_wait_keys(const sl_impl_t *impl) {
   return sl_backend_wait_edit(impl) ||
-         (impl->backend && impl->backend->key_count && pending_item(impl));
+         (sl_backend_has_keys(impl) && pending_item(impl));
 }
 int sl_backend_wait_key(const sl_impl_t *impl, int key) {
   if (!pending_item(impl))
@@ -957,7 +961,7 @@ int sl_backend_wait_key(const sl_impl_t *impl, int key) {
           sl_prompt_is_empty(impl));
 }
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
-                        int binding_done) {
+                        int binding_done, sl_review_target_t review) {
   sl_impl_t *impl = editor(self);
   sl_backend_t *b = impl->backend;
   backend_key_t *keys;
@@ -992,6 +996,7 @@ int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
   index = (b->key_head + b->key_count) % b->key_capacity;
   b->keys[index].key = key;
   b->keys[index].binding_done = binding_done;
+  b->keys[index].review = review;
   b->keys[index].len = len;
   if (len)
     memcpy(b->keys[index].bytes, bytes, len);
@@ -1003,12 +1008,13 @@ int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
   return SL_OK;
 }
 int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
-                       int *binding_done) {
+                       int *binding_done, sl_review_target_t *review) {
   sl_backend_t *b = impl->backend;
   if (!b || !b->key_count)
     return 0;
   *key = b->keys[b->key_head].key;
   *binding_done = b->keys[b->key_head].binding_done;
+  *review = b->keys[b->key_head].review;
   *len = b->keys[b->key_head].len;
   if (*len)
     memcpy(bytes, b->keys[b->key_head].bytes, *len);

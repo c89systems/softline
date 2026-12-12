@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
+#include <softline/form.h>
 #include <softline/softline.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -785,6 +786,131 @@ static int native_edit(int host_discard, int bound, int changed_after_save) {
   close(slave);
   close(bridge.signal[0]);
   close(bridge.signal[1]);
+  return 0;
+}
+
+struct deferred_review {
+  struct bridge bridge;
+  const char *keys;
+  sl_form_t *form;
+  int responses;
+};
+
+static int review_response(void *context, const sl_form_result_t *result) {
+  struct deferred_review *review = context;
+  CHECK(!strcmp(result->id, "confirm"));
+  ++review->responses;
+  return SL_OK;
+}
+
+static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
+  static const sl_form_request_t form = {
+      "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
+  struct bridge *bridge = &review->bridge;
+  int focus_form = review->keys[1] == 'a';
+  switch (bridge->stage++) {
+  case 0:
+    if (focus_form)
+      CHECK(sl_set_buffer(sl, "draft") == SL_OK);
+    else
+      CHECK(write(bridge->master, "\033a", 2) == 2);
+    break;
+  case 1: {
+    sl_queue_request_t request = {0};
+    request.operation = SL_QUEUE_SET_INTENT;
+    request.item_id = "other";
+    CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+    CHECK(write(bridge->master, review->keys, 2) == 2);
+    break;
+  }
+  case 2:
+    if (focus_form) {
+      CHECK(sl_form_open(sl, &form, review_response, NULL, review,
+                         &review->form) == SL_OK);
+      CHECK(sl_form_focus(review->form) == SL_OK);
+    } else {
+      sl_queue_change_t change = {0};
+      sl_queue_entry_t entry = {0};
+      entry.id = "held";
+      entry.revision = "v2";
+      entry.text = "Replacement";
+      entry.held = 1;
+      change.kind = SL_QUEUE_UPSERT;
+      change.previous_revision = "q1";
+      change.revision = "q2";
+      change.entries = &entry;
+      change.count = 1;
+      change.total_count = 2;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    }
+    break;
+  case 3: {
+    sl_queue_result_t result = {0};
+    result.request_id = bridge->request.request_id;
+    result.item_id = "other";
+    result.item_revision = "other2";
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    break;
+  }
+  case 4:
+    CHECK(bridge->calls == 1);
+    break;
+  case 5:
+    if (focus_form)
+      CHECK(write(bridge->master, "x", 1) == 1);
+    else
+      CHECK(write(bridge->master, review->keys, 2) == 2);
+    break;
+  case 6:
+    if (focus_form) {
+      CHECK(bridge->calls == 1 && review->responses == 1);
+      CHECK(!strcmp(sl_buffer(sl), "draft"));
+    } else {
+      CHECK(bridge->calls == 2 && !strcmp(bridge->revision, "v2"));
+      CHECK(bridge->request.operation ==
+            (review->keys[1] == 'y' ? SL_QUEUE_APPROVE : SL_QUEUE_WITHDRAW));
+    }
+    CHECK(sl_suspend(sl) == SL_OK);
+    break;
+  default:
+    CHECK(0);
+  }
+  return 0;
+}
+
+static void deferred_review_idle(sl_t *sl, void *context) {
+  struct deferred_review *review = context;
+  if (deferred_review_step(sl, review)) {
+    review->bridge.failed = 1;
+    (void)sl_suspend(sl);
+  }
+}
+
+static int deferred_review_keys(const char *keys) {
+  struct deferred_review review = {0};
+  struct bridge *bridge = &review.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entries[2] = {0};
+  int slave;
+  review.keys = keys;
+  CHECK(openpty(&bridge->master, &slave, NULL, NULL, &size) == 0);
+  CHECK(create(bridge, slave, slave, 1));
+  entries[0].id = "held";
+  entries[0].revision = "v1";
+  entries[0].text = "Original";
+  entries[0].held = 1;
+  entries[1].id = "other";
+  entries[1].revision = "other1";
+  entries[1].text = "Other";
+  CHECK(snapshot(bridge->sl, "q1", entries, 2) == SL_OK);
+  CHECK(sl_set_idle_callback(bridge->sl, deferred_review_idle, &review) ==
+        SL_OK);
+  CHECK(!sl_readline(bridge->sl, "> "));
+  CHECK(!bridge->failed && bridge->stage == 7);
+  sl_form_close(review.form);
+  sl_destroy(bridge->sl);
+  close(bridge->master);
+  close(slave);
   return 0;
 }
 
@@ -2156,5 +2282,6 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_GAP) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT) ||
-         review_revision();
+         review_revision() || deferred_review_keys("\033a") ||
+         deferred_review_keys("\033y") || deferred_review_keys("\033n");
 }
