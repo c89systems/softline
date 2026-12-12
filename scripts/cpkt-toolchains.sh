@@ -122,9 +122,11 @@ bootlin_ready() {
     existing_compiler_file "$root/bin/$prefix-g++" libgcc.a "$root" >/dev/null
 }
 
-osxcross_candidate() {
+osxcross_candidate() (
+  # Only the compile/link smoke checks the build's deployment target.
+  unset MACOSX_DEPLOYMENT_TARGET
   local root=${OSXCROSS_ROOT:-${HOME:-}/.local/cross/osxcross} prefix candidate sdk required
-  local probe_output probe_failure=
+  local sdk_parent probe_output probe_failure=
   local -a prefixes=()
   [[ ! -v OSXCROSS_SDKROOT || ${OSXCROSS_SDKROOT:-} == /* ]] || return 1
   [[ -d "$root" ]] || return 1
@@ -153,12 +155,15 @@ osxcross_candidate() {
     sdk=$("$root/bin/$prefix-clang" -foc-run-prog=osxcross-conf 2>/dev/null |
       sed -n 's/^export OSXCROSS_SDK="\(.*\)"$/\1/p') || continue
     [[ "$sdk" == /* && -d "$sdk" ]] || continue
-    sdk=$(CDPATH= cd -- "$sdk" && pwd -P) || continue
+    # Follow parent symlinks before .. but keep the SDK name osxcross uses for its version.
+    sdk_parent=$(CDPATH= cd -P -- "$(dirname -- "$sdk")" && pwd -P) || continue
+    sdk="${sdk_parent%/}/$(basename -- "$sdk")" || continue
     for required in usr/include/stdio.h usr/lib/libSystem.tbd; do
       [[ -f "$sdk/$required" && -s "$sdk/$required" ]] || continue 2
     done
-    # osxcross-conf can report an override that the compiler rejects.
-    if ! probe_output=$("$root/bin/$prefix-clang" -### -isysroot "$sdk" -x c /dev/null -o /dev/null 2>&1); then
+    # Probe at the arm64 baseline even if the wrapper targets a newer macOS version.
+    if ! probe_output=$("$root/bin/$prefix-clang" -### -arch arm64 -mmacosx-version-min=11.0 \
+        -isysroot "$sdk" -x c /dev/null -o /dev/null 2>&1); then
       printf -v probe_failure '%s rejected SDK %s. Check OSXCROSS_SDKROOT (%s).\n%s' \
         "$prefix-clang" "$sdk" "${OSXCROSS_SDKROOT-(unset)}" "$probe_output"
       continue
@@ -170,14 +175,15 @@ osxcross_candidate() {
     printf 'cpkt-toolchains: %s\n' "$probe_failure" >&2
   fi
   return 1
-}
+)
 
 reject_osxcross_sdk_override() {
   die "cannot use OSXCROSS_SDKROOT=$(printf '%q' "$OSXCROSS_SDKROOT") with the selected osxcross toolchain. Set an absolute, versioned macOS SDK path and check OSXCROSS_ROOT and CPKT_OSXCROSS_HOST."
 }
 
 darwin_smoke() (
-  local scratch=$1 candidate source root prefix sdk work header
+  local scratch=$1 deployment_target=${2:-} candidate source root prefix sdk work header
+  local -a deployment_flags=()
   [[ "$scratch" == /* && -d "$scratch" ]] ||
     die 'Darwin smoke requires an existing absolute path to caller-owned scratch'
   if ! candidate=$(osxcross_candidate); then
@@ -187,13 +193,16 @@ darwin_smoke() (
   IFS='|' read -r source root prefix sdk <<<"$candidate"
   work=$(mktemp -d "$scratch/.cpkt-darwin-smoke.XXXXXXXX")
   install_cleanup_trap "$work" -rf
-  if ! TMPDIR="$work" "$root/bin/$prefix-clang" -isysroot "$sdk" \
-      "--ld-path=$root/bin/$prefix-ld" -x c - -o "$work/smoke" <<'C'
+  if [[ -n "$deployment_target" ]]; then
+    deployment_flags=("-mmacosx-version-min=$deployment_target")
+  fi
+  if ! TMPDIR="$work" "$root/bin/$prefix-clang" -arch arm64 -isysroot "$sdk" \
+      "${deployment_flags[@]}" "--ld-path=$root/bin/$prefix-ld" -x c - -o "$work/smoke" <<'C'
 #include <stdio.h>
 int main(void) { return puts("cpkt Darwin SDK smoke") < 0; }
 C
   then
-    die "Darwin compile and link preflight failed with SDK $sdk"
+    die "Darwin compile and link preflight failed with SDK $sdk (deployment target ${deployment_target:-driver default})"
   fi
   header=$("$root/bin/$prefix-otool" -hv "$work/smoke") ||
     die "could not inspect the Darwin smoke executable linked with SDK $sdk"
@@ -397,7 +406,7 @@ Commands:
   discover [target]    Report pinned collection status; without a target, report all.
   ensure <target|all>  Download, checksum-verify, and install pinned Linux collections.
   env <target>         Print shell exports for a ready collection.
-  smoke arm64-apple-darwin <scratch>
+  smoke arm64-apple-darwin <scratch> [deployment-target]
                        Compile, link and inspect a Darwin SDK smoke executable.
 
 Linux policy: every compiler, linker, binutil, and libc comes from the pinned
@@ -432,9 +441,9 @@ case "${1:-}" in
     ;;
   env) [[ $# -eq 2 ]] || die 'usage: cpkt-toolchains.sh env <target>'; print_env "$2" ;;
   smoke)
-    [[ $# -eq 3 && "$2" == arm64-apple-darwin ]] ||
-      die 'usage: cpkt-toolchains.sh smoke arm64-apple-darwin <absolute-scratch-directory>'
-    darwin_smoke "$3"
+    [[ ( $# -eq 3 || $# -eq 4 ) && "$2" == arm64-apple-darwin ]] ||
+      die 'usage: cpkt-toolchains.sh smoke arm64-apple-darwin <absolute-scratch-directory> [deployment-target]'
+    darwin_smoke "$3" "${4:-}"
     ;;
   *) die "unknown command: $1" ;;
 esac
