@@ -22,11 +22,12 @@ done
 
 # Prepare pinned collections and prove the selected SDK before cleaning.
 source "$ROOT_DIR/scripts/release-targets.sh"
-SOFTLINE_GENERATED_PATH="$ROOT_DIR/build" source "$ROOT_DIR/scripts/require-workspace.sh" || exit $?
-mkdir -p "$ROOT_DIR/build"
+darwin_scratch="$ROOT_DIR/build/release-preflight"
+SOFTLINE_GENERATED_PATH="$darwin_scratch" source "$ROOT_DIR/scripts/require-workspace.sh" || exit $?
+mkdir -p "$darwin_scratch"
 resolver="$ROOT_DIR/scripts/cpkt-toolchains.sh"
 "$resolver" ensure arm64-apple-darwin >/dev/null
-"$resolver" smoke arm64-apple-darwin "$ROOT_DIR/build"
+"$resolver" smoke arm64-apple-darwin "$darwin_scratch"
 for target in $SOFTLINE_RELEASE_TARGETS; do
   [[ "$target" != arm64-apple-darwin ]] || continue
   "$resolver" ensure "$target" >/dev/null
