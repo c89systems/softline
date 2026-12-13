@@ -627,10 +627,17 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     backend->needs_sync = 0;
     backend->sync_pending = 0;
   }
-  if (change->kind == SL_QUEUE_SNAPSHOT || change->kind == SL_QUEUE_REMOVE) {
+  /* A deferred approval belongs to a continuous hold. Retire it here even
+   * if another update re-holds the item before the editor pumps again. */
+  if (change->kind == SL_QUEUE_SNAPSHOT || change->kind == SL_QUEUE_REMOVE ||
+      (change->kind == SL_QUEUE_UPSERT && !entries[change->index].value.held)) {
     for (index = 0; index < backend->pending_count; ++index) {
       const backend_pending_t *pending = backend->pending + index;
-      if (pending->deferred_approval && !find(backend, pending->result_id))
+      const backend_entry_t *item;
+      if (!pending->deferred_approval)
+        continue;
+      item = find(backend, pending->result_id);
+      if (!item || !item->value.held)
         request_remove(backend, index--);
     }
   }
