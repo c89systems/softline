@@ -110,7 +110,12 @@ A refused or rejected synchronization releases deferred edit or promotion
 input without retrying the offer. An automatic approval still waits for the
 saved revision on the synchronized subscription. After failed synchronization,
 that wait uses one continuation per visible item, separate from ordinary request
-capacity. A late matching revision can be approved when a mutation slot is free.
+capacity. The saved edit still contributes to `pending_count`. A late matching
+revision can be approved when a mutation slot is free. If an ordered update
+removes the item or lifts its hold, Softline drops the deferred approval and
+its pending count immediately, even when the update omits the save request ID
+or skips the saved revision. A later hold requires a new decision.
+
 Ordinary deltas do not cancel an outstanding snapshot request.
 If the connection drops after the save is acknowledged and before the approval
 is sent, the reconnect snapshot determines whether to approve. Softline sends
@@ -133,8 +138,12 @@ admission is pending. Input typed while the edit hold is being acquired stays
 in a bounded frontend key queue, including whole UTF-8 characters and bracketed
 paste. Subsequent edit/approval keys wait for the preceding item operation's
 outcome. A deferred decision applies only to the revision focused when the
-operator pressed the key. If Alt-A and the decision both wait for replay,
-press Alt-Y or Alt-N again once the approval has focus.
+operator pressed the key. In the review dialog, `x` retains the button selected
+at keypress even if the selection moves while the operation finishes.
+If Alt-A and the decision both wait for replay, choose again once the approval
+has focus. Replayed Enter cannot submit the draft behind the dialog.
+A host focus request waits for deferred input and any unfinished paste, even
+if the backend acknowledges the operation midway through the paste.
 Producer output continues directly to the terminal. Cancelling clears
 the deferred edit intent and releases a hold acknowledged after cancellation;
 it cannot reopen the cancelled editor.

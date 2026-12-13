@@ -186,10 +186,15 @@ live scroll regions, status lines, and spinners are off; the theme is
   visible alongside it. Approval decisions follow FIFO arrival order through
   editing, requeueing and cancellation. Later held messages appear only in
   the count until the first is decided. Out-of-order `queue_approve` and
-  `queue_reject` calls fail without changing the queue. Alt-A focuses
-  approval with inverted foreground/background on the compact heading.
+  `queue_reject` calls fail without changing the queue.
+  With a draft, Alt-A opens a review dialog for the oldest held entry.
+  Use h/l or Left/Right to select Approve or Reject and `x` to choose.
+  Alt-Y approves and Alt-N rejects the displayed revision. Enter leaves the
+  draft unsent. Escape restores the draft and cursor.
+  With an empty draft, Alt-A focuses the inline approval and inverts the
+  compact heading.
   The cursor stays at its draft editing position; only key routing changes.
-  Only focused Alt-Y/Alt-N approve/reject (case-insensitive); Enter never approves.
+  Focused Alt-Y/Alt-N approve/reject (case-insensitive). Enter never approves.
   Escape returns to typing. Alt-E edits the full
   offered entry in either focus state; submission/requeue
   keeps its identity, hold, destination and approval priority. Ordinary typing
@@ -838,6 +843,9 @@ callbacks and a borrowed context.
   request callback synchronously. The next native dispatch requests resync.
 - `sl:queue_backend_info()` returns backend enablement, synchronization,
   queue revision, visible/total counts and retained request count.
+  After a failed synchronization, `pending_count` includes saved edits waiting
+  for automatic approval outside the ordinary request limit. Removing the
+  item or lifting its hold clears that wait, even without a request ID.
 - `sl:queue_backend_entry(index)` returns a Lua table copied from the native
   view, including opaque backend identity and revision.
 - `sl:queue_backend_pending(index)` returns the retained request fields plus

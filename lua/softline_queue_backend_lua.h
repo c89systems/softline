@@ -391,6 +391,9 @@ static int backend_view(lua_State *L, backend_view_t *view) {
   free(storage);
   return status == LUA_OK ? 1 : lua_error(L);
 }
+/* Lua editor:queue_backend_info() returns a copy of the backend state.
+ * pending_count includes deferred approvals even when they no longer use
+ * ordinary slots. Removing the item or lifting its hold ends the wait. */
 static int softline_lua_queue_backend_info(lua_State *L) {
   backend_view_t view;
   int status = sl_queue_backend_info(softline_lua_check(L, 1)->sl, &view.info);

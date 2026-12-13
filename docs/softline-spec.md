@@ -253,17 +253,22 @@ is offered only when the input buffer is empty and pending terminal input has
 been consumed; paste, history search and an active queued edit defer it.
 A nonempty draft defers new inline questions and shows a passive pending count.
 Alt-A can open the oldest held entry in the review dialog while preserving the
-draft and cursor. An approval or rejection applies to the displayed revision.
+draft and cursor. In the dialog, use h/l or Left/Right to select Approve or
+Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.
+Enter neither answers nor submits the draft. Escape restores the draft.
+
+An approval or rejection applies to the displayed revision.
 If the entry changes while a decision key is being read, Softline redraws the
 review and waits for another decision.
-Once offered, a question stays visible when typing resumes; the input keeps
-its contents, cursor and keyboard focus. Sending or clearing a draft permits
+
+An inline question stays visible when typing resumes. The input keeps its
+contents, cursor and keyboard focus. Sending or clearing a draft permits
 a new question at the next empty input boundary. Editing, requeueing, cancellation
 and reopening input cannot move another approval ahead of the first. Submitting
 an empty queued edit deletes that entry and releases the editor for the next
 approval; it never approves or delivers the deleted entry. Later held messages
 remain hidden except in the waiting count until earlier entries are decided or deleted.
-The question shows the message and its queued/steering route:
+The inline question shows the message and its queued/steering route.
 Alt-A explicitly focuses the approval, inverting the foreground/background of
 its compact heading. The terminal cursor stays at the draft's editing position;
 focus changes key routing and heading colours, not cursor placement.

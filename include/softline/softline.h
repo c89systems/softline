@@ -478,7 +478,7 @@ typedef enum sl_key {
   SL_KEY_BACKTAB = 1027,
   /* Base value for Alt-letter bindings not listed as dedicated constants. */
   SL_KEY_ALT_BASE = 4096,
-  /* Alt-A, focus the oldest pending approval when the draft is empty. */
+  /* Alt-A, cycle forms and queue approvals while preserving the draft. */
   SL_KEY_ALT_A = SL_KEY_ALT_BASE + 'a',
   /* Alt-E, edit the newest queued draft by default. */
   SL_KEY_ALT_E = SL_KEY_ALT_BASE + 'e',
@@ -882,7 +882,10 @@ typedef struct sl_queue_backend_info {
   size_t visible_count;
   /* Authoritative total accepted pending count. */
   size_t total_count;
-  /* Retained requests, including rejected text and unknown outcomes. */
+  /* Retained requests, including rejected text, unknown outcomes and saved
+   * edits awaiting approval. After a failed sync, a deferred approval counts
+   * here without using an ordinary request slot. Removing the item or lifting
+   * its hold ends the wait. */
   size_t pending_count;
 } sl_queue_backend_info_t;
 

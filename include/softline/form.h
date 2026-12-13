@@ -179,8 +179,9 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
                  sl_form_question_renderer_t render_question, void *context,
                  sl_form_t **out);
 
-/* Focus this pending TTY form on redraw after processing available input
- * in the current view. Focusing a form leaves any open transcript. Call on
+/* Focus this pending TTY form on redraw after processing buffered keys,
+ * deferred backend input and any unfinished paste in the current view.
+ * Focusing a form leaves any open transcript. Call on
  * the editor owner thread, including from a watch callback. The first visit
  * selects the first field or action. Later visits preserve the form's edits,
  * cursor, and selection. Escape returns to the preserved chat draft and

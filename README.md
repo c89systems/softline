@@ -167,9 +167,10 @@ Approve, Decline, and Cancel. With fields, the first choice is Submit.
 
 On the terminal, call `sl_form_open()` on the editor owner thread to queue a
 request. Call `sl_form_focus(form)` to show a specific confirmation, question,
-or form on the next redraw, including from a watch callback. Alt+A
-cycles through host requests in arrival order, then the queue and steering
-approval stop. That stop reviews the oldest held prompt first. Escape returns
+or form, including from a watch callback. Softline processes buffered and
+deferred keys in the current view and finishes any bracketed paste before
+switching focus on redraw. Alt+A cycles through host requests in arrival
+order, then reviews the oldest held queue or steering prompt. Escape returns
 to the chat draft. The editor keeps each answer draft and caret when cycling,
 and agent output and queue work continue.
 
