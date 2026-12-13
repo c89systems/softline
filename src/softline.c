@@ -8540,11 +8540,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       sl_form_apply_pending_focus(self);
     }
     review_key = key != SL_KEY_NONE;
-    /* A watch can update and repaint the queue while reading a decision
-     * intended for the previous frame. Discard that key. */
-    if (review.id &&
+    /* A deferred Alt-A can establish focus only during replay. An answer
+     * typed before that focus had no reviewed target. Keep ordinary draft
+     * shortcuts available when no approval is focused. */
+    if ((review.id || (replayed && impl->prompt_queue.approval_focused)) &&
         (sl_approval_answer_key(key) || (key == 'x' && was_reviewing)) &&
-        (review.epoch != impl->prompt_queue.approval_epoch ||
+        (!review.id || review.epoch != impl->prompt_queue.approval_epoch ||
          review.id != impl->prompt_queue.approval_id ||
          !impl->prompt_queue.approval_focused ||
          sl_prompt_approval_index(impl, review.id) < 0)) {

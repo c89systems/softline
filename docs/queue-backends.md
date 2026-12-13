@@ -132,7 +132,10 @@ Immediate Enter → Alt-E and Alt-Enter promotion preserve that intent while
 admission is pending. Input typed while the edit hold is being acquired stays
 in a bounded frontend key queue, including whole UTF-8 characters and bracketed
 paste. Subsequent edit/approval keys wait for the preceding item operation's
-outcome. Producer output continues directly to the terminal. Cancelling clears
+outcome. A deferred decision applies only to the revision focused when the
+operator pressed the key. If Alt-A and the decision both wait for replay,
+press Alt-Y or Alt-N again once the approval has focus.
+Producer output continues directly to the terminal. Cancelling clears
 the deferred edit intent and releases a hold acknowledged after cancellation;
 it cannot reopen the cancelled editor.
 

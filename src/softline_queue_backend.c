@@ -1195,8 +1195,10 @@ int sl_backend_pump(sl_t *self) {
               !wait_for_snapshot(self, pending)) {
             if (entry && entry->value.held)
               index = defer_approval(backend, index);
-            else
+            else {
               request_remove(backend, index--);
+              redraw = 1;
+            }
           }
           continue;
         }
@@ -1210,15 +1212,15 @@ int sl_backend_pump(sl_t *self) {
         approve = entry->local_id;
       }
       request_remove(backend, index--);
-      if (approve) {
-        if (sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
-          entry->automatic_approval_id =
-              backend->pending[backend->pending_count - 1].value.request_id;
-        } else {
-          entry->automatic_approval_failed = 1;
-          redraw = 1;
-        }
+      if (approve &&
+          sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
+        entry->automatic_approval_id =
+            backend->pending[backend->pending_count - 1].value.request_id;
+        continue;
       }
+      if (approve)
+        entry->automatic_approval_failed = 1;
+      redraw = 1;
       continue;
     }
     if (!pending->pending && pending->status == SL_QUEUE_ACCEPTED &&

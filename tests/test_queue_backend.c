@@ -794,6 +794,7 @@ struct deferred_review {
   const char *keys;
   sl_form_t *form;
   int responses;
+  int focus_deferred;
 };
 
 static int review_response(void *context, const sl_form_result_t *result) {
@@ -807,12 +808,14 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
   static const sl_form_request_t form = {
       "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
   struct bridge *bridge = &review->bridge;
-  int focus_form = review->keys[1] == 'a';
+  int focus_form = !strcmp(review->keys, "\033a");
+  int paired = strlen(review->keys) == 4;
+  const char *answer = review->keys + (paired ? 2 : 0);
   switch (bridge->stage++) {
   case 0:
     if (focus_form)
       CHECK(sl_set_buffer(sl, "draft") == SL_OK);
-    else
+    else if (!paired)
       CHECK(write(bridge->master, "\033a", 2) == 2);
     break;
   case 1: {
@@ -820,10 +823,17 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     request.operation = SL_QUEUE_SET_INTENT;
     request.item_id = "other";
     CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
-    CHECK(write(bridge->master, review->keys, 2) == 2);
+    CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
+          (ssize_t)strlen(review->keys));
     break;
   }
   case 2:
+    /* Each deferred key reaches the idle callback. Wait for the answer. */
+    if (paired && !review->focus_deferred) {
+      review->focus_deferred = 1;
+      --bridge->stage;
+      break;
+    }
     if (focus_form) {
       CHECK(sl_form_open(sl, &form, review_response, NULL, review,
                          &review->form) == SL_OK);
@@ -859,7 +869,7 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     if (focus_form)
       CHECK(write(bridge->master, "x", 1) == 1);
     else
-      CHECK(write(bridge->master, review->keys, 2) == 2);
+      CHECK(write(bridge->master, answer, 2) == 2);
     break;
   case 6:
     if (focus_form) {
@@ -868,7 +878,7 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     } else {
       CHECK(bridge->calls == 2 && !strcmp(bridge->revision, "v2"));
       CHECK(bridge->request.operation ==
-            (review->keys[1] == 'y' ? SL_QUEUE_APPROVE : SL_QUEUE_WITHDRAW));
+            (answer[1] == 'y' ? SL_QUEUE_APPROVE : SL_QUEUE_WITHDRAW));
     }
     CHECK(sl_suspend(sl) == SL_OK);
     break;
@@ -1067,6 +1077,13 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   }
   if (byte == 'o') {
     sl_queue_request_t offer = {0};
+    if (bridge->save_sync == SYNC_GAP) {
+      /* The approval heading must replace the pending row before input. */
+      const char *pending;
+      drain[used] = '\0';
+      pending = strstr(drain, "P 1 pending");
+      CHECK(pending && strstr(pending, "1 approval /"));
+    }
     CHECK(bridge->calls == (reconnect ? 2 : 3));
     offer.operation = SL_QUEUE_OFFER;
     offer.text = "next prompt";
@@ -2283,5 +2300,7 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT) ||
          review_revision() || deferred_review_keys("\033a") ||
-         deferred_review_keys("\033y") || deferred_review_keys("\033n");
+         deferred_review_keys("\033y") || deferred_review_keys("\033n") ||
+         deferred_review_keys("\033a\033y") ||
+         deferred_review_keys("\033a\033n");
 }
