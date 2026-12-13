@@ -18,13 +18,16 @@
 struct editor {
   pid_t child;
   int master;
-  char bytes[262144];
+  struct editor_capture *capture;
   size_t length, read_limit;
   int rows, columns, row, column, top, bottom;
-  char escape[128], printed[65536];
+  char escape[128];
+  size_t escape_length, printed_length;
+};
+struct editor_capture {
+  char bytes[262144], plain[262144], printed[65536];
   uint16_t print_rows[65536], print_columns[65536];
   unsigned char print_output[65536];
-  size_t escape_length, printed_length;
 };
 static const char *executable;
 static const char *root;
@@ -53,7 +56,15 @@ static void close_editor(struct editor *e) {
     close(e->master);
     e->master = -1;
   }
+  free(e->capture);
+  e->capture = NULL;
   stop_remote_owner();
+}
+static int init_editor(struct editor *e) {
+  memset(e, 0, sizeof(*e));
+  e->master = e->child = -1;
+  e->capture = calloc(1, sizeof(*e->capture));
+  return e->capture == NULL;
 }
 static int start(struct editor *e, const char *relative, const char *arg1,
                  const char *arg2) {
@@ -61,9 +72,8 @@ static int start(struct editor *e, const char *relative, const char *arg1,
   struct winsize size;
   struct termios attributes;
   char script[4096];
-  memset(e, 0, sizeof(*e));
-  e->master = -1;
-  e->child = -1;
+  if (init_editor(e))
+    return 1;
   memset(&size, 0, sizeof(size));
   size.ws_row = (unsigned short)test_rows;
   size.ws_col = (unsigned short)test_columns;
@@ -125,7 +135,7 @@ static int start(struct editor *e, const char *relative, const char *arg1,
      * unavailable panel adds a row; wait for its removal after it was painted,
      * without hiding startup/handshake waits in the product's input loop. */
     do {
-      if (strstr(e->bytes, "P 0 pending") && !e->escape_length &&
+      if (strstr(e->capture->bytes, "P 0 pending") && !e->escape_length &&
           e->bottom == e->rows - 4)
         return 0;
       {
@@ -216,18 +226,18 @@ static int consume(struct editor *e, const char *bytes, size_t length) {
         ++e->row;
     } else if (byte >= 32 && byte < 127) {
       size_t at = e->printed_length;
-      if (at + 1 >= sizeof(e->printed))
+      if (at + 1 >= sizeof(e->capture->printed))
         return -1;
       if (e->column >= e->columns) {
         if (e->row < e->bottom)
           ++e->row;
         e->column = 0;
       }
-      e->printed[at] = (char)byte;
-      e->print_rows[at] = (uint16_t)e->row;
-      e->print_columns[at] = (uint16_t)e->column;
-      e->print_output[at] = (unsigned char)(e->row <= e->bottom);
-      e->printed[++e->printed_length] = 0;
+      e->capture->printed[at] = (char)byte;
+      e->capture->print_rows[at] = (uint16_t)e->row;
+      e->capture->print_columns[at] = (uint16_t)e->column;
+      e->capture->print_output[at] = (unsigned char)(e->row <= e->bottom);
+      e->capture->printed[++e->printed_length] = 0;
       ++e->column;
     }
   }
@@ -241,42 +251,42 @@ static int pump(struct editor *e, int timeout) {
   descriptor.events = POLLIN;
   if (poll(&descriptor, 1, timeout) <= 0)
     return 0;
-  if (e->length + 1 == sizeof(e->bytes)) {
+  if (e->length + 1 == sizeof(e->capture->bytes)) {
     fprintf(stderr, "Console PTY capture exhausted\n");
     return -1;
   }
-  capacity = sizeof(e->bytes) - e->length - 1;
+  capacity = sizeof(e->capture->bytes) - e->length - 1;
   if (e->read_limit && capacity > e->read_limit)
     capacity = e->read_limit;
-  bytes = read(e->master, e->bytes + e->length, capacity);
+  bytes = read(e->master, e->capture->bytes + e->length, capacity);
   if (bytes > 0) {
-    if (consume(e, e->bytes + e->length, (size_t)bytes))
+    if (consume(e, e->capture->bytes + e->length, (size_t)bytes))
       return -1;
     e->length += (size_t)bytes;
-    e->bytes[e->length] = 0;
+    e->capture->bytes[e->length] = 0;
     return 0;
   }
   return bytes == 0 || errno == EIO ? 1 : -1;
 }
 static int contains(struct editor *e, const char *needle, size_t offset) {
-  char plain[262144];
+  char *plain = e->capture->plain;
   size_t i = offset, used = 0;
   if (strchr(needle, '\033'))
-    return strstr(e->bytes + offset, needle) != NULL;
-  while (i < e->length && used + 1 < sizeof(plain)) {
-    if (e->bytes[i] == '\033') {
+    return strstr(e->capture->bytes + offset, needle) != NULL;
+  while (i < e->length && used + 1 < sizeof(e->capture->plain)) {
+    if (e->capture->bytes[i] == '\033') {
       ++i;
-      if (i < e->length && e->bytes[i] == '[') {
+      if (i < e->length && e->capture->bytes[i] == '[') {
         ++i;
-        while (i < e->length && !((unsigned char)e->bytes[i] >= 0x40 &&
-                                  (unsigned char)e->bytes[i] <= 0x7e))
+        while (i < e->length && !((unsigned char)e->capture->bytes[i] >= 0x40 &&
+                                  (unsigned char)e->capture->bytes[i] <= 0x7e))
           ++i;
         if (i < e->length)
           ++i;
       } else if (i < e->length)
         ++i;
     } else
-      plain[used++] = e->bytes[i++];
+      plain[used++] = e->capture->bytes[i++];
   }
   plain[used] = 0;
   return strstr(plain, needle) != NULL;
@@ -289,7 +299,8 @@ static int wait_for(struct editor *e, const char *needle, size_t offset) {
     if (pump(e, 20))
       break;
   } while (now() < deadline);
-  fprintf(stderr, "Missing Console PTY marker: %s\n%s\n", needle, e->bytes);
+  fprintf(stderr, "Missing Console PTY marker: %s\n%s\n", needle,
+          e->capture->bytes);
   return 1;
 }
 static int send_bytes(struct editor *e, const char *bytes) {
@@ -314,13 +325,14 @@ static int finish(struct editor *e) {
     }
     pump(e, 20);
   } while (now() < deadline);
-  fprintf(stderr, "Console editor failed to exit\n%s\n", e->bytes);
+  fprintf(stderr, "Console editor failed to exit\n%s\n", e->capture->bytes);
   return 1;
 }
 #define REQUIRE(c)                                                             \
   do {                                                                         \
     if (!(c)) {                                                                \
-      fprintf(stderr, "Console PTY assertion failed: %s\n%s\n", #c, e.bytes);  \
+      fprintf(stderr, "Console PTY assertion failed: %s\n%s\n", #c,            \
+              e.capture ? e.capture->bytes : "");                              \
       failed = 1;                                                              \
       goto cleanup;                                                            \
     }                                                                          \
@@ -354,9 +366,8 @@ static int wait_records(struct editor *e, const char *path,
 static int plain_input(struct editor *e, const char *bytes, const char *theme) {
   int input[2], output[2];
   char script[4096];
-  memset(e, 0, sizeof(*e));
-  e->child = -1;
-  e->master = -1;
+  if (init_editor(e))
+    return 1;
   if (pipe(input))
     return 1;
   if (pipe(output)) {

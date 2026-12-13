@@ -149,7 +149,7 @@ static int live(void) {
     REQUIRE(send_bytes(&e, "\r") == 0);
     REQUIRE(wait_for(&e, "RESULT:draft", 0) == 0);
     REQUIRE(finish(&e) == 0);
-    banner = strstr(e.bytes, "Lua startup banner");
+    banner = strstr(e.capture->bytes, "Lua startup banner");
     REQUIRE(banner && strstr(banner + 1, "Lua startup banner") == NULL);
     close_editor(&e);
   }
@@ -274,9 +274,7 @@ static int mixed_tty(void) {
   int slave, output[2], input = -1, failed = 0;
   struct termios attributes;
   char script[4096];
-  memset(&e, 0, sizeof(e));
-  e.child = -1;
-  e.master = -1;
+  REQUIRE(init_editor(&e) == 0);
   REQUIRE(openpty(&e.master, &slave, NULL, NULL, NULL) == 0);
   REQUIRE(tcgetattr(slave, &attributes) == 0);
   attributes.c_lflag &= (tcflag_t)~ECHO;
@@ -304,7 +302,7 @@ static int mixed_tty(void) {
   input = e.master;
   e.master = output[0];
   REQUIRE(finish(&e) == 0);
-  REQUIRE(strcmp(e.bytes, "[turn] hello\n") == 0);
+  REQUIRE(strcmp(e.capture->bytes, "[turn] hello\n") == 0);
 cleanup:
   if (input >= 0)
     close(input);

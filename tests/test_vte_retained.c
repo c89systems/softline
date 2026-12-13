@@ -11,7 +11,7 @@ struct session {
 #define REQUIRE(c)                                                             \
   do {                                                                         \
     if (!(c)) {                                                                \
-      struct snapshot capture = transcript(&g.actual);                         \
+      struct snapshot capture = transcript(&g.actual, frames->diagnostic);     \
       fprintf(stderr, "Retained VTE assertion: %s\n%s\n", #c, capture.text);   \
       failed = 1;                                                              \
       goto cleanup;                                                            \
@@ -172,8 +172,8 @@ static void source_feed(struct screen *s, const char *source) {
   errors += output_parsed(s, -1);
 }
 static int same(struct session *g, int retained, int finite) {
-  struct snapshot observed = transcript(&g->actual),
-                  expected = transcript(&g->direct);
+  struct snapshot observed = transcript(&g->actual, frames->observed[0]),
+                  expected = transcript(&g->direct, frames->reference[0]);
   size_t length = strlen(observed.text), index;
   int prompts = 0, lines = 0;
   if (retained) {
@@ -207,7 +207,7 @@ static int same(struct session *g, int retained, int finite) {
 static int wait_text(struct session *g, const char *needle) {
   double deadline = now() + 4;
   do {
-    struct snapshot current = transcript(&g->actual);
+    struct snapshot current = transcript(&g->actual, frames->probe);
     if (strstr(current.text, needle))
       return 0;
     pump_once();
@@ -289,7 +289,7 @@ static int stream_case(const char *fixture, const char *build,
   }
   resize(&g.actual, filled ? 32 : 40, 6);
   REQUIRE(finish(&g) == 0);
-  final = transcript(&g.actual);
+  final = transcript(&g.actual, frames->probe);
   visible =
       final.row - (long)v.adjustment_value(v.adjustment(g.actual.terminal));
   REQUIRE(visible == 5 && final.column == 0);
@@ -408,11 +408,11 @@ static int finite_case(const char *fixture, const char *build,
       REQUIRE(same(&g, 1, 1) == 0);
     }
   }
-  current = snapshot(&g.actual, 0);
+  current = snapshot(&g.actual, 0, frames->probe);
   input_row = current.row;
   REQUIRE(finish(&g) == 0);
   REQUIRE(same(&g, 0, 0) == 0);
-  current = snapshot(&g.actual, 0);
+  current = snapshot(&g.actual, 0, frames->probe);
   REQUIRE(current.row == input_row && current.column == 0);
 cleanup:
   close_session(&g);
@@ -459,7 +459,7 @@ static int clamped(const char *fixture, const char *build, int first_resize) {
   resize(&g.actual, 20, 8);
   for (stage = 0; stage < 15; ++stage)
     pump();
-  current = transcript(&g.actual);
+  current = transcript(&g.actual, frames->probe);
   position = current.text;
   while ((position = strstr(position, needle)) != NULL) {
     ++count;

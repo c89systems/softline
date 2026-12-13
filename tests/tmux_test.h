@@ -31,11 +31,33 @@ struct terminal {
   unsigned long fixture_sequence;
   unsigned char reply[6];
 };
-struct grid {
-  char text[65536];
+enum { GRID_CAP = 65536 };
+/* One terminal case runs at a time. Nested probes and failure reporting
+ * need their own captures while the outer case retains its comparisons. */
+typedef char grid_text[GRID_CAP];
+struct grid_storage {
+  grid_text text;
   char *rows[512];
+};
+static struct captures {
+  struct grid_storage before, native, history, actual, prefix, previous,
+      continued;
+  struct grid_storage after, expected, probe, exchange, failure;
+  grid_text raw, compact, flattened_before, flattened_after, text;
+  grid_text probe_raw, probe_text;
+} *captures;
+struct grid {
+  char *text;
+  char **rows;
   int count;
 };
+static struct grid grid_view(struct grid_storage *storage) {
+  struct grid g;
+  g.text = storage->text;
+  g.rows = storage->rows;
+  g.count = 0;
+  return g;
+}
 static double now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -267,7 +289,7 @@ static int capture(struct terminal *t, struct grid *g, int history,
   char request[128];
   snprintf(request, sizeof(request), "capture-pane -p -t '%s' %s -S %s\n",
            t->pane, joined ? "-J" : "", history ? "-" : "0");
-  return control_request(t, request, g->text, sizeof(g->text)) ||
+  return control_request(t, request, g->text, GRID_CAP) ||
          grid_rows(g, g->text);
 }
 static int nonblank(const char *text) {
@@ -525,7 +547,7 @@ static int ack(struct terminal *t) {
 }
 static int exchange(struct terminal *t, char byte, int width, int height,
                     const char *draft_tail) {
-  struct grid g;
+  struct grid g = grid_view(&captures->exchange);
   char cursor[128];
   int row, pane_height, visible;
   double deadline;

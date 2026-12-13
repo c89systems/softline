@@ -31,7 +31,7 @@ static void stop_editor(struct editor *e) {
 static int wait_marker(struct editor *e, const char *marker) {
   double deadline = now() + 3;
   do {
-    struct snapshot current = transcript(&e->screen);
+    struct snapshot current = transcript(&e->screen, frames->probe);
     if (strstr(current.text, marker))
       return 0;
     pump_once();
@@ -82,12 +82,12 @@ static int start_editor(struct editor *e, const char *example, int width,
   v.send(e->screen.terminal, position, (long)strlen(position));
   return rendered(e);
 }
-static int prompt(struct editor *e, struct snapshot *result) {
+static int prompt(struct editor *e, struct snapshot *result, char *buffer) {
   struct snapshot body;
   char *begin;
   size_t index;
-  body = transcript(&e->screen);
-  *result = snapshot(&e->screen, 0);
+  body = transcript(&e->screen, frames->probe);
+  *result = snapshot(&e->screen, 0, buffer);
   strcpy(result->text, body.text);
   begin = strstr(result->text, "softline> ");
   if (!begin)
@@ -120,7 +120,7 @@ static int case_editor(const char *example, const char *source,
     resize(&actual.screen, width, 8);
     if (rendered(&actual))
       goto cleanup;
-    current = transcript(&actual.screen);
+    current = transcript(&actual.screen, frames->probe);
     keep_used = 0;
     for (line = current.text; *line; line = end + 1) {
       end = strchr(line, '\n');
@@ -143,14 +143,16 @@ static int case_editor(const char *example, const char *source,
     /* prompt() strips the preceding history and normalizes the cursor row.
      * Both history depths must match the same fresh prompt. */
     if (!filled) {
-      int failed_reference = start_editor(&reference, example, width, prior,
-                                          source, position, NULL) ||
-                             prompt(&reference, expected);
+      int failed_reference =
+          start_editor(&reference, example, width, prior, source, position,
+                       NULL) ||
+          prompt(&reference, expected, frames->reference[stage]);
       stop_editor(&reference);
       if (failed_reference)
         goto cleanup;
     }
-    if (prompt(&actual, &observed) || strcmp(observed.text, expected->text) ||
+    if (prompt(&actual, &observed, frames->observed[0]) ||
+        strcmp(observed.text, expected->text) ||
         observed.row != expected->row || observed.column != expected->column) {
       fprintf(stderr,
               "Resized readline differs from fresh terminal: width=%d "
@@ -161,7 +163,7 @@ static int case_editor(const char *example, const char *source,
     if (stage == 1) {
       char damage[128];
       int length;
-      current = snapshot(&actual.screen, 0);
+      current = snapshot(&actual.screen, 0, frames->probe);
       length = snprintf(damage, sizeof(damage), "\rBROKEN\033[0K\r");
       if (current.column > 0)
         length += snprintf(damage + length, sizeof(damage) - (size_t)length,
@@ -169,7 +171,8 @@ static int case_editor(const char *example, const char *source,
       v.feed(actual.screen.terminal, damage, length);
       pump();
       v.send(actual.screen.terminal, "\014", 1);
-      if (rendered(&actual) || prompt(&actual, &observed) ||
+      if (rendered(&actual) ||
+          prompt(&actual, &observed, frames->observed[0]) ||
           strcmp(observed.text, expected->text) ||
           observed.row != expected->row ||
           observed.column != expected->column) {
@@ -185,7 +188,7 @@ static int case_editor(const char *example, const char *source,
    */
   if (rendered(&actual))
     goto cleanup;
-  current = transcript(&actual.screen);
+  current = transcript(&actual.screen, frames->probe);
   begin = strstr(current.text, "submitted: ");
   if (!begin)
     goto cleanup;
@@ -229,7 +232,7 @@ static int case_themes(const char *example, const char *source,
   if (start_editor(&editor, example, 40, "retained output\r\n", source,
                    position, "--themes"))
     goto cleanup;
-  expected = transcript(&editor.screen);
+  expected = transcript(&editor.screen, frames->reference[0]);
   /* Cover short/long, plain/RGB, styled-input and unchanged transitions.
    * Default-to-gruvbox used to print the RGB escape suffix as prompt text. */
   for (index = 0; index < sizeof(codes) / sizeof(codes[0]); ++index) {
@@ -237,7 +240,7 @@ static int case_themes(const char *example, const char *source,
     v.send(editor.screen.terminal, key, length);
     if (rendered(&editor))
       goto cleanup;
-    actual = transcript(&editor.screen);
+    actual = transcript(&editor.screen, frames->probe);
     if (strcmp(actual.text, expected.text) || actual.row != expected.row ||
         actual.column != expected.column) {
       fprintf(stderr,
@@ -253,7 +256,7 @@ static int case_themes(const char *example, const char *source,
   deadline = now() + 3;
   do {
     char *begin, *read, *write;
-    actual = transcript(&editor.screen);
+    actual = transcript(&editor.screen, frames->probe);
     begin = strstr(actual.text, "submitted: ");
     if (begin) {
       read = write = begin;
@@ -345,7 +348,7 @@ static int case_viewport(const char *example, int native) {
       viewport_rows(&e, 28, 39, 39))
     goto cleanup;
   {
-    struct snapshot history = transcript(&e.screen);
+    struct snapshot history = transcript(&e.screen, frames->probe);
     if (strstr(history.text, "line-00")) {
       fprintf(stderr, "Hidden input was painted into terminal history\n");
       goto cleanup;
@@ -467,13 +470,13 @@ static int completion_finish(const char *fixture) {
   int failed = 1;
   if (start_editor(&e, fixture, 16, "", "h", "", "--completion"))
     goto cleanup;
-  current = transcript(&e.screen);
+  current = transcript(&e.screen, frames->probe);
   if (!strstr(current.text, "world"))
     goto cleanup;
   v.send(e.screen.terminal, "ello ", 5);
   if (rendered(&e))
     goto cleanup;
-  current = transcript(&e.screen);
+  current = transcript(&e.screen, frames->probe);
   if (!strstr(current.text, "world")) {
     fprintf(stderr, "Typed phrase space lost the ghost:\n%s\n", current.text);
     goto cleanup;
@@ -484,7 +487,7 @@ static int completion_finish(const char *fixture) {
   v.send(e.screen.terminal, "\r", 1);
   if (wait_marker(&e, "HOST_AFTER"))
     goto cleanup;
-  current = transcript(&e.screen);
+  current = transcript(&e.screen, frames->probe);
   if (strstr(current.text, "world") || strstr(current.text, "suggestion") ||
       !strstr(current.text, "softline> h\nsubmitted: h\nHOST_AFTER\n")) {
     fprintf(stderr, "Ghost survived editor finish:\n%s\n", current.text);

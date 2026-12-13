@@ -7,9 +7,9 @@ static char history_path[4096];
  * the output region, so echoing an edited draft cannot masquerade as delivery.
  */
 static int quoted(struct editor *e, const char *text, size_t offset) {
-  const char *at = e->printed + offset;
+  const char *at = e->capture->printed + offset;
   while ((at = strstr(at, text)) != NULL) {
-    if (e->print_rows[at - e->printed] <= e->bottom)
+    if (e->capture->print_rows[at - e->capture->printed] <= e->bottom)
       return 1;
     at++;
   }
@@ -30,7 +30,7 @@ static int wait_quote(struct editor *e, const char *text, size_t offset) {
 /* Status redraws can occur between producer bytes. Observe producer text
  * independently of those UI writes, as the real terminal does. */
 static int wait_output(struct editor *e, const char *text, size_t offset) {
-  char *output = malloc(sizeof(e->printed));
+  char *output = malloc(sizeof(e->capture->printed));
   double deadline = now() + 3;
   int found = 0;
   if (!output)
@@ -38,8 +38,8 @@ static int wait_output(struct editor *e, const char *text, size_t offset) {
   do {
     size_t i, used = 0;
     for (i = offset; i < e->printed_length; ++i)
-      if (e->print_output[i])
-        output[used++] = e->printed[i];
+      if (e->capture->print_output[i])
+        output[used++] = e->capture->printed[i];
     output[used] = 0;
     if (strstr(output, text)) {
       found = 1;
@@ -54,9 +54,9 @@ static int wait_output(struct editor *e, const char *text, size_t offset) {
 
 static int at_column(struct editor *e, const char *text, size_t offset,
                      int column) {
-  const char *at = e->printed + offset;
+  const char *at = e->capture->printed + offset;
   while ((at = strstr(at, text)) != NULL) {
-    if (e->print_columns[at - e->printed] == column)
+    if (e->capture->print_columns[at - e->capture->printed] == column)
       return 1;
     at++;
   }
@@ -66,7 +66,7 @@ static int at_column(struct editor *e, const char *text, size_t offset,
 static int focused_input_cursor(struct editor *e, size_t offset) {
   double deadline = now() + 3;
   do {
-    const char *at = strstr(e->printed + offset,
+    const char *at = strstr(e->capture->printed + offset,
                             "Alt-Y approve / Alt-N reject / Alt-E edit");
     if (at && e->row == e->rows - 1 && e->column == 2)
       return 0;

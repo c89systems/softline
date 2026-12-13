@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <softline/softline.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -404,8 +405,7 @@ static int ready(sl_t *sl, const sl_watch_event_t *event, void *data) {
   }
   return SL_OK;
 }
-static int run(enum scenario kind, int native, int width) {
-  struct ui state;
+static int run_ui(enum scenario kind, int native, int width, struct ui *state) {
   sl_config_t config;
   sl_prompt_source_t source;
   sl_prompt_queue_entry_info_t info;
@@ -417,9 +417,8 @@ static int run(enum scenario kind, int native, int width) {
   char message[1024] = "approval message";
   int i;
   int slave, deferred = kind >= CLEAR_DRAFT && kind <= SEARCH;
-  memset(&state, 0, sizeof(state));
   memset(&size, 0, sizeof(size));
-  state.kind = kind;
+  state->kind = kind;
   if (kind == MESSAGE_TRUNCATE) {
     for (i = 0; i < 40; i++)
       (void)snprintf(message + (size_t)i * 16u,
@@ -443,9 +442,9 @@ static int run(enum scenario kind, int native, int width) {
   }
   size.ws_col = (unsigned short)width;
   size.ws_row = 24;
-  CHECK(openpty(&state.master, &slave, NULL, NULL, &size) == 0);
+  CHECK(openpty(&state->master, &slave, NULL, NULL, &size) == 0);
   CHECK(tcgetattr(slave, &before) == 0);
-  CHECK(fcntl(state.master, F_SETFL, O_NONBLOCK) == 0);
+  CHECK(fcntl(state->master, F_SETFL, O_NONBLOCK) == 0);
   sl_config_init(&config);
   config.input_fd = config.output_fd = slave;
   config.prompt_queue = 1;
@@ -460,12 +459,12 @@ static int run(enum scenario kind, int native, int width) {
     CHECK(sl_set_status_busy(sl, 1) == SL_OK);
   }
   if (!deferred) {
-    CHECK(sl_prompt_queue_append(sl, message, 1, &state.id) == SL_OK);
+    CHECK(sl_prompt_queue_append(sl, message, 1, &state->id) == SL_OK);
     if (is_steer(kind))
       CHECK(sl_prompt_queue_set_mode(sl, 0, SL_PROMPT_QUEUE_MODE_STEER) ==
             SL_OK);
     if (is_edit(kind)) {
-      CHECK(sl_prompt_queue_append(sl, "newer ordinary", 0, &state.other) ==
+      CHECK(sl_prompt_queue_append(sl, "newer ordinary", 0, &state->other) ==
             SL_OK);
       CHECK(sl_prompt_queue_set_mode(sl, 1, SL_PROMPT_QUEUE_MODE_STEER) ==
             SL_OK);
@@ -475,50 +474,50 @@ static int run(enum scenario kind, int native, int width) {
     CHECK(sl_output_stream_begin(sl) == SL_OK);
   }
   if (kind == BINDING)
-    CHECK(sl_bind_key(sl, (sl_key_t)'y', binding, &state) == SL_OK);
+    CHECK(sl_bind_key(sl, (sl_key_t)'y', binding, state) == SL_OK);
   if (kind == FOCUSED_BINDING || kind == EDIT_OVERRIDE || kind == ESC_BACK)
     CHECK(sl_bind_key(sl,
                       kind == ESC_BACK ? SL_KEY_ESCAPE
                       : kind == EDIT_OVERRIDE
                           ? SL_KEY_ALT_E
                           : (sl_key_t)(SL_KEY_ALT_BASE + 'y'),
-                      binding, &state) == SL_OK);
+                      binding, state) == SL_OK);
   if (kind == SEARCH) {
     CHECK(sl_history_add(sl, "history draft") == SL_OK);
   } else if (kind == ARROW_INPUT) {
     CHECK(sl_history_add(sl, "history-draft") == SL_OK);
   }
-  CHECK(sl_watch_add(sl, state.master, SL_WATCH_READ, ready, &state, &watch) ==
+  CHECK(sl_watch_add(sl, state->master, SL_WATCH_READ, ready, state, &watch) ==
         SL_OK);
-  timeout_master = state.master;
+  timeout_master = state->master;
   alarm(3);
   line = sl_next_prompt(sl, "> ", &source);
   if (kind == SEND_DRAFT) {
     CHECK(line && !strcmp(line, "draftyn") &&
           source == SL_PROMPT_SOURCE_DIRECT);
-    CHECK(sl_last_prompt_id(sl) == 0 && !state.questions);
+    CHECK(sl_last_prompt_id(sl) == 0 && !state->questions);
     sl_free_string(sl, line);
     line = sl_next_prompt(sl, "> ", &source);
   } else if (kind == CANCEL) {
     CHECK(!line && sl_last_readline_status(sl) == SL_READLINE_CANCELLED);
     CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
-          info.id == state.id);
+          info.id == state->id);
     line = sl_next_prompt(sl, "> ", &source);
   }
   alarm(0);
   timeout_master = -1;
-  if (state.failed ||
-      state.questions != (is_edit(kind) || kind == CANCEL || kind == ESC_BACK ||
-                                  kind == ALT_A_BACK
-                              ? 2
-                              : 1))
+  if (state->failed ||
+      state->questions != (is_edit(kind) || kind == CANCEL ||
+                                   kind == ESC_BACK || kind == ALT_A_BACK
+                               ? 2
+                               : 1))
     fprintf(stderr, "UI %d native %d phase %d questions %d: %s\n", kind, native,
-            state.phase, state.questions, state.text);
-  CHECK(!state.failed &&
-        state.questions == (is_edit(kind) || kind == CANCEL ||
-                                    kind == ESC_BACK || kind == ALT_A_BACK
-                                ? 2
-                                : 1));
+            state->phase, state->questions, state->text);
+  CHECK(!state->failed &&
+        state->questions == (is_edit(kind) || kind == CANCEL ||
+                                     kind == ESC_BACK || kind == ALT_A_BACK
+                                 ? 2
+                                 : 1));
   if ((kind >= TYPE_NORMAL && kind <= ENTER_NORMAL) || kind == ENTER_FOCUSED ||
       kind == ARROW_INPUT || kind == ALT_A_BACK || kind == ALT_UNFOCUSED) {
     CHECK(line &&
@@ -529,7 +528,7 @@ static int run(enum scenario kind, int native, int width) {
                                                 : "yn"));
     CHECK(source == SL_PROMPT_SOURCE_DIRECT && sl_last_prompt_id(sl) == 0);
     CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
-          info.id == state.id);
+          info.id == state->id);
     sl_free_string(sl, line);
   } else if (kind == STEER || is_edit(kind) || kind == BINDING ||
              kind == INTERRUPT || kind == END_INPUT || kind == CALLBACK_ERROR ||
@@ -540,11 +539,11 @@ static int run(enum scenario kind, int native, int width) {
                         : kind == CALLBACK_ERROR ? SL_READLINE_ERROR
                                                  : SL_READLINE_CANCELLED));
     if (kind == BINDING)
-      CHECK(state.phase == 9 && sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+      CHECK(state->phase == 9 && sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
             info.held);
     if (kind == INTERRUPT || kind == END_INPUT || kind == CALLBACK_ERROR)
       CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
-            info.id == state.id);
+            info.id == state->id);
   } else {
     CHECK(line &&
           !strcmp(line, kind == REJECT || kind == UPPER_REJECT ? "ordinary"
@@ -557,10 +556,10 @@ static int run(enum scenario kind, int native, int width) {
     CHECK(sl_last_prompt_id(sl) ==
           (kind == REJECT || kind == UPPER_REJECT || kind == AUTO_RETYPE
                ? 0
-               : state.id));
+               : state->id));
     if (kind == AUTO_RETYPE)
       CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && !info.held &&
-            info.id == state.id);
+            info.id == state->id);
     sl_free_string(sl, line);
   }
   if (native)
@@ -569,8 +568,17 @@ static int run(enum scenario kind, int native, int width) {
   CHECK(tcgetattr(slave, &after) == 0 && before.c_lflag == after.c_lflag &&
         before.c_iflag == after.c_iflag && before.c_oflag == after.c_oflag);
   close(slave);
-  close(state.master);
+  close(state->master);
   return 0;
+}
+
+static int run(enum scenario kind, int native, int width) {
+  struct ui *state = calloc(1, sizeof(*state));
+  int result;
+  CHECK(state != NULL);
+  result = run_ui(kind, native, width, state);
+  free(state);
+  return result;
 }
 
 /* A real external terminal driver: the library handle has no idle callback,

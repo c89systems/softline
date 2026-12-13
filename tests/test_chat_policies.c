@@ -4,7 +4,7 @@
 static int idle_after(struct editor *e, size_t offset, const char *completed) {
   double deadline = now() + 10;
   do {
-    const char *done = strstr(e->printed + offset, completed);
+    const char *done = strstr(e->capture->printed + offset, completed);
     if (done && strstr(done, c_chat ? "+ streaming demo" : "+ gpt-5.6-terra"))
       return 0;
     if (pump(e, 20))
@@ -20,8 +20,8 @@ static int reattached(struct editor *e, size_t offset) {
   do {
     /* A resumed empty editor first paints the unsynchronized panel. Its
      * removal leaves the reasoning row, status line and single input row. */
-    if (strstr(e->bytes + offset, "P 0 pending") && !e->escape_length &&
-        e->bottom == e->rows - 4)
+    if (strstr(e->capture->bytes + offset, "P 0 pending") &&
+        !e->escape_length && e->bottom == e->rows - 4)
       return 0;
     if (pump(e, 10))
       return 1;
@@ -90,9 +90,10 @@ static int exercise(const char *build, const char *shell,
   REQUIRE(wait_for(&e, "Steering applied.", mark) == 0);
   REQUIRE(wait_for(&e, "SHELL_READY -i cooked foreground", mark) == 0);
   {
-    const char *steered = strstr(e.printed + printed, "Steering applied.");
-    const char *done = strstr(e.printed + printed, completed);
-    const char *ready = strstr(e.printed + printed, "SHELL_READY");
+    const char *steered =
+        strstr(e.capture->printed + printed, "Steering applied.");
+    const char *done = strstr(e.capture->printed + printed, completed);
+    const char *ready = strstr(e.capture->printed + printed, "SHELL_READY");
     REQUIRE(steered && done && ready && steered < done && done < ready);
   }
   mark = e.length;

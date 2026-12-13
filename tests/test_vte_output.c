@@ -6,7 +6,7 @@ struct frames {
 
 static int render(const char *fixture, const char *source, int chunk,
                   int handoff, int grow, int tabs, const char *initial,
-                  struct frames *result) {
+                  struct frames *result, snapshot_text *storage) {
   struct screen s = create();
   int master = -1, slave = -1, status = 0, failed = 0;
   pid_t child = -1;
@@ -82,7 +82,7 @@ static int render(const char *fixture, const char *source, int chunk,
     while (waitpid(child, &status, WNOHANG) == 0) {
       pump_once();
       if (handoff && !sent) {
-        struct snapshot current = snapshot(&s, 0);
+        struct snapshot current = snapshot(&s, 0, frames->probe);
         if (strstr(current.text, "> ")) {
           v.send(s.terminal, "\r", 1);
           sent = 1;
@@ -112,10 +112,10 @@ static int render(const char *fixture, const char *source, int chunk,
       }
     }
   }
-  result->normal = snapshot(&s, handoff);
+  result->normal = snapshot(&s, handoff, storage[0]);
   if (grow) {
     resize(&s, 80, 8);
-    result->grown = snapshot(&s, handoff);
+    result->grown = snapshot(&s, handoff, storage[1]);
   }
 cleanup:
   if (child > 0) {
@@ -153,7 +153,7 @@ static int compare_expected(const char *fixture, const char *source,
     if (previous != index)
       continue;
     if (render(fixture, source, chunks[index], handoff, grow, tabs, initial,
-               &actual))
+               &actual, frames->observed))
       return 1;
     if (!frames_equal(&expected->normal, &actual.normal) ||
         (grow && !frames_equal(&expected->grown, &actual.grown))) {
@@ -169,7 +169,8 @@ static int compare_expected(const char *fixture, const char *source,
 static int compare(const char *fixture, const char *source, int handoff,
                    int grow, int tabs, const char *initial) {
   struct frames expected;
-  if (render(fixture, source, 0, handoff, grow, tabs, initial, &expected))
+  if (render(fixture, source, 0, handoff, grow, tabs, initial, &expected,
+             frames->reference))
     return 1;
   return compare_expected(fixture, source, handoff, grow, tabs, initial,
                           &expected);
@@ -182,7 +183,8 @@ struct unicode_result {
 static int unicode_render(const char *fixture, const char *trace,
                           const char *mode, const char *producer,
                           const char *source, int chunk, int filled,
-                          struct unicode_result *result) {
+                          struct unicode_result *result,
+                          snapshot_text *storage) {
   struct screen s = create();
   struct winsize size;
   int master = -1, slave = -1, status = 0, failed = 1, sent = 0;
@@ -239,14 +241,14 @@ static int unicode_render(const char *fixture, const char *trace,
   while ((waited = waitpid(child, &status, WNOHANG)) == 0) {
     pump_once();
     if (!sent && !strcmp(mode, "interrupted")) {
-      struct snapshot current = transcript(&s);
+      struct snapshot current = transcript(&s, frames->probe);
       if (!strncmp(current.text, "> ", 2) || strstr(current.text, "\n> ")) {
         v.send(s.terminal, "\003", 1);
         sent = 1;
       }
     }
     if (now() >= deadline) {
-      struct snapshot current = transcript(&s);
+      struct snapshot current = transcript(&s, frames->probe);
       fprintf(stderr, "Unicode fixture timed out: %s\n%s\n", mode,
               current.text);
       goto cleanup;
@@ -258,9 +260,9 @@ static int unicode_render(const char *fixture, const char *trace,
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
       (!strcmp(mode, "interrupted") && !sent) || output_closed(&s, deadline))
     goto cleanup;
-  result->before = transcript(&s);
+  result->before = transcript(&s, storage[0]);
   resize(&s, 80, 12);
-  result->after = transcript(&s);
+  result->after = transcript(&s, storage[1]);
   file = fopen(trace, "rb");
   if (!file)
     goto cleanup;
@@ -283,7 +285,7 @@ static int unicode_case(const char *fixture, const char *trace,
                         const struct unicode_result *expected) {
   struct unicode_result actual;
   if (unicode_render(fixture, trace, mode, producer, source, chunk, filled,
-                     &actual))
+                     &actual, frames->observed))
     return 1;
   if (strcmp(actual.before.text, expected->before.text) ||
       strcmp(actual.after.text, expected->after.text) ||
@@ -355,11 +357,12 @@ static int unicode_cases(const char *fixture, const char *build) {
         const char *source = sources[index];
         for (chunk = 0; chunk < 2 && !failed; ++chunk) {
           int bytes = chunk ? (int)strlen(source) : 1;
-          failed = ((!chunk || producer) &&
-                    unicode_render(fixture, trace, "direct", kind, source,
-                                   bytes, filled, &expected)) ||
-                   unicode_case(fixture, trace, "active", kind, source, bytes,
-                                filled, &expected);
+          failed =
+              ((!chunk || producer) &&
+               unicode_render(fixture, trace, "direct", kind, source, bytes,
+                              filled, &expected, frames->reference)) ||
+              unicode_case(fixture, trace, "active", kind, source, bytes,
+                           filled, &expected);
         }
         if (!failed && !producer && index < 4)
           failed = unicode_case(fixture, trace, "interrupted", kind, source, 1,
@@ -446,8 +449,8 @@ static int without_cpr(const char *fixture) {
   v.feed(expected.terminal, initial_boundary, sizeof(initial_boundary) - 1);
   v.feed(expected.terminal, "FIRST\r\nSECOND\r\nTHIRD\r\n", 22);
   pump();
-  a = snapshot(&actual, 0);
-  e = snapshot(&expected, 0);
+  a = snapshot(&actual, 0, frames->probe);
+  e = snapshot(&expected, 0, frames->reference[0]);
   if (strcmp(a.text, e.text) || a.row != e.row || a.column != e.column)
     goto cleanup;
   v.destroy(actual.window);
@@ -462,8 +465,8 @@ static int without_cpr(const char *fixture) {
     goto cleanup;
   v.feed(actual.terminal, bytes, (long)strlen(bytes));
   pump();
-  a = snapshot(&actual, 0);
-  e = snapshot(&expected, 0);
+  a = snapshot(&actual, 0, frames->probe);
+  e = snapshot(&expected, 0, frames->reference[0]);
   failed = strcmp(a.text, e.text) || a.row != e.row || a.column != e.column;
 cleanup:
   if (failed)
@@ -511,7 +514,7 @@ static int interrupted(const char *fixture, const char *disposition) {
   deadline = now() + 5;
   while ((waited = waitpid(child, &status, WNOHANG)) == 0) {
     pump_once();
-    current = transcript(&s);
+    current = transcript(&s, frames->probe);
     if (!sent &&
         (!strncmp(current.text, "> ", 2) || strstr(current.text, "\n> "))) {
       v.send(s.terminal, "\003", 1);
@@ -525,7 +528,7 @@ static int interrupted(const char *fixture, const char *disposition) {
   child = -1;
   if (output_closed(&s, deadline))
     goto cleanup;
-  current = transcript(&s);
+  current = transcript(&s, frames->probe);
   {
     size_t padding = strspn(current.text, "\n");
     failed = !sent || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
@@ -579,7 +582,8 @@ static int boundaries(const char *fixture) {
       strcpy(content, text);
       if (handoff)
         strcat(content, "Y");
-      if (render(fixture, text, 0, handoff, !handoff, 0, NULL, &expected) ||
+      if (render(fixture, text, 0, handoff, !handoff, 0, NULL, &expected,
+                 frames->reference) ||
           !matches_content(&expected.normal, content) ||
           (!handoff && !matches_content(&expected.grown, content)) ||
           compare_expected(fixture, text, handoff, !handoff, 0, NULL,

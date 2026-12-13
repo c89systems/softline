@@ -6,20 +6,21 @@ struct chat {
   struct screen screen;
   pid_t child, worker;
 };
-static struct snapshot frame(struct chat *c) {
+static struct snapshot frame(struct chat *c, char *buffer) {
   /* This regression observes physical rows through the hardware cursor. */
-  return snapshot(&c->screen, 0);
+  return snapshot(&c->screen, 0, buffer);
 }
-static struct snapshot visible_frame(struct chat *c) {
+static struct snapshot visible_frame(struct chat *c, char *buffer) {
   struct snapshot result;
   long first = (long)v.adjustment_value(v.adjustment(c->screen.terminal));
   char *text = v.text(c->screen.terminal, first, 0,
                       first + v.rows(c->screen.terminal) - 1,
                       v.columns(c->screen.terminal), NULL, NULL, NULL);
-  memset(&result, 0, sizeof(result));
+  result.text = buffer;
+  result.text[0] = 0;
   v.cursor(c->screen.terminal, &result.column, &result.row);
   if (text) {
-    snprintf(result.text, sizeof(result.text), "%s", text);
+    snprintf(result.text, SNAPSHOT_CAP, "%s", text);
     v.free(text);
   }
   return result;
@@ -38,7 +39,7 @@ static int wait_frame(struct chat *c, const char *marker, const char *prompt,
                       int complete, double timeout) {
   double deadline = now() + timeout;
   do {
-    struct snapshot s = frame(c);
+    struct snapshot s = frame(c, frames->probe);
     const char *tail = last_row(s.text);
     if ((!marker || strstr(s.text, marker)) &&
         (!prompt || !strcmp(tail, prompt)) &&
@@ -55,7 +56,7 @@ static int wait_frame(struct chat *c, const char *marker, const char *prompt,
 static int wait_bottom_prompt(struct chat *c, const char *prompt) {
   double deadline = now() + 2;
   do {
-    struct snapshot s = frame(c);
+    struct snapshot s = frame(c, frames->probe);
     long first = (long)v.adjustment_value(v.adjustment(c->screen.terminal));
     if (s.row == first + v.rows(c->screen.terminal) - 1 &&
         !strcmp(last_row(s.text), prompt))
@@ -68,7 +69,7 @@ static int wait_bottom_prompt(struct chat *c, const char *prompt) {
 static int wait_visible(struct chat *c, const char *marker) {
   double deadline = now() + 2;
   do {
-    struct snapshot s = visible_frame(c);
+    struct snapshot s = visible_frame(c, frames->probe);
     if (strstr(s.text, marker))
       return 0;
     pump_once();
@@ -78,7 +79,7 @@ static int wait_visible(struct chat *c, const char *marker) {
 static int wait_column(struct chat *c, long column) {
   double deadline = now() + 2;
   do {
-    struct snapshot s = frame(c);
+    struct snapshot s = frame(c, frames->probe);
     if (s.column == column)
       return 0;
     pump_once();
@@ -267,7 +268,7 @@ static void compact(const char *text, char *result) {
 #define REQUIRE(cnd)                                                           \
   do {                                                                         \
     if (!(cnd)) {                                                              \
-      struct snapshot s = transcript(&c.screen);                               \
+      struct snapshot s = transcript(&c.screen, frames->diagnostic);           \
       fprintf(stderr, "Chat VTE assertion: %s\n%s\n", #cnd, s.text);           \
       failed = 1;                                                              \
       goto cleanup;                                                            \
@@ -302,7 +303,7 @@ static int approval_case(const char *example, const char *kind) {
       send_input(&c, "\025\r");
     REQUIRE(wait_frame(&c, "A 3 awaiting approval / Alt-A focus", "> \n", -1,
                        2) == 0);
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(!strstr(s.text, "Demo queued request #1:"));
     REQUIRE(strstr(s.text, "  Demo steering request #2:"));
     REQUIRE(wait_frame(&c, "Try another prompt.", "> \n", 1, 3) == 0);
@@ -312,7 +313,7 @@ static int approval_case(const char *example, const char *kind) {
     /* The demo can replenish the backlog while the response finishes. Check
      * the next FIFO head rather than assuming no new requests arrived. */
     REQUIRE(wait_frame(&c, "  Demo queued request #3:", "> \n", 1, 2) == 0);
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(strstr(s.text, "Alt-E edit / Queued:"));
     REQUIRE(strstr(s.text, "  Demo queued request #3:"));
   } else if (!strcmp(kind, "queue")) {
@@ -323,7 +324,7 @@ static int approval_case(const char *example, const char *kind) {
     REQUIRE(wait_frame(&c, "ordinary-queued", "> \n", -1, 2) == 0);
     send_input(&c, "second-queued\r");
     REQUIRE(wait_frame(&c, "Q 6. second-queued", "> \n", -1, 2) == 0);
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(strstr(s.text, "Q 5. ordinary-queued\n"));
     REQUIRE(strstr(s.text, "Q 6. second-queued\n"));
     REQUIRE(strstr(s.text, "  Demo queued request #1:"));
@@ -337,7 +338,7 @@ static int approval_case(const char *example, const char *kind) {
     REQUIRE(row_distance(s.text, "Reasoning...", "streaming demo") == 1);
     send_input(&c, "\033a");
     REQUIRE(wait_frame(&c, "Alt-Y approve", NULL, 0, 2) == 0);
-    s = visible_frame(&c);
+    s = visible_frame(&c, frames->observed[0]);
     REQUIRE(strstr(s.text, "Q 5. ordinary-queued\n"));
     REQUIRE(strstr(s.text, "Q 6. second-queued\n"));
     REQUIRE(row_distance(s.text, "  Demo queued request #1:", "Reasoning...") ==
@@ -348,7 +349,7 @@ static int approval_case(const char *example, const char *kind) {
     REQUIRE(wait_frame(&c, "A 4 awaiting approval", "> \n", 0, 2) == 0);
     if (!strcmp(kind, "idle")) {
       const char *blank;
-      s = frame(&c);
+      s = frame(&c, frames->observed[0]);
       REQUIRE(row_distance(s.text, "  Demo queued request #1:",
                            "+ streaming demo") == 2);
       blank = strchr(strstr(s.text, "  Demo queued request #1:"), '\n') + 1;
@@ -358,7 +359,7 @@ static int approval_case(const char *example, const char *kind) {
     } else if (!strcmp(kind, "typing")) {
       send_input(&c, "draft");
       REQUIRE(wait_frame(&c, NULL, "> draft\n", 0, 2) == 0);
-      s = frame(&c);
+      s = frame(&c, frames->observed[0]);
       REQUIRE(strstr(s.text, "A 4 awaiting approval / Alt-A focus"));
       REQUIRE(strstr(s.text, "  Demo queued request #1:"));
       REQUIRE(s.column == 7);
@@ -366,15 +367,15 @@ static int approval_case(const char *example, const char *kind) {
       REQUIRE(wait_column(&c, 5) == 0);
       send_input(&c, "\033a");
       REQUIRE(wait_frame(&c, "x choose", NULL, 0, 2) == 0);
-      s = frame(&c);
+      s = frame(&c, frames->observed[0]);
       REQUIRE(strstr(s.text, "Demo queued request #1:"));
       send_input(&c, "\033");
       REQUIRE(wait_frame(&c, "A 4 awaiting approval / Alt-A focus", "> draft\n",
                          0, 2) == 0);
-      REQUIRE(frame(&c).column == 5);
+      REQUIRE(frame(&c, frames->observed[0]).column == 5);
       send_input(&c, "\033n!");
       REQUIRE(wait_frame(&c, NULL, "> !\n", 0, 2) == 0);
-      s = frame(&c);
+      s = frame(&c, frames->observed[0]);
       REQUIRE(strstr(s.text, "A 4 awaiting approval / Alt-A focus"));
       REQUIRE(strstr(s.text, "  Demo queued request #1:"));
       REQUIRE(!strstr(s.text, "> Demo queued request #1:"));
@@ -392,7 +393,7 @@ static int approval_case(const char *example, const char *kind) {
                            edit ? "> edited-again\n" : NULL, 0, 2) == 0);
         send_input(&c, "\025edited-again\r");
         REQUIRE(wait_frame(&c, "  edited-again\n", "> \n", 0, 2) == 0);
-        s = frame(&c);
+        s = frame(&c, frames->observed[0]);
         panel = strstr(s.text, "A 4 awaiting approval");
         REQUIRE(panel &&
                 strstr(panel, "Alt-E edit / Queued:\n  edited-again\n"));
@@ -406,14 +407,14 @@ static int approval_case(const char *example, const char *kind) {
                          0, 2) == 0);
       send_input(&c, "\025discarded-edit\003");
       REQUIRE(wait_frame(&c, "  edited-again\n", "> \n", 0, 2) == 0);
-      s = frame(&c);
+      s = frame(&c, frames->observed[0]);
       REQUIRE(strstr(s.text, "Alt-E edit / Queued:\n  edited-again\n"));
       REQUIRE(!strstr(s.text, "Demo steering request #2:"));
       send_input(&c, "\033a\033y");
       REQUIRE(wait_frame(&c, "Q 1. edited-again", "> \n", 0, 2) == 0);
       REQUIRE(wait_frame(&c, "Alt-E edit / Steering:", "> \n", 0, 2) == 0);
       /* Cancellation still keeps delivery manual until a user turn. */
-      s = frame(&c);
+      s = frame(&c, frames->observed[0]);
       REQUIRE(!strstr(s.text, "> edited-again\n"));
     }
   }
@@ -426,7 +427,7 @@ cleanup:
 static int approval_resize_case(const char *example) {
   struct chat c;
   struct snapshot s;
-  char before[32768], after[32768];
+  char *before = frames->baseline, *after = frames->normalized;
   char *panel;
   long input_row;
   int height, failed = 0;
@@ -439,7 +440,7 @@ static int approval_resize_case(const char *example) {
   REQUIRE(pause_producer(&c) == 0 && c.worker > 0);
   send_input(&c, "ordinary-first\rordinary-second\r\033a\033n\033a\033n");
   REQUIRE(wait_frame(&c, "Demo queued request #3:", "> \n", -1, 2) == 0);
-  s = transcript(&c.screen);
+  s = transcript(&c.screen, frames->observed[0]);
   input_row = s.row;
   panel = strstr(s.text, "\nQ ");
   REQUIRE(panel);
@@ -448,7 +449,7 @@ static int approval_resize_case(const char *example) {
   REQUIRE(strstr(before, "start-response"));
   send_input(&c, "\033a");
   REQUIRE(wait_visible(&c, "Alt-Y approve / Alt-N reject") == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(s.row == input_row && s.column == 2 &&
           !strcmp(last_row(s.text), "> \n"));
   /* Shrink only the bottom edge, with no concurrent producer bytes. Every
@@ -456,7 +457,7 @@ static int approval_resize_case(const char *example) {
   for (height = 23; height >= 12; --height) {
     REQUIRE(coordinated_resize(&c, 97, height, 1) == 0);
     settle(.12);
-    s = transcript(&c.screen);
+    s = transcript(&c.screen, frames->observed[0]);
     panel = strstr(s.text, "\nQ ");
     REQUIRE(panel);
     REQUIRE(strstr(panel, "ordinary-first") &&
@@ -469,12 +470,12 @@ static int approval_resize_case(const char *example) {
       fprintf(stderr, "Focused approval overwrote transcript at height %d\n",
               height);
     REQUIRE(!strcmp(before, after));
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(!strcmp(last_row(s.text), "> \n") && s.column == 2);
   }
   REQUIRE(coordinated_resize(&c, 97, 24, 1) == 0);
   REQUIRE(wait_frame(&c, "Alt-Y approve / Alt-N reject", "> \n", -1, 2) == 0);
-  s = transcript(&c.screen);
+  s = transcript(&c.screen, frames->observed[0]);
   panel = strstr(s.text, "\nQ ");
   REQUIRE(panel);
   *panel = 0;
@@ -508,7 +509,7 @@ static int multiline_approval_case(const char *example) {
   REQUIRE(wait_frame(&c, "Q 6. ordinary-second", "> \n", -1, 2) == 0);
   send_input(&c, "\033a\033n");
   REQUIRE(wait_frame(&c, "Verification plan:", "> \n", -1, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(row_distance(s.text, "  Demo steering request #2:", "Reasoning...") ==
           3);
   REQUIRE(strstr(s.text, "  02. Keep ordinary input responsive....\n"));
@@ -522,12 +523,12 @@ static int multiline_approval_case(const char *example) {
   REQUIRE(wait_visible(&c, "End of verification plan.") == 0);
   send_input(&c, "\r");
   REQUIRE(wait_frame(&c, "Verification plan:", "> \n", -1, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(!strstr(s.text, "End of verification plan.") &&
           !strstr(s.text, "Demo queued request #3:"));
   send_input(&c, "\033a\033n");
   REQUIRE(wait_frame(&c, "Demo queued request #3:", "> \n", -1, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(row_distance(s.text, "  Demo queued request #3:", "Reasoning...") ==
           3);
   REQUIRE(!strstr(s.text, "Paragraph complete."));
@@ -540,7 +541,7 @@ static int multiline_approval_case(const char *example) {
                  "remain in arrival order through...\n"));
   REQUIRE(coordinated_resize(&c, 130, 24, 1) == 0);
   REQUIRE(wait_visible(&c, "uncertainty,...\n") == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(strstr(s.text,
                  "  Demo queued request #3: Check the complete behavior before "
                  "proceeding: confirm that ordinary user input stays "
@@ -557,7 +558,7 @@ static int multiline_approval_case(const char *example) {
           strstr(s.text, "ordinary-second"));
   send_input(&c, "\033a\033n");
   REQUIRE(wait_frame(&c, "Demo steering request #4:", "> \n", -1, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(strstr(s.text, "  Check the public API and the tests.\n"));
   REQUIRE(strstr(s.text, "  Report any remaining risks.\n"));
   REQUIRE(row_distance(s.text, "  Demo steering request #4:", "Reasoning...") ==
@@ -572,14 +573,14 @@ cleanup:
 static int blank_case(const char *example, const char *theme, int height) {
   struct chat c;
   struct snapshot s;
-  char baseline[32768], actual[32768];
+  char *baseline = frames->baseline, *actual = frames->normalized;
   int failed = 0, width, index;
   const int widths[] = {96, 97, 96, 97, 95, 97, 98, 96, 97};
   const int later[] = {96, 97, 95, 97, 96, 97};
   REQUIRE(start_chat(&c, example, theme, height, 0) == 0);
   REQUIRE(submit(&c, "p[oj", "  Try another prompt.\n") == 0);
   REQUIRE(submit(&c, "oijh", "  The stream is still live.\n") == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(transcript_part(&s, baseline) == 0);
   REQUIRE(row_distance(baseline, "> oijh\n", "  ## A longer answer\n") == 2);
   REQUIRE(row_distance(baseline, "  The stream is still live.\n",
@@ -591,21 +592,21 @@ static int blank_case(const char *example, const char *theme, int height) {
     resize(&c.screen, width, height);
     REQUIRE(wait_frame(&c, NULL, "> \n", 0, 8) == 0);
     pump();
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(transcript_part(&s, actual) == 0);
     REQUIRE(!strcmp(actual, baseline));
   }
   REQUIRE(submit(&c, "café",
                  "  A single line can be italic, bold, or code.\n") == 0);
   resize(&c.screen, 97, height);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(transcript_part(&s, baseline) == 0);
   REQUIRE(strstr(baseline, "> café\n") && strstr(baseline, "  # Notes\n"));
   for (index = 0; index < 6; ++index) {
     resize(&c.screen, later[index], height);
     REQUIRE(wait_frame(&c, NULL, "> \n", 0, 8) == 0);
     pump();
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(transcript_part(&s, actual) == 0);
     REQUIRE(!strcmp(actual, baseline));
   }
@@ -618,7 +619,7 @@ cleanup:
 static int tiny_case(const char *example, int feed_small, int small_columns) {
   struct chat c;
   struct snapshot before, after;
-  char prefix[32768];
+  char *prefix = frames->baseline;
   const char *at;
   size_t length, anchor;
   int failed = 0;
@@ -636,7 +637,7 @@ static int tiny_case(const char *example, int feed_small, int small_columns) {
   }
   REQUIRE(coordinated_resize(&c, 97, 80, 1) == 0);
   settle(.2);
-  before = frame(&c);
+  before = frame(&c, frames->reference[0]);
   at = strstr(before.text, feed_small ? "italic" : "Here is");
   REQUIRE(at != NULL);
   anchor = (size_t)(at - before.text);
@@ -646,7 +647,7 @@ static int tiny_case(const char *example, int feed_small, int small_columns) {
   REQUIRE(resume_producer(&c) == 0);
   c.worker = -1;
   REQUIRE(wait_frame(&c, "Try another prompt.", "> \n", 0, 8) == 0);
-  after = frame(&c);
+  after = frame(&c, frames->observed[0]);
   if (strncmp(after.text, prefix, length))
     fprintf(stderr, "Before continuation:\n%s\n", before.text);
   REQUIRE(!strncmp(after.text, prefix, length));
@@ -663,7 +664,7 @@ cleanup:
 static int streaming_case(const char *example, const char *theme) {
   struct chat c;
   struct snapshot s;
-  char normalized[32768], expected[256];
+  char *normalized = frames->normalized, expected[256];
   int failed = 0, turn, dimension;
   const int dimensions[][2] = {
       {45, 24}, {30, 18}, {80, 28}, {40, 12}, {97, 24}};
@@ -691,7 +692,7 @@ static int streaming_case(const char *example, const char *theme) {
       REQUIRE(wait_frame(&c, NULL, "> draft\n", 0, 8) == 0);
     }
     REQUIRE(wait_frame(&c, endings[turn], "> draft\n", 1, 8) == 0);
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     compact(s.text, normalized);
     compact(sentences[turn], expected);
     REQUIRE(strstr(normalized, expected));
@@ -713,7 +714,7 @@ static int occurrences(const char *text, const char *needle) {
 static int wait_blank_draft(struct chat *c, int rows_below_caret) {
   double deadline = now() + 1;
   do {
-    struct snapshot s = visible_frame(c);
+    struct snapshot s = visible_frame(c, frames->probe);
     long first = (long)v.adjustment_value(v.adjustment(c->screen.terminal));
     if (s.row == first + v.rows(c->screen.terminal) - 1 - rows_below_caret &&
         s.column == 2 && occurrences(s.text, "streaming demo") == 1 &&
@@ -743,17 +744,17 @@ static int multiline_resize_case(const char *example, int approvals,
   REQUIRE(wait_blank_draft(&c, 2) == 0);
   for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
     struct snapshot s;
-    char text[sizeof(s.text)];
+    char *text = frames->normalized;
     REQUIRE(coordinated_resize(&c, sizes[i][0], sizes[i][1], 1) == 0);
     /* A marker on the caret's row proves the editor has repainted. */
     send_input(&c, "z");
     REQUIRE(wait_visible(&c, "\n  z") == 0);
-    s = visible_frame(&c);
+    s = visible_frame(&c, frames->observed[0]);
     if (approvals)
       REQUIRE(occurrences(s.text, "awaiting approval") == 1);
     REQUIRE(occurrences(s.text, "streaming demo") == 1);
     REQUIRE(occurrences(s.text, "\n> \n") == 1);
-    s = transcript(&c.screen);
+    s = transcript(&c.screen, frames->observed[0]);
     compact(s.text, text);
     if (approvals)
       REQUIRE(strstr(text, "/approveon|offsetsit.") != NULL);
@@ -773,7 +774,7 @@ cleanup:
 static int width_case(const char *example, const char *theme) {
   struct chat c;
   struct snapshot s;
-  char normalized[32768], expected[256], message[64], typing[64];
+  char *normalized = frames->normalized, expected[256], message[64], typing[64];
   const char *documents[][4] = {
       {"# A short answer",
        "Here is italic context, bold emphasis, and code in one paragraph.",
@@ -833,7 +834,7 @@ static int width_case(const char *example, const char *theme) {
       send_input(&c, "\025");
       REQUIRE(wait_frame(&c, NULL, "> \n", 0, 5) == 0);
     }
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     compact(s.text, normalized);
     for (prior = 0; prior <= turn; ++prior)
       for (row = 0; row < 4; ++row) {
@@ -863,7 +864,7 @@ static int width_case(const char *example, const char *theme) {
   for (stage = 0; stage < 5; ++stage) {
     REQUIRE(window_resize(&c, prompt_widths[stage], 24) == 0);
     settle(.15);
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(occurrences(s.text, "streaming demo") == 1);
     position = strstr(s.text, "> aaa");
     REQUIRE(position);
@@ -901,18 +902,18 @@ static int line_keys_case(const char *example, const char *theme, int busy) {
 
   send_input(&c, "alpha\n\nomega");
   REQUIRE(wait_visible(&c, "  omega") == 0);
-  s = visible_frame(&c);
+  s = visible_frame(&c, frames->observed[0]);
   REQUIRE(row_distance(s.text, "> alpha", "  omega") == 2);
   send_input(&c, "\033[A\025");
   REQUIRE(wait_visible(&c, "> alpha\n  omega") == 0);
-  s = visible_frame(&c);
+  s = visible_frame(&c, frames->observed[0]);
   REQUIRE(s.column == 7);
   send_input(&c, "\025\033[B\005\025\025");
   REQUIRE(wait_frame(&c, NULL, "> \n", 0, 2) == 0);
 
   send_input(&c, "alpha beta\nomega\001\027");
   REQUIRE(wait_frame(&c, NULL, "> alpha betaomega\n", 0, 2) == 0);
-  s = visible_frame(&c);
+  s = visible_frame(&c, frames->observed[0]);
   REQUIRE(s.column == 12);
   send_input(&c, "\027");
   REQUIRE(wait_frame(&c, NULL, "> alpha omega\n", 0, 2) == 0);
@@ -975,7 +976,7 @@ static int reconnect_case(const char *example) {
   REQUIRE(wait_frame(&c, NULL, "  second tail\n", 0, 2) == 0);
   deadline = now() + 2;
   do {
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     if (s.column == 9)
       break;
     pump_once();
@@ -990,14 +991,14 @@ static int reconnect_case(const char *example) {
       REQUIRE(wait_frame(&c, "P 1 pending", "  second tail\n", 0, 2) == 0);
       deadline = now() + 2;
       do {
-        s = frame(&c);
+        s = frame(&c, frames->observed[0]);
         if (s.column == 9)
           break;
         pump_once();
       } while (now() < deadline);
       REQUIRE(s.column == 9);
     }
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     column = s.column;
     row = s.row - (long)v.adjustment_value(v.adjustment(c.screen.terminal));
     if (!cycle) {
@@ -1008,7 +1009,7 @@ static int reconnect_case(const char *example) {
     } else
       stop_remote_owner();
     REQUIRE(wait_frame(&c, "Disconnected;", "  second tail\n", 1, 2) == 0);
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(s.column == column &&
             s.row - (long)v.adjustment_value(v.adjustment(c.screen.terminal)) ==
                 row);
@@ -1020,7 +1021,7 @@ static int reconnect_case(const char *example) {
     {
       deadline = now() + 2;
       do {
-        s = frame(&c);
+        s = frame(&c, frames->observed[0]);
         if (!strstr(s.text, "Disconnected") &&
             !strstr(s.text, "Reconnecting") &&
             !strstr(s.text, "Q 1. queued-before-restart"))
@@ -1030,7 +1031,7 @@ static int reconnect_case(const char *example) {
       } while (now() < deadline);
     }
     REQUIRE(wait_frame(&c, NULL, "  second tail\n", 1, 2) == 0);
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     REQUIRE(!strstr(s.text, "Disconnected") && !strstr(s.text, "Reconnecting"));
     REQUIRE(!strstr(s.text, "Q 1. queued-before-restart"));
     REQUIRE(strstr(s.text, "1 unknown"));
@@ -1071,7 +1072,7 @@ static int offline_case(const char *example) {
   REQUIRE(start_remote_owner_at(remote_owner_port) == 0);
   deadline = now() + 2;
   do {
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     if (!strstr(s.text, "Disconnected") && !strstr(s.text, "Reconnecting") &&
         !strstr(s.text, "P "))
       break;
@@ -1081,7 +1082,7 @@ static int offline_case(const char *example) {
   REQUIRE(!strcmp(last_row(s.text), "> offline draft\n"));
   send_input(&c, "\r");
   REQUIRE(wait_frame(&c, "Try another prompt.", "> \n", 1, 3) == 0);
-  s = transcript(&c.screen);
+  s = transcript(&c.screen, frames->observed[0]);
   {
     const char *at = strstr(s.text, "> offline draft\n");
     REQUIRE(at && !strstr(at + 1, "> offline draft\n"));
@@ -1105,7 +1106,7 @@ static int stalled_case(const char *example) {
   REQUIRE(start_chat(&c, example, "plain", 24, 1) == 0);
   deadline = now() + 4;
   do {
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     if (!strstr(s.text, "P ") && !strstr(s.text, "Reconnecting") &&
         !strstr(s.text, "Disconnected"))
       break;
@@ -1162,7 +1163,7 @@ static int completion_case(const char *example, const char *theme) {
   send_input(&c, "el");
   REQUIRE(wait_frame(&c, NULL, "> hello world\n", 0, 2) == 0);
   REQUIRE(wait_column(&c, 5) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(s.column == 5 && !strstr(s.text, "T hello"));
   send_input(&c, "\t");
   REQUIRE(wait_frame(&c, NULL, "> hello world\n", 0, 2) == 0);
@@ -1170,7 +1171,7 @@ static int completion_case(const char *example, const char *theme) {
   REQUIRE(wait_frame(&c, NULL, "> hello there\n", 0, 2) == 0);
   send_input(&c, "\t\nsay ver");
   REQUIRE(wait_frame(&c, NULL, "  say verification\n", 0, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(s.column == 9);
   send_input(&c, "\t");
   REQUIRE(wait_frame(&c, NULL, "  say verification\n", 0, 2) == 0);
@@ -1200,7 +1201,7 @@ static int completion_case(const char *example, const char *theme) {
   REQUIRE(pause_producer(&c) == 0 && c.worker > 0);
   send_input(&c, "ordinary-one\rordinary-two\rver");
   REQUIRE(wait_frame(&c, NULL, "> verification\n", -1, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(s.column == 5 && !strstr(s.text, "T verification"));
   REQUIRE(strstr(s.text, "\nQ "));
   REQUIRE(row_distance(s.text, "ordinary-two", "\nA ") >= 0);
@@ -1212,14 +1213,14 @@ static int completion_case(const char *example, const char *theme) {
   send_input(&c, "\t");
   REQUIRE(wait_frame(&c, "ordinary-two", "> verification\n", -1, 2) == 0);
   REQUIRE(wait_column(&c, 14) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(!strstr(s.text, "T verification"));
   REQUIRE(strstr(s.text, "\nA ") &&
           (strstr(s.text, "Reasoning...") || strstr(s.text, "Thinking...")) &&
           s.column == 14);
   send_input(&c, "\033n/app");
   REQUIRE(wait_frame(&c, NULL, "> /approve\n", -1, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(s.column == 6);
   send_input(&c, "\t\006");
   REQUIRE(wait_frame(&c, NULL, "> /approve on\n", -1, 2) == 0);
@@ -1229,17 +1230,17 @@ static int completion_case(const char *example, const char *theme) {
   send_input(&c, "\177");
   REQUIRE(wait_frame(&c, NULL, "> /approve off\n", -1, 2) == 0);
   REQUIRE(wait_column(&c, 13) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(s.column == 13);
   REQUIRE(coordinated_resize(&c, 97, 24, 1) == 0);
   REQUIRE(wait_frame(&c, NULL, "> /approve off\n", -1, 2) == 0);
   send_input(&c, "\t\037");
   REQUIRE(wait_frame(&c, NULL, "> /approve off\n", -1, 2) == 0);
-  s = frame(&c);
+  s = frame(&c, frames->observed[0]);
   REQUIRE(s.column == 13);
 cleanup:
   if (failed) {
-    s = frame(&c);
+    s = frame(&c, frames->observed[0]);
     fprintf(stderr, "Completion terminal frame:\n%s\n", s.text);
   }
   close_chat(&c);
@@ -1259,7 +1260,7 @@ static int dialog_case(const char *example) {
   REQUIRE(wait_frame(&c, "2 pending", "> unsent draft\n", 0, 3) == 0);
   send_input(&c, "\033a");
   REQUIRE(wait_visible(&c, "? [ Approve send ]") == 0);
-  s = visible_frame(&c);
+  s = visible_frame(&c, frames->observed[0]);
   REQUIRE(strstr(s.text, "Alt+A next · h/l move · x choose · Esc chat"));
   REQUIRE(strstr(s.text, "Attachment: agenda.pdf"));
   REQUIRE(!strstr(s.text, "ctx 36%"));
@@ -1278,17 +1279,17 @@ static int dialog_case(const char *example) {
   send_input(&c, "n");
   REQUIRE(wait_frame(&c, NULL, "? trunk\n", 0, 3) == 0);
   if (wait_visible(&c, "Try another prompt") != 0) {
-    s = transcript(&c.screen);
+    s = transcript(&c.screen, frames->observed[0]);
     REQUIRE(strstr(s.text, "Try another prompt"));
   }
   send_input(&c, "\r");
   REQUIRE(wait_frame(&c, NULL, "> unsent draft\n", 0, 3) == 0);
-  s = transcript(&c.screen);
+  s = transcript(&c.screen, frames->observed[0]);
   REQUIRE(!strstr(s.text, "Nordhamn"));
   REQUIRE(!strstr(s.text, "Attachment: agenda.pdf"));
 cleanup:
   if (failed) {
-    s = visible_frame(&c);
+    s = visible_frame(&c, frames->observed[0]);
     fprintf(stderr, "Review dialog terminal frame:\n%s\n", s.text);
   }
   close_chat(&c);
