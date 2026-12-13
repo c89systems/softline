@@ -1,7 +1,11 @@
-set(_softline_toolchain_resolver
-  "${CMAKE_CURRENT_LIST_DIR}/../../scripts/cpkt-toolchains.sh")
+include("${CMAKE_CURRENT_LIST_DIR}/lifecycle.cmake")
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CPKT_OSXCROSS_HOST)
+list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
+if(NOT "${CPKT_OSXCROSS_HOST}" STREQUAL "")
+  set(ENV{CPKT_OSXCROSS_HOST} "${CPKT_OSXCROSS_HOST}")
+endif()
 execute_process(
-  COMMAND "${_softline_toolchain_resolver}" discover arm64-apple-darwin
+  COMMAND "${_softline_resolver}" discover arm64-apple-darwin
   RESULT_VARIABLE _softline_osxcross_result
   OUTPUT_VARIABLE _softline_osxcross_description
   ERROR_VARIABLE _softline_osxcross_error)

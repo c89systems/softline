@@ -1,7 +1,7 @@
 # Resolve the complete, pinned Bootlin collection before project().  Explicit
 # Linux targets fail closed; omitted targets resolve to the native supported
 # Bootlin target. Project-owned Linux targets never fall back to host tools.
-set(_softline_resolver "${CMAKE_CURRENT_LIST_DIR}/../../scripts/cpkt-toolchains.sh")
+include("${CMAKE_CURRENT_LIST_DIR}/lifecycle.cmake")
 
 if(NOT DEFINED SL_TARGET_ID OR SL_TARGET_ID STREQUAL "")
   execute_process(
@@ -59,8 +59,8 @@ foreach(_softline_key cc cxx ld ar ranlib strip nm objcopy objdump addr2line
 endforeach()
 
 set(CMAKE_SYSTEM_NAME Linux)
-set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES SL_TARGET_ID CACHE STRING
-    "Variables propagated to lifecycle compiler checks" FORCE)
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES SL_TARGET_ID)
+list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
 if(SL_TARGET_ID MATCHES "^x86_64-")
   set(CMAKE_SYSTEM_PROCESSOR x86_64)
 elseif(SL_TARGET_ID MATCHES "^aarch64-")

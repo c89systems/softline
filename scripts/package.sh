@@ -33,6 +33,8 @@ done
 SOFTLINE_GENERATED_PATH="$package_state" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
 mkdir -p "$package_state"
 if [[ "$darwin_selected" == 1 ]]; then
+  source "$ROOT_DIR/scripts/darwin-toolchain.sh"
+  softline_darwin_defaults "$ROOT_DIR/build/arm64-apple-darwin-release"
   if [[ "$REQUIRE_DARWIN" = 0 && ! -v OSXCROSS_SDKROOT ]]; then
     description=$("$resolver" discover arm64-apple-darwin)
     # A reported root is usable once host MIG is provisioned.
@@ -48,7 +50,7 @@ if [[ "$darwin_selected" == 1 ]]; then
   if [[ -z "$SKIPPED_TARGETS" &&
         ( ${BASH_SOURCE[0]} == "$0" || ${1:-} != darwin-preflight-passed ) ]]; then
     "$resolver" ensure arm64-apple-darwin >/dev/null
-    "$resolver" smoke arm64-apple-darwin "$package_state"
+    "$resolver" smoke arm64-apple-darwin "$package_state" "${MACOSX_DEPLOYMENT_TARGET:-}"
   fi
 elif [[ "$REQUIRE_DARWIN" = 1 ]]; then
   echo "ERROR: Darwin artifact is required for make release" >&2
@@ -85,7 +87,8 @@ for target in "${targets[@]}"; do
       exit 1
     fi
   fi
-  "$ROOT_DIR/scripts/package-sdk.sh" "$build_dir" "$target" "$DIST_DIR"
+  # The matrix has already run the Darwin smoke check.
+  (source "$ROOT_DIR/scripts/package-sdk.sh" "$build_dir" "$target" "$DIST_DIR")
   BUILT_TARGETS="${BUILT_TARGETS} ${target}"
   printf '%s\n' "${target}" >> "$package_state/targets"
 done

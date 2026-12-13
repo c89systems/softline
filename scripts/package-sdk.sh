@@ -24,6 +24,13 @@ SOFTLINE_GENERATED_PATH="$archive" source "${BASH_SOURCE[0]%/*}/require-workspac
 stage="$ROOT_DIR/build/package-stage"
 payload="$stage/softline-$version-$target"
 SOFTLINE_GENERATED_PATH="$payload" source "${BASH_SOURCE[0]%/*}/require-workspace.sh" || exit $?
+if [[ $target == arm64-apple-darwin ]]; then
+  source "$ROOT_DIR/scripts/darwin-toolchain.sh"
+  softline_darwin_tools "$build" stage
+  if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    "$ROOT_DIR/scripts/cpkt-toolchains.sh" smoke "$target" "$build" "${MACOSX_DEPLOYMENT_TARGET:-}"
+  fi
+fi
 mkdir -p "$stage" "$dist"
 temporary=$(mktemp "$stage/sdk.XXXXXX")
 trap 'rm -rf -- "$payload"; rm -f -- "$temporary"' EXIT

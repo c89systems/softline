@@ -7,7 +7,8 @@
       "generator": "Ninja",
       "binaryDir": "build/${presetName}",
       "cacheVariables": {
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CPKT_LIFECYCLE_SCRIPTS_DIR": "${sourceDir}/scripts"
       }
     },
     {

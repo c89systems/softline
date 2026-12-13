@@ -49,7 +49,7 @@ function(softline_reject_stale_linux_toolchain_cache)
   endif()
 
   set(_softline_expected_target "${SL_TARGET_ID}")
-  set(_softline_resolver "${CMAKE_SOURCE_DIR}/scripts/cpkt-toolchains.sh")
+  include(cmake/toolchains/lifecycle.cmake)
   if(NOT _softline_expected_target)
     execute_process(
       COMMAND "${CMAKE_SOURCE_DIR}/scripts/native-linux-target.sh"

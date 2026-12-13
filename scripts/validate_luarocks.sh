@@ -79,6 +79,8 @@ scan_release_paths "$(basename "${LUA_ARCHIVE}")" "${TMP_DIR}/softline-lua-${VER
   cmp "${LUA_ARCHIVE}" "srcrock/softline-lua-${VERSION}.tar.gz"
 )
 
+# The nested tarball was compared byte for byte with this archive above.
+cmake "-DDOC_ROOT=$TMP_DIR/softline-lua-$VERSION" -P "$ROOT_DIR/cmake/softline_verify_docs.cmake"
 native=$("${ROOT_DIR}/scripts/native-linux-target.sh")
 sdk_name="softline-${VERSION}-${native}"
 sdk_archive="${DIST_DIR}/${sdk_name}.tar.gz"

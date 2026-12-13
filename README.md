@@ -448,7 +448,11 @@ Set `OSXCROSS_ROOT` to select the installation, `CPKT_OSXCROSS_HOST` to select
 a specific prefix, or `OSXCROSS_SDKROOT` to select an SDK by absolute path.
 An unusable explicit SDK selection stops packaging. When Darwin is selected,
 standalone packaging compiles, links, and inspects a Mach-O smoke executable
-before staging.
+before staging. A nonempty CMake cache setting for `CPKT_OSXCROSS_HOST`
+takes precedence over the environment. Staging checks the selected compiler,
+linker and SDK against the configured build. Archive verification uses that
+build's osxcross installation, wrapper and SDK when the Release build exists.
+Without it, verification uses normal lifecycle discovery.
 
 Linux clipboard protocol tests run without an X server. They check request and
 reply sequence wraparound, I/O failures, final property deletion for direct and

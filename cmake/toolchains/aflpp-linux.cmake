@@ -1,6 +1,6 @@
 set(SL_TARGET_ID x86_64-linux-gnu CACHE STRING "" FORCE)
 include("${CMAKE_CURRENT_LIST_DIR}/bootlin-linux.cmake")
-execute_process(COMMAND "${CMAKE_CURRENT_LIST_DIR}/../../scripts/cpkt-aflpp.sh" discover
+execute_process(COMMAND "${CPKT_LIFECYCLE_SCRIPTS_DIR}/cpkt-aflpp.sh" discover
   RESULT_VARIABLE _softline_afl_result OUTPUT_VARIABLE _softline_afl ERROR_VARIABLE _softline_afl_error)
 if(NOT _softline_afl_result EQUAL 0)
   message(FATAL_ERROR "Unable to provision pinned AFL++: ${_softline_afl_error}")

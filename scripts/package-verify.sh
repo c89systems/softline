@@ -84,35 +84,20 @@ target_from_basename() {
 load_tools() {
   target="$1"
   build_dir="${ROOT_DIR}/build/${target}-release"
-  tool_env=""
-  TARGET_ID=""
-  TARGET_OS=""
-  CC=""
-  LD=""
-  LINKER=""
-  READELF=""
-  NM=""
-  OTOOL=""
-  INSTALL_NAME_TOOL=""
-  STRIP=""
-  if tool_env="$("${ROOT_DIR}/scripts/cpkt-toolchains.sh" env "${target}" 2>/dev/null)"; then
-    eval "${tool_env}"
-    TARGET_ID="${target}"
-    case "${target}" in
-      *-apple-darwin) TARGET_OS="darwin" ;;
-      *-linux-*) TARGET_OS="linux" ;;
-      *) TARGET_OS="unknown" ;;
-    esac
-    LINKER="${LD:-${CPKT_TOOLCHAIN_LD:-}}"
-    READELF="${CPKT_TOOLCHAIN_READELF:-}"
-    OTOOL="${CPKT_TOOLCHAIN_OTOOL:-}"
-    INSTALL_NAME_TOOL="${CPKT_TOOLCHAIN_INSTALL_NAME_TOOL:-}"
-    STRIP="${CPKT_TOOLCHAIN_STRIP:-}"
-    NM="${CPKT_TOOLCHAIN_NM:-${NM:-}}"
-    return
+  if [[ $target == arm64-apple-darwin ]]; then
+    source "$ROOT_DIR/scripts/darwin-toolchain.sh"
+    softline_darwin_tools "$build_dir" verify
+    TARGET_OS=darwin
+    OTOOL=$CPKT_TOOLCHAIN_OTOOL
+    READELF=
+  else
+    tool_env=$("$ROOT_DIR/scripts/cpkt-toolchains.sh" env "$target")
+    eval "$tool_env"
+    TARGET_OS=linux
+    READELF=$CPKT_TOOLCHAIN_READELF
   fi
-  tools="$("${ROOT_DIR}/scripts/discover_target_tools.sh" "${build_dir}" "${target}")"
-  eval "${tools}"
+  LINKER=$CPKT_TOOLCHAIN_LD
+  NM=$CPKT_TOOLCHAIN_NM
 }
 
 fail_local_path() {
@@ -328,9 +313,23 @@ EOF
   fi
 
   if [ "${target}" = arm64-apple-darwin ]; then
+    # --static expands private dependencies but Darwin still prefers dylibs.
+    local index archive_selected=0 dependencies
+    for index in "${!static_args[@]}"; do
+      if [[ ${static_args[index]} == -lsoftline ]]; then
+        static_args[index]="$pkg_lib_dir/libsoftline.a"
+        archive_selected=1
+      fi
+    done
+    ((archive_selected)) || { echo "ERROR: pkg-config omitted -lsoftline" >&2; exit 1; }
     PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" --ld-path="${LINKER}" \
       -isysroot "${CPKT_TOOLCHAIN_SYSROOT}" -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
       "${consumer_dir}/main.c" "${static_args[@]}" -o "${consumer_dir}/static-consumer"
+    dependencies=$("$OTOOL" -L "$consumer_dir/static-consumer")
+    if grep -Eq '^[[:space:]]+.*libsoftline(\.[0-9]+)*\.dylib' <<< "$dependencies"; then
+      echo "ERROR: Darwin static consumer linked libsoftline dynamically" >&2
+      exit 1
+    fi
   else
     "${CC}" -Wl,--fatal-warnings -static -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
       "${consumer_dir}/main.c" "${static_args[@]}" -o "${consumer_dir}/static-consumer"
@@ -412,6 +411,7 @@ while IFS= read -r filename; do
   cmake "-DSDK_ROOT=$pkg_root" "-DSDK_VERSION=$VERSION" "-DSDK_ABI=$SOFTLINE_ABI_VERSION" \
     "-DSDK_TARGET=$target" -P "$ROOT_DIR/cmake/softline_verify_sdk.cmake"
 
+  cmake "-DDOC_ROOT=$pkg_root/share/doc/softline" -P "$ROOT_DIR/cmake/softline_verify_docs.cmake"
   if [ ! -d "${pkg_root}/include" ]; then
     echo "ERROR: ${basename} missing include/"
     exit 1

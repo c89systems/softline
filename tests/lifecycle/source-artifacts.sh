@@ -11,7 +11,7 @@ files=(LICENSE README.md softline.rockspec.in lua/README.md lua/softline_lua.c
   lua/softline_image_source_lua.h
   lua/softline_queue_backend_lua.h
   lua/softline_terminal_lua.h
-  cmake/softline_workspace.cmake scripts/require-workspace.sh
+  cmake/softline_workspace.cmake cmake/softline_verify_docs.cmake scripts/require-workspace.sh
   scripts/package-source.sh scripts/extract-release-source.sh scripts/release_lua_artifacts.sh scripts/stage_lua_rock_sources.sh
   scripts/build_lua_rock.sh scripts/require-host-bash.sh scripts/release_version.sh
   scripts/render_release_rockspec.sh scripts/render_lua_rockspec.sh
