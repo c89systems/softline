@@ -112,9 +112,10 @@ saved revision on the synchronized subscription. After failed synchronization,
 that wait uses one continuation per visible item, separate from ordinary request
 capacity. The saved edit still contributes to `pending_count`. A late matching
 revision can be approved when a mutation slot is free. If an ordered update
-removes the item or lifts its hold, Softline drops the deferred approval and
-its pending count immediately, even when the update omits the save request ID
-or skips the saved revision. A later hold requires a new decision.
+removes the item or lifts its hold, Softline immediately retires the pending
+approval for the acknowledged save, even before it moves to deferred storage.
+This applies when the update omits the save request ID or skips the saved
+revision. A new hold requires a new decision, even within the same watch callback.
 
 Ordinary deltas do not cancel an outstanding snapshot request.
 If the connection drops after the save is acknowledged and before the approval
@@ -353,6 +354,8 @@ The `run-chat-without-delay` variants also work in remote mode: the frontend
 requests zero producer delay when it attaches to the owner.
 
 `softline_queue_backend` tests deferred outcomes and native PTY keys.
+`softline_queue_backend_review` exercises revision changes and dismissal
+during terminal input.
 `softline_queue_tcp` starts the actual owner and fd adapter, proving admission
 deduplication, hold handoff, approval FIFO and frontend teardown/reconstruction.
 The released chat policy, shell and approval interactions also run against the

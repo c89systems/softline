@@ -259,7 +259,9 @@ Enter neither answers nor submits the draft. Escape restores the draft.
 
 An approval or rejection applies to the displayed revision.
 If the entry changes while a decision key is being read, Softline redraws the
-review and waits for another decision.
+review and waits for another decision. If the item is removed or released
+during a read, Softline discards the in-flight key or bracketed paste. The
+next input goes to the restored draft at its preserved cursor.
 
 An inline question stays visible when typing resumes. The input keeps its
 contents, cursor and keyboard focus. Sending or clearing a draft permits

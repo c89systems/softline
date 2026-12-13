@@ -196,6 +196,11 @@ static int retain_request(backend_pending_t *pending) {
   return 0;
 }
 
+static int awaiting_approval(const backend_pending_t *pending) {
+  return pending->want_approve && !pending->pending &&
+         pending->status == SL_QUEUE_ACCEPTED;
+}
+
 static void request_remove(sl_backend_t *backend, size_t index) {
   request_free(backend->pending + index);
   --backend->pending_count;
@@ -592,8 +597,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
          (changed_item && !strcmp(changed_item, pending->value.item_id))))
       pending->seen = 1;
     /* A later update can replace this revision before the next editor pump. */
-    else if (change->kind == SL_QUEUE_UPSERT && pending->want_approve &&
-             !pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
+    else if (change->kind == SL_QUEUE_UPSERT && awaiting_approval(pending) &&
              !strcmp(changed_item, pending->result_id) &&
              !strcmp(change->entries[0].revision, pending->result_revision))
       pending->seen = 1;
@@ -627,14 +631,14 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     backend->needs_sync = 0;
     backend->sync_pending = 0;
   }
-  /* A deferred approval belongs to a continuous hold. Retire it here even
-   * if another update re-holds the item before the editor pumps again. */
+  /* A saved edit can only approve its original hold. A release and a new
+   * hold may both arrive before the pump defers the accepted save. */
   if (change->kind == SL_QUEUE_SNAPSHOT || change->kind == SL_QUEUE_REMOVE ||
       (change->kind == SL_QUEUE_UPSERT && !entries[change->index].value.held)) {
     for (index = 0; index < backend->pending_count; ++index) {
       const backend_pending_t *pending = backend->pending + index;
       const backend_entry_t *item;
-      if (!pending->deferred_approval)
+      if (!awaiting_approval(pending))
         continue;
       item = find(backend, pending->result_id);
       if (!item || !item->value.held)
@@ -680,9 +684,7 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
         continue;
       }
       /* The save already succeeded. Reconcile only the remaining approval. */
-      pending->await_reconnect_snapshot =
-          !pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
-          pending->want_approve;
+      pending->await_reconnect_snapshot = awaiting_approval(pending);
       if (pending->await_reconnect_snapshot)
         continue;
       if (pending->pending || pending->status == SL_QUEUE_ACCEPTED) {
@@ -1192,8 +1194,7 @@ int sl_backend_pump(sl_t *self) {
     backend_pending_t *pending = backend->pending + index;
     backend_entry_t *entry;
     int queue_index;
-    if (!pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
-        pending->want_approve) {
+    if (awaiting_approval(pending)) {
       sl_prompt_id_t approve = 0;
       entry = find(backend, pending->result_id);
       if (!entry || strcmp(entry->value.revision, pending->result_revision) ||

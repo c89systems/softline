@@ -8550,6 +8550,17 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       sl_form_apply_pending_focus(self);
     }
     review_key = key != SL_KEY_NONE;
+    /* A watch may dismiss the modal while reading its key. Discard the
+     * complete input in that case, including any remaining paste bytes. */
+    if (was_reviewing && !sl_queue_reviewing(impl) && !impl->form_paste &&
+        key != SL_KEY_NONE) {
+      if (key == SL_KEY_PASTE_BEGIN)
+        impl->form_paste = 1;
+      else if (key >= 128 && key < 256)
+        (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
+      key = SL_KEY_NONE;
+      errno = 0;
+    }
     /* A deferred Alt-A can establish focus only during replay. An answer
      * typed before that focus had no reviewed target. Keep ordinary draft
      * shortcuts available when no approval is focused. */

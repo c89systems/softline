@@ -28,7 +28,8 @@ enum approval_outcome {
   APPROVAL_REJECTED,
   APPROVAL_REPLACED,
   APPROVAL_SUPERSEDED,
-  APPROVAL_LIFTED
+  APPROVAL_LIFTED,
+  APPROVAL_REHELD
 };
 
 enum sync_outcome {
@@ -46,6 +47,8 @@ struct bridge {
   int reject_sync;
   int wake_requests;
   int state_before_save;
+  const char *dismiss_keys;
+  int remove_review;
   enum approval_outcome approval_outcome;
   enum sync_outcome save_sync;
   sl_queue_request_id_t save_request;
@@ -1017,23 +1020,37 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
   case 'u': {
     sl_queue_entry_t entry = {0};
     sl_queue_change_t change = {0};
+    const char *keys = bridge->dismiss_keys ? bridge->dismiss_keys : "x";
     CHECK(strstr(frame, "Original plan"));
-    CHECK(write(bridge->master, "x", 1) == 1);
+    CHECK(write(bridge->master, keys, strlen(keys)) == (ssize_t)strlen(keys));
     entry.id = "remote/review";
     entry.revision = "v2";
     entry.text = "Replacement plan";
-    entry.held = 1;
+    entry.held = !bridge->dismiss_keys;
     change.kind = SL_QUEUE_UPSERT;
     change.previous_revision = "q1";
     change.revision = "q2";
     change.entries = &entry;
     change.count = change.total_count = 1;
+    if (bridge->remove_review) {
+      change.kind = SL_QUEUE_REMOVE;
+      change.item_id = entry.id;
+      change.entries = NULL;
+      change.count = change.total_count = 0;
+    }
     CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
     CHECK(write(bridge->signal[1], "n", 1) == 1);
     return SL_OK;
   }
   case 'n':
     CHECK(bridge->calls == 0);
+    if (bridge->dismiss_keys) {
+      CHECK(!strcmp(sl_buffer(sl), "unsent draft") && sl_cursor(sl) == 3);
+      /* Only fresh input after the dialog closes belongs to the draft. */
+      CHECK(write(bridge->master, "!", 1) == 1);
+      bridge->stage = 3;
+      return SL_OK;
+    }
     CHECK(strstr(frame, "Replacement plan"));
     CHECK(write(bridge->master, "x", 1) == 1);
     return SL_OK;
@@ -1052,6 +1069,16 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
 
 static void idle_review_revision(sl_t *sl, void *context) {
   struct bridge *bridge = context;
+  if (bridge->stage == 3) {
+    if (strcmp(sl_buffer(sl), "uns!ent draft") || sl_cursor(sl) != 4 ||
+        sl_set_buffer(sl, "") != SL_OK ||
+        write(bridge->master, "\004", 1) != 1) {
+      bridge->failed = 1;
+      (void)sl_suspend(sl);
+    }
+    bridge->stage = 4;
+    return;
+  }
   if (bridge->stage != 1)
     return;
   bridge->stage = 2;
@@ -1061,7 +1088,7 @@ static void idle_review_revision(sl_t *sl, void *context) {
   }
 }
 
-static int review_revision(void) {
+static int review_change(const char *keys, int remove) {
   struct bridge bridge = {0};
   struct winsize size = {24, 80, 0, 0};
   sl_queue_entry_t entry = {0};
@@ -1072,6 +1099,8 @@ static int review_revision(void) {
   CHECK(fcntl(bridge.master, F_SETFL, O_NONBLOCK) == 0 &&
         pipe(bridge.signal) == 0);
   bridge.wake_requests = 1;
+  bridge.dismiss_keys = keys;
+  bridge.remove_review = remove;
   CHECK(create(&bridge, slave, slave, 1));
   CHECK(sl_set_prompt_queue_profile(
             bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
@@ -1088,12 +1117,27 @@ static int review_revision(void) {
   CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
   CHECK(!bridge.failed &&
         sl_last_readline_status(bridge.sl) == SL_READLINE_EOF &&
-        bridge.calls == 1);
+        bridge.calls == (keys ? 0 : 1) && (!keys || bridge.stage == 4));
   sl_destroy(bridge.sl);
   close(bridge.master);
   close(slave);
   close(bridge.signal[0]);
   close(bridge.signal[1]);
+  return 0;
+}
+
+static int review_revision(void) {
+  int remove;
+  CHECK(!review_change(NULL, 0));
+  for (remove = 0; remove <= 1; ++remove) {
+    CHECK(!review_change("\r", remove));
+    CHECK(!review_change("\033\r", remove));
+    CHECK(!review_change("x", remove));
+    CHECK(!review_change("\033n", remove));
+    CHECK(!review_change("z", remove));
+    CHECK(!review_change("\xc3\xa9", remove));
+    CHECK(!review_change("\033[200~hidden\033[201~", remove));
+  }
   return 0;
 }
 
@@ -1104,7 +1148,8 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   sl_queue_change_t change = {0};
   sl_queue_result_t result = {0};
   int replaced = bridge->approval_outcome == APPROVAL_REPLACED;
-  int lifted = bridge->approval_outcome == APPROVAL_LIFTED;
+  int reheld = bridge->approval_outcome == APPROVAL_REHELD;
+  int lifted = bridge->approval_outcome == APPROVAL_LIFTED || reheld;
   int superseded = bridge->approval_outcome == APPROVAL_SUPERSEDED || lifted;
   int rejected = bridge->approval_outcome == APPROVAL_REJECTED || replaced;
   int reconnect = bridge->save_sync == SYNC_RECONNECT;
@@ -1254,8 +1299,12 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     if (!save_delta && bridge->save_sync == SYNC_REJECTED) {
       result.status = SL_QUEUE_REJECTED;
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-      CHECK(write(bridge->signal[1], "d", 1) == 1);
-      return SL_OK;
+      if (!reheld) {
+        CHECK(write(bridge->signal[1], "d", 1) == 1);
+        return SL_OK;
+      }
+      /* Batch the rejection, release and new hold in one watch callback. */
+      save_delta = 1;
     }
     entry.revision = "v3";
     entry.text = "original!";
@@ -1278,6 +1327,14 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     } else {
       /* Recover a dropped item update with a fresh snapshot. */
       CHECK(snapshot(sl, "q3", &entry, 1) == SL_OK);
+    }
+    if (reheld) {
+      entry.id = "remote/edit";
+      entry.held = 1;
+      entry.revision = "v5";
+      change.previous_revision = saved_queue_revision;
+      change.revision = advanced_queue_revision;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
     }
     if (lifted) {
       CHECK(write(bridge->signal[1], "o", 1) == 1);
@@ -1392,7 +1449,8 @@ static int recover_saved_edit(int state_before_save,
   sl_prompt_source_t source;
   sl_watch_id_t watch;
   int slave;
-  int superseded = outcome == APPROVAL_SUPERSEDED || outcome == APPROVAL_LIFTED;
+  int superseded = outcome == APPROVAL_SUPERSEDED ||
+                   outcome == APPROVAL_LIFTED || outcome == APPROVAL_REHELD;
   int check_capacity = outcome == APPROVAL_ACCEPTED &&
                        (sync == SYNC_REFUSED || sync == SYNC_REJECTED);
   CHECK(openpty(&bridge.master, &slave, NULL, NULL, &size) == 0);
@@ -1425,7 +1483,8 @@ static int recover_saved_edit(int state_before_save,
                                                         : 5));
   CHECK(sl_prompt_queue_info(bridge.sl, 0, &info) == SL_OK &&
         info.held ==
-            (outcome == APPROVAL_REPLACED || outcome == APPROVAL_SUPERSEDED));
+            (outcome == APPROVAL_REPLACED || outcome == APPROVAL_SUPERSEDED ||
+             outcome == APPROVAL_REHELD));
   if (outcome == APPROVAL_SUPERSEDED) {
     CHECK(sl_queue_backend_entry(bridge.sl, 0, &entry) == SL_OK);
     CHECK(!strcmp(entry.revision, "v4") &&
@@ -2380,13 +2439,15 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_REPLACED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REFUSED) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REJECTED) ||
+         recover_saved_edit(0, APPROVAL_REHELD, SYNC_REJECTED) ||
+         recover_saved_edit(0, APPROVAL_REHELD, SYNC_REFUSED) ||
          recover_saved_edit(0, APPROVAL_LIFTED, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_LIFTED, SYNC_REFUSED) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_GAP) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT) ||
-         review_revision() || deferred_review_keys("\033y\033[200~p", 0) ||
+         deferred_review_keys("\033y\033[200~p", 0) ||
          deferred_review_keys("\033a\033[200~p", 0) ||
          deferred_review_keys("\033a\r", 1) ||
          deferred_review_keys("\033a\033[200~x\033[201~", 1) ||
