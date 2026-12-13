@@ -1019,6 +1019,10 @@ int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
   if (*len)
     memcpy(bytes, b->keys[b->key_head].bytes, *len);
   --b->key_count;
+  /* Once replay catches up, the editor owns any unfinished paste and
+   * consumes its terminator directly from the terminal. */
+  if (!b->key_count)
+    b->reading_paste = 0;
   b->key_head = b->key_count ? (b->key_head + 1) % b->key_capacity : 0;
   return 1;
 }

@@ -809,7 +809,8 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
   static const sl_form_request_t form = {
       "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
   struct bridge *bridge = &review->bridge;
-  int focus_form = !strcmp(review->keys, "\033a");
+  int split_paste = strstr(review->keys, "\033[200~") != NULL;
+  int focus_form = split_paste || !strcmp(review->keys, "\033a");
   int paired = strlen(review->keys) == 4;
   const char *answer = review->keys + (paired ? 2 : 0);
   switch (bridge->stage++) {
@@ -829,8 +830,9 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     break;
   }
   case 2:
-    /* Each deferred key reaches the idle callback. Wait for the answer. */
-    if (paired && !review->focus_deferred) {
+    /* Each deferred key reaches the idle callback. Wait for the answer
+     * or the paste opener, then acknowledge after the first pasted byte. */
+    if ((paired || split_paste) && !review->focus_deferred) {
       review->focus_deferred = 1;
       --bridge->stage;
       break;
@@ -861,10 +863,14 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     result.item_id = "other";
     result.item_revision = "other2";
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    if (split_paste) {
+      CHECK(!strcmp(sl_buffer(sl), "draft"));
+      CHECK(write(bridge->master, "x\033[201~", 7) == 7);
+    }
     break;
   }
   case 4:
-    CHECK(bridge->calls == 1);
+    CHECK(bridge->calls == 1 && review->responses == 0);
     break;
   case 5:
     if (focus_form)
@@ -874,8 +880,11 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     break;
   case 6:
     if (focus_form) {
+      const char *expected =
+          split_paste && review->keys[1] == 'y' ? "draftpx" : "draft";
       CHECK(bridge->calls == 1 && review->responses == 1);
-      CHECK(!strcmp(sl_buffer(sl), "draft"));
+      CHECK(!strcmp(sl_buffer(sl), expected));
+      CHECK(sl_cursor(sl) == strlen(expected));
     } else {
       CHECK(bridge->calls == 2 && !strcmp(bridge->revision, "v2"));
       CHECK(bridge->request.operation ==
@@ -2361,7 +2370,9 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_GAP) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT) ||
-         review_revision() || deferred_review_keys("\033a\r", 1) ||
+         review_revision() || deferred_review_keys("\033y\033[200~p", 0) ||
+         deferred_review_keys("\033a\033[200~p", 0) ||
+         deferred_review_keys("\033a\r", 1) ||
          deferred_review_keys("\033a\033[200~x\033[201~", 1) ||
          deferred_review_keys("x", 1) || deferred_review_keys("\033y", 1) ||
          deferred_review_keys("\033n", 1) || deferred_review_keys("\033a", 0) ||

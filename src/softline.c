@@ -8321,7 +8321,8 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
       result = sl_form_key(self, *key, bytes, length);
     else if (*key == SL_KEY_PASTE_END)
       impl->form_paste = 0;
-  } else if (impl->bracketed_paste || sl_backend_reading_paste(impl) ||
+  } else if (impl->bracketed_paste ||
+             (!replayed && sl_backend_reading_paste(impl)) ||
              sl_transcript_visible(self))
     return SL_OK;
   else if (*key == SL_KEY_ALT_A && (impl->forms || sl_queue_reviewing(impl))) {
