@@ -795,6 +795,7 @@ struct deferred_review {
   sl_form_t *form;
   int responses;
   int focus_deferred;
+  int modal;
 };
 
 static int review_response(void *context, const sl_form_result_t *result) {
@@ -888,21 +889,82 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
   return 0;
 }
 
+static int modal_review_step(sl_t *sl, struct deferred_review *review) {
+  struct bridge *bridge = &review->bridge;
+  int paired = !strncmp(review->keys, "\033a", 2);
+  switch (bridge->stage++) {
+  case 0:
+    CHECK(sl_set_buffer(sl, "draft") == SL_OK);
+    CHECK(sl_set_cursor(sl, 3) == SL_OK);
+    if (!paired)
+      CHECK(write(bridge->master, "\033a", 2) == 2);
+    break;
+  case 1: {
+    sl_queue_request_t request = {0};
+    request.operation = SL_QUEUE_SET_INTENT;
+    request.item_id = "held";
+    CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+    CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
+          (ssize_t)strlen(review->keys));
+    break;
+  }
+  case 2:
+    /* Wait for the paste payload and terminator after the opening keys. */
+    if (paired && review->keys[2] == '\033' && review->focus_deferred++ < 2) {
+      --bridge->stage;
+      break;
+    }
+    /* Let Enter queue behind Alt+A, or move the selection after x. */
+    if (!strcmp(review->keys, "x"))
+      CHECK(write(bridge->master, "l", 1) == 1);
+    break;
+  case 3: {
+    sl_queue_result_t result = {0};
+    CHECK(bridge->calls == 1);
+    result.request_id = bridge->request.request_id;
+    result.item_id = "held";
+    result.item_revision = "v1";
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    break;
+  }
+  case 4:
+    CHECK(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+    if (paired) {
+      CHECK(bridge->calls == 1);
+      CHECK(write(bridge->master, "x", 1) == 1);
+    }
+    break;
+  case 5:
+    CHECK(bridge->calls == 2 && !strcmp(bridge->revision, "v1"));
+    CHECK(bridge->request.operation == (!strcmp(review->keys, "\033n")
+                                            ? SL_QUEUE_WITHDRAW
+                                            : SL_QUEUE_APPROVE));
+    CHECK(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+    CHECK(sl_suspend(sl) == SL_OK);
+    break;
+  default:
+    CHECK(0);
+  }
+  return 0;
+}
+
 static void deferred_review_idle(sl_t *sl, void *context) {
   struct deferred_review *review = context;
-  if (deferred_review_step(sl, review)) {
+  if (review->modal ? modal_review_step(sl, review)
+                    : deferred_review_step(sl, review)) {
     review->bridge.failed = 1;
     (void)sl_suspend(sl);
   }
 }
 
-static int deferred_review_keys(const char *keys) {
+static int deferred_review_keys(const char *keys, int modal) {
   struct deferred_review review = {0};
   struct bridge *bridge = &review.bridge;
   struct winsize size = {24, 80, 0, 0};
   sl_queue_entry_t entries[2] = {0};
   int slave;
   review.keys = keys;
+  review.modal = modal;
   CHECK(openpty(&bridge->master, &slave, NULL, NULL, &size) == 0);
   CHECK(create(bridge, slave, slave, 1));
   entries[0].id = "held";
@@ -916,7 +978,7 @@ static int deferred_review_keys(const char *keys) {
   CHECK(sl_set_idle_callback(bridge->sl, deferred_review_idle, &review) ==
         SL_OK);
   CHECK(!sl_readline(bridge->sl, "> "));
-  CHECK(!bridge->failed && bridge->stage == 7);
+  CHECK(!bridge->failed && bridge->stage == (modal ? 6 : 7));
   sl_form_close(review.form);
   sl_destroy(bridge->sl);
   close(bridge->master);
@@ -2299,8 +2361,11 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_GAP) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_RECONNECT) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_RECONNECT) ||
-         review_revision() || deferred_review_keys("\033a") ||
-         deferred_review_keys("\033y") || deferred_review_keys("\033n") ||
-         deferred_review_keys("\033a\033y") ||
-         deferred_review_keys("\033a\033n");
+         review_revision() || deferred_review_keys("\033a\r", 1) ||
+         deferred_review_keys("\033a\033[200~x\033[201~", 1) ||
+         deferred_review_keys("x", 1) || deferred_review_keys("\033y", 1) ||
+         deferred_review_keys("\033n", 1) || deferred_review_keys("\033a", 0) ||
+         deferred_review_keys("\033y", 0) || deferred_review_keys("\033n", 0) ||
+         deferred_review_keys("\033a\033y", 0) ||
+         deferred_review_keys("\033a\033n", 0);
 }

@@ -8310,10 +8310,11 @@ static int sl_approval_answer_key(int key) {
 }
 
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
-                               int replayed) {
+                               int replayed, sl_review_target_t review) {
   sl_impl_t *impl = sl_impl(self);
   int result = SL_OK;
-  if (*key == SL_KEY_NONE || replayed)
+  if (*key == SL_KEY_NONE ||
+      (replayed && !sl_queue_reviewing(impl) && !impl->form_paste))
     return SL_OK;
   if (impl->form_paste) {
     if (impl->form)
@@ -8345,13 +8346,20 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
                                      *key == SL_KEY_ALT_BASE + 'N';
       if (!impl->prompt_queue.approval_overflow ||
           impl->prompt_queue.approval_preview_id == id) {
-        impl->prompt_queue.approval_id = 0;
-        impl->prompt_queue.approval_focused = 0;
-        result = reject ? sl_prompt_queue_reject(self, id)
-                        : sl_prompt_queue_approve(self, id);
-        if (impl->backend && result != SL_OK) {
-          sl_prompt_queue_bell(impl);
-          result = SL_OK;
+        /* Freeze the selected button while the preceding mutation completes.
+         * Replay validates the original target before routing this answer. */
+        int answer = reject ? SL_KEY_ALT_BASE + 'n' : SL_KEY_ALT_Y;
+        if (sl_backend_wait_key(impl, answer))
+          result = sl_backend_push_key(self, answer, NULL, 0, 0, review);
+        else {
+          impl->prompt_queue.approval_id = 0;
+          impl->prompt_queue.approval_focused = 0;
+          result = reject ? sl_prompt_queue_reject(self, id)
+                          : sl_prompt_queue_approve(self, id);
+          if (impl->backend && result != SL_OK) {
+            sl_prompt_queue_bell(impl);
+            result = SL_OK;
+          }
         }
       }
     } else if (*key == 'h' || *key == 'l' || *key == SL_KEY_LEFT ||
@@ -8393,6 +8401,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   char *queued;
   size_t pasted_since_render = 0;
   unsigned int deferred_since_render = 0;
+  int replaying_review_paste = 0;
   impl = sl_impl(self);
   if (!impl || (impl->form && impl->form->callback_active))
     return NULL;
@@ -8518,7 +8527,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
                     : 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
     was_reviewing = sl_queue_reviewing(impl);
-    if (!impl->form_paste && !waiting_edit &&
+    if ((!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
                            &review))
       replayed = 1;
@@ -8552,8 +8561,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       key = SL_KEY_NONE;
       errno = 0;
     }
-    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed) !=
-        SL_OK) {
+    /* A deferred paste has its own queued terminator. Keep consuming it
+     * from the same source when review discards the paste. */
+    if (key == SL_KEY_PASTE_BEGIN)
+      replaying_review_paste = replayed && was_reviewing;
+    else if (key == SL_KEY_PASTE_END)
+      replaying_review_paste = 0;
+    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
+                            review) != SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
       failed = 1;
       break;
