@@ -336,6 +336,7 @@ int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
 int sl_backend_action(sl_t *self, sl_prompt_id_t id,
                       sl_queue_operation_t operation);
 int sl_backend_cancel_edit(sl_t *self);
+void sl_backend_discard_keys(sl_impl_t *impl);
 void sl_backend_cancel_waiting(sl_impl_t *impl);
 int sl_backend_unsupported(sl_t *self);
 int sl_backend_recover_newest(sl_t *self);

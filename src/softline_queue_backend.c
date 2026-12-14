@@ -2,6 +2,8 @@
 
 #include <limits.h>
 
+enum { TOKEN_CAP = 128 };
+
 typedef struct {
   sl_queue_entry_t value;
   sl_prompt_id_t local_id;
@@ -17,6 +19,7 @@ typedef struct {
   int pending, seen, want_edit, want_steer, want_approve, abandoned;
   int sync_requested, await_reconnect_snapshot;
   int deferred_approval;
+  char observed_revision[TOKEN_CAP];
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
 } backend_pending_t;
@@ -71,7 +74,7 @@ static char *copy(const char *text) {
 }
 
 static int token(const char *text, int optional) {
-  return (!text && optional) || (text && *text && strlen(text) <= 127);
+  return (!text && optional) || (text && *text && strlen(text) < TOKEN_CAP);
 }
 
 static int reserved_operation(sl_queue_operation_t operation) {
@@ -463,6 +466,9 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   pending->result_token = edit_token;
   pending->pending = 0;
   pending->status = result->status;
+  if (awaiting_approval(pending) &&
+      !strcmp(pending->observed_revision, pending->result_revision))
+    pending->seen = 1;
   if (pending->value.operation == SL_QUEUE_SYNCHRONIZE &&
       result->status != SL_QUEUE_ACCEPTED) {
     backend->sync_pending = 0;
@@ -596,29 +602,11 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
         (!pending->want_approve ||
          (changed_item && !strcmp(changed_item, pending->value.item_id))))
       pending->seen = 1;
-    /* A later update can replace this revision before the next editor pump. */
-    else if (change->kind == SL_QUEUE_UPSERT && awaiting_approval(pending) &&
-             !strcmp(changed_item, pending->result_id) &&
-             !strcmp(change->entries[0].revision, pending->result_revision))
+    if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
+        pending->status == SL_QUEUE_ACCEPTED &&
+        (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
+         pending->sync_requested || pending->await_reconnect_snapshot))
       pending->seen = 1;
-    else if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
-             pending->status == SL_QUEUE_ACCEPTED) {
-      if (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
-          pending->sync_requested || pending->await_reconnect_snapshot)
-        pending->seen = 1;
-      else if (pending->want_approve) {
-        /* Any ordered snapshot can expose the saved revision before a
-         * following delta supersedes it. */
-        for (other = 0; other < count; ++other) {
-          const sl_queue_entry_t *item = &entries[other].value;
-          if (!strcmp(item->id, pending->result_id) &&
-              !strcmp(item->revision, pending->result_revision)) {
-            pending->seen = 1;
-            break;
-          }
-        }
-      }
-    }
   }
   entries_free(backend->entries, backend->count);
   backend->entries = entries;
@@ -631,18 +619,31 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     backend->needs_sync = 0;
     backend->sync_pending = 0;
   }
-  /* A saved edit can only approve its original hold. A release and a new
-   * hold may both arrive before the pump defers the accepted save. */
-  if (change->kind == SL_QUEUE_SNAPSHOT || change->kind == SL_QUEUE_REMOVE ||
-      (change->kind == SL_QUEUE_UPSERT && !entries[change->index].value.held)) {
+  /* Ordered item observations and END_EDIT results arrive independently.
+   * Keep the first unlocked revision of the submitted text until the result
+   * identifies it. Later updates may supersede it before the next pump. */
+  if (change->kind != SL_QUEUE_STATE) {
     for (index = 0; index < backend->pending_count; ++index) {
-      const backend_pending_t *pending = backend->pending + index;
+      backend_pending_t *pending = backend->pending + index;
       const backend_entry_t *item;
-      if (!awaiting_approval(pending))
+      if (!pending->want_approve)
         continue;
-      item = find(backend, pending->result_id);
-      if (!item || !item->value.held)
-        request_remove(backend, index--);
+      item = find(backend, pending->value.item_id);
+      if (!item || !item->value.held) {
+        /* A new hold always needs a new decision. Keep unacknowledged
+         * requests until their result arrives, even after losing the hold. */
+        if (awaiting_approval(pending))
+          request_remove(backend, index--);
+        else
+          pending->want_approve = 0;
+      } else if (awaiting_approval(pending)) {
+        if (!strcmp(item->value.revision, pending->result_revision))
+          pending->seen = 1;
+      } else if (!pending->observed_revision[0] && !item->value.edit_held &&
+                 !strcmp(item->value.text, pending->value.text)) {
+        memcpy(pending->observed_revision, item->value.revision,
+               strlen(item->value.revision) + 1);
+      }
     }
   }
   return SL_OK;
@@ -1111,14 +1112,18 @@ int sl_backend_cancel_edit(sl_t *self) {
   return status;
 }
 
+void sl_backend_discard_keys(sl_impl_t *impl) {
+  impl->backend->key_count = 0;
+  impl->backend->key_head = 0;
+  impl->backend->reading_paste = 0;
+}
+
 void sl_backend_cancel_waiting(sl_impl_t *impl) {
   sl_backend_t *backend = impl->backend;
   size_t i;
   if (!backend)
     return;
-  backend->key_count = 0;
-  backend->key_head = 0;
-  backend->reading_paste = 0;
+  sl_backend_discard_keys(impl);
   for (i = 0; i < backend->pending_count; ++i) {
     backend_pending_t *p = backend->pending + i;
     if (p->value.operation == SL_QUEUE_BEGIN_EDIT && p->want_edit)

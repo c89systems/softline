@@ -92,9 +92,10 @@ During an edit, Enter saves with the existing intent and hold. Alt-Enter saves
 and requests steering delivery. For a held edit, Softline also issues an
 approval after the backend acknowledges the save and the mirror contains
 that same revision and text. A queue-wide state update can arrive before the
-saved item and leaves the approval pending. If another update supersedes the
-observed saved revision before dispatch, Softline releases the request slot
-and leaves approval to the operator. A rejected save also leaves approval
+saved item and leaves the approval pending. A snapshot or item update can
+also show the saved revision before the acknowledgement identifies it.
+If another update supersedes that revision before dispatch, Softline releases
+the request slot. Superseded and rejected saves both leave approval
 to the operator.
 If the bridge refuses or the backend rejects the automatic approval, the queue
 panel reports that the edit was saved. Alt+A reviews the oldest held prompt
@@ -143,6 +144,9 @@ operator pressed the key. In the review dialog, `x` retains the button selected
 at keypress even if the selection moves while the operation finishes.
 If Alt-A and the decision both wait for replay, choose again once the approval
 has focus. Replayed Enter cannot submit the draft behind the dialog.
+If the original item is no longer first in line for approval when Alt-A
+replays over a draft, Softline discards the input queued behind Alt-A.
+A new keystroke is required to edit the draft or review another item.
 A host focus request waits for deferred input and any unfinished paste, even
 if the backend acknowledges the operation midway through the paste.
 Producer output continues directly to the terminal. Cancelling clears

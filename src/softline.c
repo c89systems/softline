@@ -8499,6 +8499,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int idle_read = 0;
     int review_key;
     sl_review_target_t review;
+    sl_prompt_id_t modal_target = 0;
     int was_reviewing;
     sl_completion_match_t completion;
     sl_key_action_t action;
@@ -8528,6 +8529,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
                     : 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
     was_reviewing = sl_queue_reviewing(impl);
+    if (impl->len && !was_reviewing &&
+        sl_backend_wait_key(impl, SL_KEY_ALT_A)) {
+      int index = sl_prompt_review_index(impl, 0);
+      if (index >= 0)
+        modal_target = impl->prompt_queue.items[index].info.id;
+    }
     if ((!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
                            &review))
@@ -8550,6 +8557,18 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       sl_form_apply_pending_focus(self);
     }
     review_key = key != SL_KEY_NONE;
+    /* Alt-A over a draft reserves the following deferred input for that
+     * dialog. Never replay it into chat or a different FIFO head. */
+    if (key == SL_KEY_ALT_A) {
+      if (!replayed)
+        review.id = modal_target;
+      else if (review.id && sl_prompt_review_index(impl, review.id) < 0) {
+        impl->form_paste = sl_backend_reading_paste(impl);
+        sl_backend_discard_keys(impl);
+        key = SL_KEY_NONE;
+        errno = 0;
+      }
+    }
     /* A watch may dismiss the modal while reading its key. Discard the
      * complete input in that case, including any remaining paste bytes. */
     if (was_reviewing && !sl_queue_reviewing(impl) && !impl->form_paste &&
