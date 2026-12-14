@@ -8379,7 +8379,7 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
       (void)sl_read_utf8_input(self, (char)*key, bytes, &length);
     if (impl->form_epoch == epoch)
       result = sl_form_key(self, *key, bytes, length);
-  } else
+  } else if (*key != SL_KEY_ESCAPE || !sl_backend_dismiss_review(impl))
     return SL_OK;
   *key = SL_KEY_NONE;
   errno = 0;

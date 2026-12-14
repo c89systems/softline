@@ -144,6 +144,9 @@ operator pressed the key. In the review dialog, `x` retains the button selected
 at keypress even if the selection moves while the operation finishes.
 If Alt-A and the decision both wait for replay, choose again once the approval
 has focus. Replayed Enter cannot submit the draft behind the dialog.
+Escape dismisses a pending Alt-A review over a draft immediately. Softline
+discards the opener and any dialog input queued behind it. Earlier queued
+keys retain their order, and subsequent typing edits the draft.
 If the original item is no longer first in line for approval when Alt-A
 replays over a draft, Softline discards the input queued behind Alt-A.
 A new keystroke is required to edit the draft or review another item.

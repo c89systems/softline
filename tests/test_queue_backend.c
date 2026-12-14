@@ -803,6 +803,7 @@ struct deferred_review {
   sl_form_t *form;
   int responses;
   int focus_deferred;
+  int typed_after_escape;
   int modal;
 };
 
@@ -909,7 +910,13 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
 static int modal_review_step(sl_t *sl, struct deferred_review *review) {
   struct bridge *bridge = &review->bridge;
   int dismissed = review->modal >= REVIEW_RELEASE;
-  int paired = !strncmp(review->keys, "\033a", 2);
+  int escape = review->keys[strlen(review->keys) - 1] == '\033';
+  /* Alt-Y queues the following q before the review opener. */
+  int earlier = !strncmp(review->keys, "\033yq", 3);
+  int paired = earlier || !strncmp(review->keys, "\033a", 2);
+  int extra_keys = earlier || strstr(review->keys, "\033[201~")
+                       ? 2
+                       : escape && strlen(review->keys) == 4;
   switch (bridge->stage++) {
   case 0:
     CHECK(sl_set_buffer(sl, "draft") == SL_OK);
@@ -927,9 +934,9 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
     break;
   }
   case 2:
-    /* Wait for the paste payload and terminator after the opening keys. */
-    if (paired && strstr(review->keys, "\033[201~") &&
-        review->focus_deferred++ < 2) {
+    /* Each deferred key produces an idle callback. Wait through any
+     * prefix, dialog input, or paste payload and closing delimiter. */
+    if (paired && review->focus_deferred++ < extra_keys) {
       --bridge->stage;
       break;
     }
@@ -940,6 +947,14 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
   case 3: {
     sl_queue_result_t result = {0};
     CHECK(bridge->calls == 1);
+    /* Send a distinct key after standalone Escape, before the result.
+     * It must edit chat even if the original item disappears. */
+    if (escape && !review->typed_after_escape) {
+      review->typed_after_escape = 1;
+      CHECK(write(bridge->master, "z", 1) == 1);
+      --bridge->stage;
+      break;
+    }
     if (dismissed) {
       sl_queue_change_t change = {0};
       sl_queue_entry_t entry = {0};
@@ -967,7 +982,10 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
     break;
   }
   case 4:
-    CHECK(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+    CHECK(!strcmp(sl_buffer(sl), earlier  ? "draqzft"
+                                 : escape ? "drazft"
+                                          : "draft") &&
+          sl_cursor(sl) == strlen(sl_buffer(sl)) - 2);
     if (paired) {
       CHECK(bridge->calls == 1);
       if (dismissed && !strcmp(review->keys, "\033a\033[200~"))
@@ -976,9 +994,12 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
     }
     break;
   case 5:
-    if (dismissed) {
+    if (dismissed || escape) {
       CHECK(bridge->calls == 1);
-      CHECK(!strcmp(sl_buffer(sl), "draxft") && sl_cursor(sl) == 4);
+      CHECK(!strcmp(sl_buffer(sl), earlier  ? "draqzxft"
+                                   : escape ? "drazxft"
+                                            : "draxft") &&
+            sl_cursor(sl) == strlen(sl_buffer(sl)) - 2);
       CHECK(sl_suspend(sl) == SL_OK);
       break;
     }
@@ -1164,6 +1185,11 @@ static int review_change(const char *keys, int remove) {
 static int review_revision(void) {
   int remove;
   CHECK(!review_change(NULL, 0));
+  CHECK(!deferred_review_keys("\033a\033", 1));
+  CHECK(!deferred_review_keys("\033yq\033a\033", 1));
+  CHECK(!deferred_review_keys("\033a\r\033", 1));
+  CHECK(!deferred_review_keys("\033ax\033", REVIEW_REMOVE));
+  CHECK(!deferred_review_keys("\033a\033", REVIEW_NEXT));
   CHECK(!deferred_review_keys("\033a\r", REVIEW_REMOVE));
   CHECK(!deferred_review_keys("\033a\033\r", REVIEW_RELEASE));
   CHECK(!deferred_review_keys("\033a\r", REVIEW_NEXT));

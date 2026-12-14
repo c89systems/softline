@@ -1112,6 +1112,23 @@ int sl_backend_cancel_edit(sl_t *self) {
   return status;
 }
 
+/* Escape closes an unshown review at its opener. Earlier queued input and
+ * the outstanding owner operation still have their original ordering. */
+int sl_backend_dismiss_review(sl_impl_t *impl) {
+  sl_backend_t *b = impl->backend;
+  size_t i;
+  if (!b || b->reading_paste)
+    return 0;
+  for (i = 0; i < b->key_count; ++i) {
+    const backend_key_t *queued = &b->keys[(b->key_head + i) % b->key_capacity];
+    if (queued->key == SL_KEY_ALT_A && queued->review.id) {
+      b->key_count = i;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void sl_backend_discard_keys(sl_impl_t *impl) {
   impl->backend->key_count = 0;
   impl->backend->key_head = 0;
