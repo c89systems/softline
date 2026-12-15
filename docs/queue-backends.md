@@ -224,6 +224,13 @@ borrowed context after editor destruction has finished.
 
 ## Two-terminal demo
 
+To run both sides in one terminal, use `make run-chat-remote-demo`. It starts
+the loopback owner in `build/`, waits for the queue and owner WebUI, then
+launches the remote TUI and client WebUI. Leaving the TUI stops the demo.
+Use `QUEUE_PORT`, `QUEUE_WEB_PORT` and `WEB_PORT` to change the ports.
+
+To keep the owner running across client restarts, use separate terminals.
+
 ```sh
 # Terminal one:
 make run-chat-queue-server

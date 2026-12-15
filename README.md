@@ -79,11 +79,16 @@ libcbor and supply a transport.
 | `make run-chat` | Local ANSI chat in the Gruvbox theme |
 | `make run-chat-web` | The same local chat with both ANSI and browser views |
 | `make run-chat-web-only` | The local example with a browser view |
+| `make run-chat-remote-demo` | Queue owner, remote TUI and both WebUIs in one terminal |
 | `make run-chat-queue-server` | The separate queue owner and its browser listener |
 | `make run-chat-remote` | The remote ANSI client and its browser listener |
 | `make lua-debug-simple`, `make lua-debug-chat` | Lua examples using the debug library |
 
-For the queue demo, start the server first. Use `THEME=riced` to choose a
+With `make run-chat-remote-demo`, open the client at <http://127.0.0.1:8080>
+or the queue owner at <http://127.0.0.1:8081>. Exiting the TUI with `/quit`
+or Alt+Q stops both listeners and the queue owner.
+
+For separate terminals, start the server first. Use `THEME=riced` to choose a
 theme or `CHAT_QUEUE=remote` to run a themed C chat against the queue owner.
 Interactive C targets run under the [terminal recovery launcher](docs/terminal-handoff-design.md#independent-launcher).
 

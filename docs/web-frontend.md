@@ -12,6 +12,7 @@ thread. Initialize with `sl_www_config_init()`; `enabled` defaults to zero.
 | --- | --- | --- |
 | `make run-chat-web` | Local ANSI and browser | 8080 |
 | `make run-chat-web-only` | Local browser only | 8080 |
+| `make run-chat-remote-demo` | Remote ANSI client and queue owner together | 8080 and 8081 |
 | `make run-chat-queue-server` | Shared remote conversation owner and browser | 8081 |
 | `make run-chat-remote` | Remote ANSI client and browser | 8080 |
 
