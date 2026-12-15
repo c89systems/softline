@@ -41,8 +41,11 @@ static const char branch_question[] =
     "`trunk`, I'll include the fix and rerun the checks.";
 static const sl_form_field_t branch_answer[] = {
     {"answer", "Branch", SL_FORM_TEXT, 1, NULL, NULL, 0}};
-static const sl_form_option_t branches[] = {{"trunk", "trunk"},
-                                            {"maintenance", "maintenance"}};
+static const sl_form_option_t branches[] = {
+    {"trunk", "Use trunk and apply the packaging fix before running the "
+              "release checks on Linux and macOS."},
+    {"maintenance", "Use the maintenance branch so we can ship the existing "
+                    "fix without including newer changes."}};
 static const sl_form_field_t branch_choice[] = {
     {"answer", "Branch", SL_FORM_TEXT, 1, NULL, branches, 2}};
 static const sl_form_action_t answer_choices[] = {
@@ -75,8 +78,8 @@ static const sl_form_request_t samples[] = {
      dry_run_fields, 6, NULL, 0},
     {NULL, "Build service (demo)", "Run the simulated check again?", NULL, 0,
      yes_no, 2},
-    {NULL, "Chat (demo)", branch_question, branch_choice, 1, answer_choices,
-     2}};
+    {NULL, "Chat (demo)", "Which branch should we target for the release?",
+     branch_choice, 1, answer_choices, 2}};
 
 static int form_reply(void *context, const sl_form_result_t *result) {
   struct example_form *form = context;

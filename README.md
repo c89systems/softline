@@ -188,8 +188,10 @@ to activate the focused button. Space selects a value in a choice field.
 Call `sl_form_close()` after the result or when the host withdraws the request.
 
 To suggest answers, set `options` and `option_count` on the single
-`SL_FORM_TEXT` field of an `SL_FORM_ANSWER` question. Softline adds **Other…**
-after the presets. Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n
+`SL_FORM_TEXT` field of an `SL_FORM_ANSWER` question. Each preset starts on
+a new line and wraps beneath its first word. The final row is a write-in
+editor with an **Other…** placeholder
+that disappears as you type. Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n
 also move. On **Other…**, type immediately. Enter sends the highlighted
 label or typed text in one press. Moving away and back keeps the write-in
 draft. Use `SL_FORM_SELECT` for a closed list of option IDs.

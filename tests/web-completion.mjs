@@ -555,6 +555,11 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       const key = (key, ctrlKey = false) => panel.fire('keydown', { key, ctrlKey, target: ui.document.activeElement });
       const results = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
       open();
+      const [, first, second, other] = ui.get('request-fields').children[0].children;
+      const writeIn = other.querySelector('textarea');
+      assert(first.textContent === 'Alpha' && second.textContent === 'Beta' &&
+        !writeIn.hidden && writeIn.placeholder === 'Other…' && !other.textContent,
+        'each answer needs a separate row and Other must be a placeholder only');
       if (expected === 'Beta') key('ArrowDown');
       if (expected === 'Alpha') key('p');
       if (expected === 'custom!') ui.document.activeElement.value += '!';
@@ -566,6 +571,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         ui.document.activeElement.value = expected;
         key('p', true);
         assert(ui.document.activeElement.checked, 'Ctrl+P did not select a preset');
+        assert(!writeIn.hidden && writeIn.value === expected, 'switching hid the custom answer');
         key('Escape');
         open();
         key('n', true);

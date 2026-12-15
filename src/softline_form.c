@@ -460,8 +460,11 @@ static int field_valid(const sl_form_field_t *field, int answer) {
       field->option_count > SL_FORM_OPTIONS_MAX)
     return 0;
   for (i = 0; i < field->option_count; ++i) {
+    const char *label = field->options[i].label;
     if (!sl_form_id_valid(field->options[i].id) ||
-        !display_text(field->options[i].label, 256))
+        (answer && field->type == SL_FORM_TEXT
+             ? !label || !*label || sl_form_value_error(field, label)
+             : !display_text(label, 256)))
       return 0;
     for (j = 0; j < i; ++j)
       if (!strcmp(field->options[i].id, field->options[j].id))

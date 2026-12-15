@@ -147,6 +147,22 @@ static int web_forms(void) {
   CHECK(sl_www_show_form(wire_write, &choices, &preset_question) == SL_OK &&
         choices.fields == 1 && choices.options == 2 && choices.actions == 1 &&
         choices.end == 1);
+  {
+    char paragraph[SL_FORM_VALUE_MAX + 2];
+    sl_form_option_t option = {"long", paragraph};
+    sl_form_field_t field = preset_field;
+    sl_form_request_t choice = preset_question;
+    field.options = &option;
+    field.option_count = 1;
+    choice.fields = &field;
+    memset(paragraph, 'x', sizeof(paragraph));
+    paragraph[160] = '\n';
+    paragraph[SL_FORM_VALUE_MAX] = 0;
+    CHECK(sl_www_show_form(wire_write, &choices, &choice) == SL_OK);
+    paragraph[SL_FORM_VALUE_MAX] = 'x';
+    paragraph[SL_FORM_VALUE_MAX + 1] = 0;
+    CHECK(sl_www_show_form(wire_write, &choices, &choice) == SL_ERROR_INVALID);
+  }
   sl_form_request_t invalid = preset_question;
   invalid.actions = actions;
   CHECK(sl_www_show_form(wire_write, &choices, &invalid) == SL_ERROR_INVALID);
@@ -550,8 +566,8 @@ static int native_forms(int live_output) {
     const char *attachment = strstr(output, "Attachment: final.pdf");
     CHECK(agent && attachment && agent < attachment);
   }
-  CHECK(strstr(output, "[ Alpha ]") && strstr(output, "[ Other… ]") &&
-        strstr(output, "? Other: "));
+  CHECK(strstr(output, "Alpha") && strstr(output, "Other…") &&
+        strstr(output, "? (●) "));
   CHECK(
       strstr(output, "Test server") && strstr(output, "Full text above") &&
       strstr(output, "Agent output during review") &&

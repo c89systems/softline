@@ -1255,9 +1255,34 @@ static int dialog_case(const char *example) {
   send_input(&c, "/form choice\r");
   REQUIRE(wait_visible(&c, "1 pending") == 0);
   send_input(&c, "\033a");
-  REQUIRE(wait_visible(&c, "[ Other… ]") == 0);
-  send_input(&c, "\033[Acustom");
-  REQUIRE(wait_visible(&c, "? Other: custom") == 0);
+  REQUIRE(wait_visible(&c, "? ( ) Other…") == 0);
+  REQUIRE(window_resize(&c, 48, 24) == 0);
+  REQUIRE(wait_visible(&c, "(●) Use trunk") == 0);
+  send_input(&c, "\033[B");
+  REQUIRE(wait_visible(&c, "(●) Use the maintenance") == 0);
+  s = visible_frame(&c, frames->observed[0]);
+  REQUIRE(strstr(s.text, "( ) Use trunk") && strstr(s.text, "macOS.") &&
+          strstr(s.text, "changes.") && strstr(s.text, "? ( ) Other…"));
+  send_input(&c, "\033[Bcustom branch with the latest changes from "
+                 "the stable release");
+  REQUIRE(wait_visible(&c, "stable release") == 0);
+  s = visible_frame(&c, frames->observed[0]);
+  REQUIRE(strstr(s.text, "( ) Use trunk") && strstr(s.text, "macOS.") &&
+          strstr(s.text, "( ) Use the maintenance") &&
+          strstr(s.text, "changes.") && strstr(s.text, "? (●) custom") &&
+          strstr(s.text, "\n      the stable release") &&
+          !strstr(s.text, "Other"));
+  send_input(&c, "\t");
+  REQUIRE(wait_visible(&c, "[ Send answer ]") == 0);
+  REQUIRE(wait_visible(&c, "(●) custom") == 0);
+  send_input(&c, "\033[Z");
+  REQUIRE(wait_visible(&c, "? (●) custom") == 0);
+  REQUIRE(window_resize(&c, 97, 24) == 0);
+  send_input(&c, "\020");
+  REQUIRE(wait_visible(&c, "(●) Use the maintenance") == 0);
+  REQUIRE(wait_visible(&c, "? ( ) custom") == 0);
+  send_input(&c, "\016");
+  REQUIRE(wait_visible(&c, "? (●) custom") == 0);
   send_input(&c, "\r");
   REQUIRE(wait_frame(&c, NULL, "> \n", 0, 3) == 0);
   send_input(&c, "/form approval\r/form question\r");

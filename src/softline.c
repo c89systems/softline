@@ -39,6 +39,7 @@ typedef struct sl_render {
   int cap;
   int count;
   int dialog;
+  int preset_cursor;
   int cursor_row;
   int cursor_col;
   int editor_first;
@@ -3290,12 +3291,15 @@ static const sl_form_field_t *sl_dialog_field(const sl_form_live_t *form) {
              : NULL;
 }
 
+static int sl_dialog_presets(const sl_form_live_t *form) {
+  const sl_form_field_t *field = sl_dialog_field(form);
+  return field && field->type == SL_FORM_TEXT && field->option_count;
+}
+
 static const char *sl_review_editor_prompt(sl_impl_t *impl, const char *prompt,
                                            int width) {
-  const sl_form_field_t *field = sl_dialog_field(impl->form);
-  if (field && field->type == SL_FORM_TEXT && field->option_count &&
-      sl_form_editing(impl->form) && width >= 16)
-    return "? Other: ";
+  if (sl_dialog_presets(impl->form) && width >= 10)
+    return sl_form_editing(impl->form) ? "? (●) " : "? ( ) ";
   return impl->form || sl_queue_reviewing(impl) ? "? " : prompt;
 }
 
@@ -3326,6 +3330,9 @@ typedef struct {
   const char *title, *text;
   size_t remaining;
   int question;
+  const sl_form_field_t *presets;
+  const char *write_in;
+  size_t option, offset, selected, preset_count;
   char heading_style[48], text_style[48];
 } sl_dialog_text_t;
 
@@ -3335,8 +3342,20 @@ static int sl_dialog_text_init(sl_impl_t *impl, sl_dialog_text_t *body,
   memset(body, 0, sizeof(*body));
   if (form) {
     body->question = sl_form_answer_action(form->request) != NULL;
-    if (body->question)
+    if (body->question) {
       sl_form_prepare_question(form, width > 4 ? width - 4 : width);
+      if (form->request->fields[0].option_count) {
+        body->presets = form->request->fields;
+        body->selected = form->option;
+        body->preset_count = body->presets->option_count;
+        /* When Tab moves to the actions, the editor row becomes a button
+         * row. Keep the write-in visible as part of the list. */
+        if (!sl_dialog_field(form)) {
+          body->write_in = *form->values[0] ? form->values[0] : "Other…";
+          ++body->preset_count;
+        }
+      }
+    }
     body->title = body->question ? NULL : form->request->source;
     body->text =
         form->question_text ? form->question_text : form->request->message;
@@ -3390,6 +3409,67 @@ static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row, int width,
   return sl_dialog_fill(row, width, scrollback);
 }
 
+/* Wrap each answer independently, with continuation lines aligned to the
+ * first word. Scrollback carries the choices without a stale selection. */
+static int sl_dialog_preset_row(sl_dialog_text_t *body, sl_row_t *row,
+                                int width, int scrollback) {
+  const char *label = body->option < body->presets->option_count
+                          ? body->presets->options[body->option].label
+                          : body->write_in;
+  const char *text = label + body->offset;
+  int active = !scrollback && body->option == body->selected;
+  int indent = width >= 10 ? 6 : width > 2 ? 2 : 0;
+  size_t used = 0;
+  if (sl_dialog_row_style(row, active ? body->heading_style : body->text_style,
+                          0))
+    return -1;
+  if (indent) {
+    const char *prefix = body->offset  ? (indent == 6 ? "      " : "  ")
+                         : indent == 6 ? (active ? "  (●) " : "  ( ) ")
+                                       : (active ? "● " : "○ ");
+    if (sl_row_append_cells(row, prefix, strlen(prefix), indent))
+      return -1;
+  }
+  if ((active && sl_row_append(row, "\033[1m", 4)) ||
+      sl_queue_row_append_span(row, text, strlen(text),
+                               width - indent - (indent == 6 ? 2 : 0), "",
+                               &used, 1))
+    return -1;
+  if (text[used] == '\n')
+    ++used;
+  body->offset += used;
+  if (!text[used]) {
+    ++body->option;
+    body->offset = 0;
+  }
+  return sl_dialog_fill(row, width, scrollback);
+}
+
+/* Reserve room for the list before laying out a long question. On a short
+ * terminal keep the selected answer in view, starting at a whole option. */
+static int sl_dialog_preset_window(sl_dialog_text_t *body, int width,
+                                   int limit) {
+  sl_dialog_text_t probe = *body;
+  size_t count = body->preset_count;
+  size_t active = body->selected < count ? body->selected : count - 1;
+  int rows = 0;
+  if (limit <= 0)
+    return 0;
+  while (probe.option < count && rows < limit) {
+    sl_row_t row = {0};
+    int result = sl_dialog_preset_row(&probe, &row, width, 0);
+    free(row.text);
+    if (result)
+      return -1;
+    ++rows;
+    if (rows == limit && probe.option <= active && body->option != active) {
+      body->option = active;
+      break;
+    }
+  }
+  return rows;
+}
+
 static int sl_dialog_line(sl_render_t *render, const char *text,
                           const char *style, int indent) {
   sl_row_t *row;
@@ -3433,7 +3513,7 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
   const char *keys, *detail = form ? form->error : NULL;
   int width = render->width;
   int available = sl_terminal_height(impl) - 2;
-  int overflow, header = available > 1;
+  int overflow, header = available > 1, preset_rows = 0;
   char label[300];
   if (sl_dialog_text_init(impl, &body, width) != 0)
     return -1;
@@ -3444,7 +3524,7 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
                    field->required ? " *" : "");
     detail = label;
   }
-  if (field && field->type == SL_FORM_TEXT && field->option_count)
+  if (sl_dialog_presets(form))
     keys = width >= 58
                ? "Alt+A next · ↑/↓ or Ctrl+P/N move · Enter send · Esc chat"
                : "↑/↓ move · Enter send";
@@ -3460,6 +3540,12 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
   if (header && sl_render_new_row_at(render, 0, 0) != 0)
     return -1;
   available -= render->count + 1 + (detail != NULL);
+  if (body.presets) {
+    preset_rows = sl_dialog_preset_window(&body, width, available);
+    if (preset_rows < 0)
+      return -1;
+    available -= preset_rows;
+  }
   if (available > 3 && body.title) {
     if (sl_render_new_row_at(render, 0, 0) != 0 ||
         sl_dialog_body_row(&body, &render->rows[render->count - 1], width, 0) !=
@@ -3475,13 +3561,22 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
       return -1;
     --available;
   }
-  overflow = body.title != NULL || body.remaining != 0;
+  overflow = body.title != NULL || body.remaining != 0 || body.option != 0;
+  if (available > 0 && sl_dialog_line(render, "", "", 0) != 0)
+    return -1;
+  while (preset_rows-- > 0 && body.option < body.preset_count) {
+    if (sl_dialog_presets(form) && body.option == body.selected && !body.offset)
+      render->preset_cursor = render->count + 1;
+    if (sl_render_new_row_at(render, 0, 0) ||
+        sl_dialog_preset_row(&body, &render->rows[render->count - 1], width, 0))
+      return -1;
+  }
+  if (body.option < body.preset_count)
+    overflow = 1;
   if (form)
     form->overflow = overflow;
   else
     impl->prompt_queue.approval_overflow = overflow;
-  if (available > 0 && sl_dialog_line(render, "", "", 0) != 0)
-    return -1;
   if (detail && render->count + 1 < sl_terminal_height(impl) - 2 &&
       sl_dialog_line(render, detail, body.heading_style, width > 2 ? 2 : 0) !=
           0)
@@ -3509,11 +3604,16 @@ static int sl_dialog_export_row(sl_t *self, void *context, const char **bytes,
   free(preview->row.text);
   memset(&preview->row, 0, sizeof(preview->row));
   *length = 0;
-  if (!preview->body.title && !preview->body.remaining)
+  if (preview->body.title || preview->body.remaining) {
+    if (sl_dialog_body_row(&preview->body, &preview->row, preview->width, 1))
+      return SL_ERROR_NOMEM;
+  } else if (preview->body.presets &&
+             preview->body.option < preview->body.presets->option_count) {
+    if (sl_dialog_preset_row(&preview->body, &preview->row, preview->width, 1))
+      return SL_ERROR_NOMEM;
+  } else
     return SL_OK;
-  if (sl_dialog_body_row(&preview->body, &preview->row, preview->width, 1) !=
-          0 ||
-      sl_row_append(&preview->row, "\n", 1) != 0)
+  if (sl_row_append(&preview->row, "\n", 1))
     return SL_ERROR_NOMEM;
   *bytes = preview->row.text;
   *length = preview->row.len;
@@ -3583,11 +3683,6 @@ static int sl_show_review_overflow(sl_t *self) {
 
 static const char *sl_dialog_option(const sl_form_field_t *field, size_t index,
                                     const char **value) {
-  if (field->type == SL_FORM_TEXT) {
-    *value = NULL;
-    return index == field->option_count ? "Other…"
-                                        : field->options[index].label;
-  }
   if (!index) {
     *value = "";
     return "Unset";
@@ -3632,7 +3727,7 @@ static int sl_render_dialog_buttons(sl_impl_t *impl, sl_row_t *row, int width) {
     const char *value, *label, *opening = "[ ";
     int available, cells;
     label = field ? sl_dialog_option(field, i, &value) : actions[i].label;
-    if (field && value &&
+    if (field &&
         (*value ? sl_form_contains_option(form->values[form->field], value)
                 : !*form->values[form->field]))
       opening = "[x ";
@@ -4283,7 +4378,7 @@ static int sl_render_project_input(sl_t *self, sl_render_t *render) {
   sl_completion_match_t match;
   const sl_completion_item_t *item;
   size_t prefix, overlap = 0, length, at;
-  if (sl_form_editing(impl->form)) {
+  if (sl_form_editing(impl->form) || sl_dialog_presets(impl->form)) {
     sl_form_live_t *form = impl->form;
     render->input = form->values[form->field];
     render->input_len = strlen(render->input);
@@ -4666,10 +4761,15 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
   const char *prompt_style = sl_prompt_theme_style(impl->prompt_theme);
   int modal = render->dialog;
   const char *background = modal ? sl_dialog_background : "";
-  int buttons =
-      (impl->form && !sl_form_editing(impl->form)) || sl_queue_reviewing(impl);
+  int presets = sl_dialog_presets(impl->form);
+  int buttons = (impl->form && !presets && !sl_form_editing(impl->form)) ||
+                sl_queue_reviewing(impl);
   int i;
   prompt = sl_review_editor_prompt(impl, prompt, render->width);
+  if (render->preset_cursor) {
+    render->cursor_row = render->preset_cursor - 1;
+    render->cursor_col = render->width >= 10 ? 3 : 0;
+  }
   if (!impl->form && impl->history_search_active)
     prompt = "";
   if (sl_prompt_input_style(impl, input_style, sizeof(input_style)) != 0)
@@ -4710,6 +4810,10 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
       return -1;
     if (modal && sl_row_append(row, dialog_input, strlen(dialog_input)) != 0)
       return -1;
+    if (presets && !render->input_len)
+      return sl_queue_row_append_preview(row, "Other…",
+                                         render->width - row->cols, "") ||
+             sl_dialog_fill(row, render->width, 0);
     if (buttons)
       return sl_render_dialog_buttons(impl, row, render->width) ||
              sl_dialog_fill(row, render->width, 0);
@@ -5178,7 +5282,7 @@ retry:
   if (impl->preferred_column_valid &&
       impl->preferred_column_width != render.width)
     impl->preferred_column_valid = 0;
-  if (sl_form_editing(impl->form)) {
+  if (sl_form_editing(impl->form) || sl_dialog_presets(impl->form)) {
     int saved = impl->editor_view_first;
     impl->editor_view_first = impl->form->editor_view_first;
     sl_render_page_editor(impl, &render);

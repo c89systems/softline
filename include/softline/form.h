@@ -40,7 +40,8 @@ typedef enum sl_form_type {
 typedef struct sl_form_option {
   /* 1–62 ASCII letters, digits, underscores or hyphens. */
   const char *id;
-  /* Nonempty plain UTF-8 display text up to 256 bytes. */
+  /* Nonempty UTF-8 text. Answer presets allow up to SL_FORM_VALUE_MAX bytes
+   * including newlines. Select labels are single lines up to 256 bytes. */
   const char *label;
 } sl_form_option_t;
 

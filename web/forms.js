@@ -292,28 +292,32 @@ export class FormPanel {
     const other = labels.length;
     const text = this.document.createElement('textarea');
     text.rows = 2;
-    text.placeholder = 'Type your answer';
+    text.placeholder = 'Other…';
     text.setAttribute('aria-label', 'Other answer');
     text.setAttribute('aria-describedby', error.id);
     const initial = field.initial ? labels.indexOf(field.initial) : 0;
     let index = field.writeIn?.index ?? (initial < 0 ? other : initial);
     text.value = field.writeIn?.text ?? (initial < 0 ? field.initial : '');
-    const buttons = [...labels, 'Other…'].map((label, i) => {
-      const row = this.document.createElement('label');
+    const buttons = [...labels, null].map((label, i) => {
+      const row = this.document.createElement(i === other ? 'div' : 'label');
+      row.className = 'answer-choice';
       const radio = this.document.createElement('input');
       radio.type = 'radio';
       radio.name = 'answer-' + field.field;
       radio.setAttribute('aria-describedby', error.id);
       radio.addEventListener('click', () => select(i));
-      row.append(radio, this.document.createTextNode(label));
+      row.append(radio);
+      if (i === other) {
+        radio.setAttribute('aria-label', 'Other answer');
+        row.append(text);
+      } else row.append(this.document.createTextNode(label));
       element.append(row);
       return radio;
     });
-    element.append(text);
     const select = (i, focus = true) => {
       index = i;
       buttons.forEach((radio, at) => { radio.checked = at === i; });
-      text.hidden = i !== other;
+      text.tabIndex = i === other ? 0 : -1;
       buttons[other].tabIndex = i === other ? -1 : 0;
       field.input = i === other ? text : buttons[i];
       if (focus) {
@@ -321,6 +325,7 @@ export class FormPanel {
         field.input.focus();
       }
     };
+    text.addEventListener('focus', () => { if (index !== other) select(other, false); });
     text.addEventListener('input', () => this.fieldError(field, ''));
     field.move = step => select((index + step + buttons.length) % buttons.length);
     field.read = () => index === other ? text.value : labels[index];

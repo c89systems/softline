@@ -156,7 +156,11 @@
 #request-fields > div { display: grid; gap: 4px; }
 #request-fields fieldset { margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
 #request-fields fieldset label { display: flex; gap: 8px; align-items: baseline; margin: 3px 0; }
-#request-fields input[type=radio] { accent-color: var(--accent); }
+#request-fields fieldset:has(.answer-choice) { min-width: 0; }
+#request-fields fieldset .answer-choice { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+#request-fields .answer-choice:has(:checked) { color: var(--accent); }
+#request-fields input[type=radio] { accent-color: var(--accent); flex: none; margin-top: 0.4em; }
+#request-fields .answer-choice textarea { min-width: 0; field-sizing: content; min-height: 2.5em; max-height: 24dvh; }
 #request-fields input:not([type=checkbox]):not([type=radio]), #request-fields select, #request-fields textarea {
   width: 100%;
   padding: 8px;
