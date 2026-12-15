@@ -336,7 +336,11 @@ queue. Open a review with its button or use Alt+A to cycle and Escape to
 return to chat. Each question keeps its draft and selection while cycling.
 The conversation and editor continue while forms are pending. Confirmation
 previews are literal. A request with an `answer` action renders the question
-as Markdown and shows a themed answer editor. Enter sends from that editor.
+as Markdown and shows a themed answer editor. With `form_option` events on
+its single text field, the editor offers the option labels followed by an
+editable **Other…** choice. Use ↑/↓ to move. Selecting **Other…** focuses
+the text area immediately. Enter sends the selected label or the typed
+answer as the field text. Shift+Enter inserts a newline in the text area.
 Click an approval action, or use h/l or the arrow keys to reach it and `x`
 to choose. The browser sends one `form_result` action
 with `id` and `choice`. Collecting actions

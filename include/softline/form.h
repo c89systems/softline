@@ -11,7 +11,7 @@ extern "C" {
 
 /* Maximum fields per form, including optional fields. */
 #define SL_FORM_FIELDS_MAX 12u
-/* Maximum options in one select field. */
+/* Maximum options per field, excluding the built-in Other choice. */
 #define SL_FORM_OPTIONS_MAX 32u
 /* Maximum explicit actions per form. */
 #define SL_FORM_ACTIONS_MAX 9u
@@ -22,7 +22,7 @@ extern "C" {
 
 /* Field type. Result values use the corresponding UTF-8 representation. */
 typedef enum sl_form_type {
-  /* Plain text, including newlines. */
+  /* Plain text, including newlines. Answer questions may offer presets. */
   SL_FORM_TEXT = 0,
   /* Decimal number in JSON syntax, independent of locale. */
   SL_FORM_NUMBER,
@@ -54,11 +54,16 @@ typedef struct sl_form_field {
   sl_form_type_t type;
   /* Nonzero requires a value when collecting fields. */
   int required;
-  /* Optional default in the result representation for this type. */
+  /* Optional default in the result representation for this type. A preset
+   * question starts on the first option unless initial names a label or
+   * supplies a nonempty write-in answer. */
   const char *initial;
-  /* Options for a select field, otherwise NULL. */
+  /* Select options or suggested answers for an SL_FORM_ANSWER text field.
+   * Suggested answers return the label as text and add an editable Other
+   * choice at the end. Use NULL for a plain text editor. */
   const sl_form_option_t *options;
-  /* Number of options, zero for other field types. */
+  /* Number of host options, excluding Other. Zero for fields without options.
+   */
   size_t option_count;
 } sl_form_field_t;
 
@@ -70,7 +75,8 @@ typedef enum sl_form_action_kind {
   SL_FORM_DECLINE,
   /* Return an explicit cancellation choice with no values. */
   SL_FORM_CANCEL,
-  /* Collect a conversational answer. Allows Enter in its one text field. */
+  /* Collect one text answer. Enter sends the highlighted label or typed text.
+   */
   SL_FORM_ANSWER
 } sl_form_action_kind_t;
 

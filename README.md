@@ -187,6 +187,13 @@ fields and actions. Use h/l or the arrow keys to navigate buttons and `x`
 to activate the focused button. Space selects a value in a choice field.
 Call `sl_form_close()` after the result or when the host withdraws the request.
 
+To suggest answers, set `options` and `option_count` on the single
+`SL_FORM_TEXT` field of an `SL_FORM_ANSWER` question. Softline adds **Other…**
+after the presets. Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n
+also move. On **Other…**, type immediately. Enter sends the highlighted
+label or typed text in one press. Moving away and back keeps the write-in
+draft. Use `SL_FORM_SELECT` for a closed list of option IDs.
+
 On the WebUI, send the same descriptor with `sl_www_show_form()` to the
 selected peer. Decode responses with `sl_www_form_result()`. The host binds
 each decision to its pending request and authorized peer and owns any resulting
@@ -197,7 +204,8 @@ See the [form event contract](docs/web-frontend.md#host-forms).
 
 The web demos schedule automatic samples after the first completed response.
 In the remote demo, the queue owner shares pending requests with the TUI and
-both browser listeners. Use `/form approval`, `/form question`, `/form fields`,
+both browser listeners. Try `/form choice` for the branch presets and write-in
+answer. Use `/form approval`, `/form question`, `/form fields`,
 or `/form yes-no` to open a sample immediately. Set `CHAT_FORM_DEMO=0` when
 starting the local demo or queue owner to disable automatic samples. Approval
 samples use example recipients and attachments.

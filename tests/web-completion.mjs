@@ -542,6 +542,39 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     ui.get('request-actions').children[1].click();
     assert(results()[1]?.get('choice') === 'exit' && results()[1].get('f_answer') === undefined, 'cancel sent field values');
   });
+  for (const [initial, expected] of [['', 'Beta'], ['Beta', 'Alpha'], ['custom', 'custom!'], ['', 'nhlp']]) {
+    await check('one Enter submits choice question ' + expected, ui => {
+      const id = 'choice', field = 'branch';
+      ui.event({ type: 'form_begin', id, source: 'Chat' });
+      ui.event({ type: 'form_field', id, field, label: 'Branch', initial, required: '1', kind: 'text' });
+      for (const [option, label] of [['a', 'Alpha'], ['b', 'Beta']])
+        ui.event({ type: 'form_option', id, field, option, label });
+      ui.event({ type: 'form_action', id, choice: 'reply', label: 'Answer', kind: 'answer' });
+      ui.event({ type: 'form_end', id });
+      const panel = ui.get('request-form'), open = () => ui.get('request-list').children[0].click();
+      const key = (key, ctrlKey = false) => panel.fire('keydown', { key, ctrlKey, target: ui.document.activeElement });
+      const results = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
+      open();
+      if (expected === 'Beta') key('ArrowDown');
+      if (expected === 'Alpha') key('p');
+      if (expected === 'custom!') ui.document.activeElement.value += '!';
+      if (expected === 'nhlp') {
+        key('ArrowUp');
+        assert(ui.document.activeElement.tagName === 'TEXTAREA', 'Other did not accept typing immediately');
+        key('Enter');
+        assert(!results().length, 'empty required answer sent');
+        ui.document.activeElement.value = expected;
+        key('p', true);
+        assert(ui.document.activeElement.checked, 'Ctrl+P did not select a preset');
+        key('Escape');
+        open();
+        key('n', true);
+        assert(ui.document.activeElement.value === expected, 'switching lost the write-in draft');
+      }
+      key('Enter');
+      assert(results().length === 1 && results()[0].get('f_branch') === expected, 'wrong answer');
+    });
+  }
   await check('requests queue without stealing focus and Enter sends an answer', ui => {
     function show(id, answer = false) {
       ui.event({ type: 'form_begin', id, source: id });

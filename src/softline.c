@@ -3290,8 +3290,12 @@ static const sl_form_field_t *sl_dialog_field(const sl_form_live_t *form) {
              : NULL;
 }
 
-static const char *sl_review_editor_prompt(sl_impl_t *impl,
-                                           const char *prompt) {
+static const char *sl_review_editor_prompt(sl_impl_t *impl, const char *prompt,
+                                           int width) {
+  const sl_form_field_t *field = sl_dialog_field(impl->form);
+  if (field && field->type == SL_FORM_TEXT && field->option_count &&
+      sl_form_editing(impl->form) && width >= 16)
+    return "? Other: ";
   return impl->form || sl_queue_reviewing(impl) ? "? " : prompt;
 }
 
@@ -3440,7 +3444,11 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
                    field->required ? " *" : "");
     detail = label;
   }
-  if (field && sl_form_editing(form))
+  if (field && field->type == SL_FORM_TEXT && field->option_count)
+    keys = width >= 58
+               ? "Alt+A next · ↑/↓ or Ctrl+P/N move · Enter send · Esc chat"
+               : "↑/↓ move · Enter send";
+  else if (field && sl_form_editing(form))
     keys = body.question ? "Alt+A next · Enter send · Esc chat"
                          : "Alt+A next · Enter/Tab next · Esc chat";
   else if (field)
@@ -3575,6 +3583,11 @@ static int sl_show_review_overflow(sl_t *self) {
 
 static const char *sl_dialog_option(const sl_form_field_t *field, size_t index,
                                     const char **value) {
+  if (field->type == SL_FORM_TEXT) {
+    *value = NULL;
+    return index == field->option_count ? "Other…"
+                                        : field->options[index].label;
+  }
   if (!index) {
     *value = "";
     return "Unset";
@@ -3619,7 +3632,7 @@ static int sl_render_dialog_buttons(sl_impl_t *impl, sl_row_t *row, int width) {
     const char *value, *label, *opening = "[ ";
     int available, cells;
     label = field ? sl_dialog_option(field, i, &value) : actions[i].label;
-    if (field &&
+    if (field && value &&
         (*value ? sl_form_contains_option(form->values[form->field], value)
                 : !*form->values[form->field]))
       opening = "[x ";
@@ -4388,7 +4401,7 @@ static int sl_render_layout(sl_t *self, const char *prompt,
              sl_render_append_status_message(self, render, width) != 0 ||
              sl_render_append_statusline(self, render, width) != 0)
     return -1;
-  prompt = sl_review_editor_prompt(impl, prompt);
+  prompt = sl_review_editor_prompt(impl, prompt, render->width);
   /* A search query is persistent chrome, not part of the scrollable result.
    * Keeping it on one bounded row also handles a query as wide as the PTY. */
   if (!impl->form && impl->history_search_active && prompt) {
@@ -4656,7 +4669,7 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
   int buttons =
       (impl->form && !sl_form_editing(impl->form)) || sl_queue_reviewing(impl);
   int i;
-  prompt = sl_review_editor_prompt(impl, prompt);
+  prompt = sl_review_editor_prompt(impl, prompt, render->width);
   if (!impl->form && impl->history_search_active)
     prompt = "";
   if (sl_prompt_input_style(impl, input_style, sizeof(input_style)) != 0)
@@ -4664,7 +4677,7 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
   if (modal &&
       sl_dialog_body_style(impl, dialog_input, sizeof(dialog_input)) != 0)
     return -1;
-  if (modal && prompt && !strcmp(prompt, "? ")) {
+  if (modal && prompt && !strncmp(prompt, "? ", 2)) {
     if (sl_dialog_accent(impl, SL_THEME_COLOR_ELEMENT_0, question_prompt,
                          sizeof(question_prompt)) != 0)
       return -1;

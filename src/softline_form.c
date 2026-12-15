@@ -11,7 +11,8 @@ static int sl_form_text_field(const sl_form_field_t *field) {
 
 int sl_form_editing(const sl_form_live_t *form) {
   return form && form->focus && form->focus <= form->request->field_count &&
-         sl_form_text_field(&form->request->fields[form->field]);
+         sl_form_text_field(&form->request->fields[form->field]) &&
+         form->option == form->request->fields[form->field].option_count;
 }
 
 static void sl_form_select_focus(sl_form_live_t *form, size_t focus) {
@@ -19,7 +20,9 @@ static void sl_form_select_focus(sl_form_live_t *form, size_t focus) {
   if (focus && focus <= form->request->field_count) {
     form->field = focus - 1;
     form->cursor = strlen(form->values[form->field]);
-    form->option = 0;
+    if (form->request->fields[form->field].type != SL_FORM_TEXT ||
+        !form->request->fields[form->field].option_count)
+      form->option = 0;
     form->editor_view_first = 0;
   }
 }
@@ -251,6 +254,24 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
       return sl_form_edit_key(form, key, bytes, length, 1);
     return SL_OK;
   }
+  /* A choice question keeps the write-in draft in values[0]. The
+   * highlighted preset supplies its label only at submission time. */
+  if (form->focus == 1 && fields &&
+      form->request->fields[0].type == SL_FORM_TEXT &&
+      form->request->fields[0].option_count) {
+    size_t last = form->request->fields[0].option_count;
+    int preset = form->option < last;
+    int previous = key == SL_KEY_UP || key == SL_KEY_CTRL_P ||
+                   (preset && (key == SL_KEY_LEFT || key == 'h' || key == 'p'));
+    int next = key == SL_KEY_DOWN || key == SL_KEY_CTRL_N ||
+               (preset && (key == SL_KEY_RIGHT || key == 'l' || key == 'n'));
+    if (previous || next) {
+      form->option = (form->option + (previous ? last : 1)) % (last + 1);
+      free(form->errors[0]);
+      form->errors[0] = NULL;
+      return SL_OK;
+    }
+  }
   switch (key) {
   case SL_KEY_ESCAPE:
     sl_form_set_active(impl, NULL);
@@ -265,7 +286,7 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
     size_t offset = key == SL_KEY_BACKTAB ? positions - 1 : 1;
     if (key == SL_KEY_ENTER) {
       const sl_form_action_t *answer;
-      if (!sl_form_editing(form))
+      if (!form->focus || form->focus > fields)
         break;
       answer = sl_form_answer_action(form->request);
       if (answer) {
@@ -273,6 +294,8 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
           return sl_form_choose(form, answer);
         break;
       }
+      if (!sl_form_editing(form))
+        break;
     }
     sl_form_select_focus(form, 1 + (form->focus - 1 + offset) % positions);
     break;
@@ -280,6 +303,9 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
   default:
     if (sl_form_editing(form))
       return sl_form_edit_key(form, key, bytes, length, 0);
+    if (form->focus && form->focus <= fields &&
+        form->request->fields[form->field].type == SL_FORM_TEXT)
+      return SL_OK;
     if (form->focus && form->focus <= fields)
       return sl_form_select_key(form, form->focus - 1, key);
     if (form->focus > fields) {
@@ -422,14 +448,15 @@ sl_form_answer_action(const sl_form_request_t *request) {
   return NULL;
 }
 
-static int field_valid(const sl_form_field_t *field) {
+static int field_valid(const sl_form_field_t *field, int answer) {
   size_t i, j;
   int select =
       field->type == SL_FORM_SELECT || field->type == SL_FORM_MULTI_SELECT;
   if (!sl_form_id_valid(field->id) || !display_text(field->label, 256) ||
       field->type < SL_FORM_TEXT || field->type > SL_FORM_MULTI_SELECT ||
       (select && (!field->options || !field->option_count)) ||
-      (!select && field->option_count) ||
+      (!select && field->option_count &&
+       (!answer || field->type != SL_FORM_TEXT || !field->options)) ||
       field->option_count > SL_FORM_OPTIONS_MAX)
     return 0;
   for (i = 0; i < field->option_count; ++i) {
@@ -458,7 +485,8 @@ int sl_form_request_valid(const sl_form_request_t *request) {
       (request->action_count && !request->actions))
     return 0;
   for (i = 0; i < request->field_count; ++i) {
-    if (!field_valid(&request->fields[i]))
+    if (!field_valid(&request->fields[i],
+                     sl_form_answer_action(request) != NULL))
       return 0;
     for (j = 0; j < i; ++j)
       if (!strcmp(request->fields[i].id, request->fields[j].id))
@@ -579,6 +607,9 @@ static int sl_form_choose(sl_form_live_t *form,
   int rc;
   for (i = 0; i < form->request->field_count; ++i)
     values[i] = form->values[i];
+  if (action->kind == SL_FORM_ANSWER &&
+      form->option < form->request->fields[0].option_count)
+    values[0] = form->request->fields[0].options[form->option].label;
   rc = sl_form_collect(form->request, action, values, &result, &i);
   if (rc != SL_OK) {
     const sl_form_field_t *field = &form->request->fields[i];
@@ -636,6 +667,15 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
   form->context = context;
   for (i = 0; i < request->field_count; ++i) {
     const char *initial = request->fields[i].initial;
+    const sl_form_field_t *field = &request->fields[i];
+    if (field->type == SL_FORM_TEXT && field->option_count && initial &&
+        *initial) {
+      while (form->option < field->option_count &&
+             strcmp(initial, field->options[form->option].label))
+        ++form->option;
+      if (form->option < field->option_count)
+        initial = NULL;
+    }
     form->values[i] = strdup(initial ? initial : "");
     if (!form->values[i]) {
       close_form(self);

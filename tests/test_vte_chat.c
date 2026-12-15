@@ -1252,8 +1252,14 @@ static int dialog_case(const char *example) {
   struct snapshot s;
   int failed = 0;
   REQUIRE(start_chat(&c, example, "gruvbox", 24, 4) == 0);
-  send_input(&c, "background work\r");
-  REQUIRE(wait_frame(&c, NULL, NULL, -1, 3) == 0);
+  send_input(&c, "/form choice\r");
+  REQUIRE(wait_visible(&c, "1 pending") == 0);
+  send_input(&c, "\033a");
+  REQUIRE(wait_visible(&c, "[ Other… ]") == 0);
+  send_input(&c, "\033[Acustom");
+  REQUIRE(wait_visible(&c, "? Other: custom") == 0);
+  send_input(&c, "\r");
+  REQUIRE(wait_frame(&c, NULL, "> \n", 0, 3) == 0);
   send_input(&c, "/form approval\r/form question\r");
   REQUIRE(wait_frame(&c, "2 pending", "> \n", 0, 3) == 0);
   send_input(&c, "unsent draft");

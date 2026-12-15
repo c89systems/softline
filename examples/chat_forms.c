@@ -41,6 +41,10 @@ static const char branch_question[] =
     "`trunk`, I'll include the fix and rerun the checks.";
 static const sl_form_field_t branch_answer[] = {
     {"answer", "Branch", SL_FORM_TEXT, 1, NULL, NULL, 0}};
+static const sl_form_option_t branches[] = {{"trunk", "trunk"},
+                                            {"maintenance", "maintenance"}};
+static const sl_form_field_t branch_choice[] = {
+    {"answer", "Branch", SL_FORM_TEXT, 1, NULL, branches, 2}};
 static const sl_form_action_t answer_choices[] = {
     {"answer", "Send answer", SL_FORM_ANSWER},
     {"cancel", "Cancel", SL_FORM_CANCEL}};
@@ -70,7 +74,9 @@ static const sl_form_request_t samples[] = {
     {NULL, "Build service (demo)", "Configure a simulated verification run.",
      dry_run_fields, 6, NULL, 0},
     {NULL, "Build service (demo)", "Run the simulated check again?", NULL, 0,
-     yes_no, 2}};
+     yes_no, 2},
+    {NULL, "Chat (demo)", branch_question, branch_choice, 1, answer_choices,
+     2}};
 
 static int form_reply(void *context, const sl_form_result_t *result) {
   struct example_form *form = context;
@@ -79,7 +85,7 @@ static int form_reply(void *context, const sl_form_result_t *result) {
   int status;
   if (!form->request.id || form->completed || strcmp(form->id, result->id))
     return SL_ERROR_CONFLICT;
-  if (form->request.fields == branch_answer && result->count) {
+  if (form->request.actions == answer_choices && result->count) {
     char *formatted;
     status = sl_format_answer_prompt(form->request.message,
                                      result->values[0].text, &formatted);
@@ -396,9 +402,11 @@ int demo_forms_command(demo_forms_t *demo, const char *text,
     variant = 2;
   else if (!strcmp(text, "/form yes-no"))
     variant = 3;
+  else if (!strcmp(text, "/form choice"))
+    variant = 4;
   else
     return notice(demo->context,
-                  "Usage: /form [approval|question|fields|yes-no]");
+                  "Usage: /form [approval|question|choice|fields|yes-no]");
   return publish(demo, variant) == SL_OK
              ? SL_OK
              : notice(demo->context, "A form cannot open right now.");

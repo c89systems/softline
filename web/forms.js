@@ -59,9 +59,20 @@ export class FormPanel {
         }
         return;
       }
+      const field = this.active?.fields.values().next().value;
+      if (field?.move && event.target === field.input && !event.altKey && !event.metaKey && !event.shiftKey) {
+        const key = event.ctrlKey ? 'Ctrl+' + event.key.toLowerCase() : event.key;
+        const editing = field.input.tagName === 'TEXTAREA';
+        const prev = ['ArrowUp', 'Ctrl+p'].includes(key) || (!editing && ['ArrowLeft', 'h', 'p'].includes(key));
+        const next = ['ArrowDown', 'Ctrl+n'].includes(key) || (!editing && ['ArrowRight', 'l', 'n'].includes(key));
+        if (prev || next) {
+          event.preventDefault();
+          field.move(prev ? -1 : 1);
+          return;
+        }
+      }
       if (event.key !== 'Enter') return;
       const answer = this.active?.actions.find(action => action.kind === 'answer');
-      const field = this.active?.fields.values().next().value;
       if (answer && !event.shiftKey && event.target === field?.input) {
         event.preventDefault();
         if (!event.repeat) this.choose(answer);
@@ -92,7 +103,7 @@ export class FormPanel {
       for (const form of this.requests.values()) {
         const entries = [...form.fields];
         if (form.pending || (!form.restoredDraft && !entries.some(([, field]) => field.read))) continue;
-        const fields = entries.map(([id, field]) => [id, field.initial, field.selection]);
+        const fields = entries.map(([id, field]) => [id, field.initial, field.selection, field.writeIn]);
         this.drafts.set(form.id, { signature: form.signature, fields });
       }
     }
@@ -105,6 +116,7 @@ export class FormPanel {
     if (this.active) {
       for (const field of this.active.fields.values()) {
         field.initial = field.read();
+        if (field.capture) field.writeIn = field.capture();
         field.errorText = field.error.textContent;
         if (field.input.tagName === 'TEXTAREA')
           field.selection = [field.input.selectionStart, field.input.selectionEnd, field.input.selectionDirection];
@@ -191,7 +203,7 @@ export class FormPanel {
         break;
       case 'form_option': {
         const field = form.fields.get(event.field);
-        if (!field || !['select', 'multi'].includes(field.kind) ||
+        if (!field || !['text', 'select', 'multi'].includes(field.kind) ||
             !validId(event.option) || field.options.length >= 32 ||
             field.options.some(option => option.id === event.option))
           this.staging = null;
@@ -209,11 +221,13 @@ export class FormPanel {
         if (form.actions.length && !this.requests.has(form.id)) {
           form.kind = form.actions.some(action => action.kind === 'answer')
             ? 'Question' : form.fields.size ? 'Form' : 'Approval';
+          if ([...form.fields.values()].some(field => field.kind === 'text' && field.options.length) &&
+              (form.kind !== 'Question' || form.fields.size !== 1)) return;
           form.signature = formSignature(form);
           const draft = this.drafts.get(form.id);
           if (draft && draft.signature === form.signature) {
-            for (const [id, initial, selection] of draft.fields)
-              Object.assign(form.fields.get(id), { initial, selection });
+            for (const [id, initial, selection, writeIn] of draft.fields)
+              Object.assign(form.fields.get(id), { initial, selection, writeIn });
             form.restoredDraft = true;
           } else this.drafts.delete(form.id);
           this.requests.set(form.id, form);
@@ -268,14 +282,57 @@ export class FormPanel {
     const field = form.fields.values().next().value;
     if (answer && field && !form.pending) {
       field.input.focus({ preventScroll: true });
-      if (field.selection) field.input.setSelectionRange(...field.selection);
+      if (field.selection && field.input.tagName === 'TEXTAREA')
+        field.input.setSelectionRange(...field.selection);
     } else this.message.focus({ preventScroll: true });
+  }
+
+  renderAnswerChoices(field, element, error) {
+    const labels = field.options.map(option => option.label);
+    const other = labels.length;
+    const text = this.document.createElement('textarea');
+    text.rows = 2;
+    text.placeholder = 'Type your answer';
+    text.setAttribute('aria-label', 'Other answer');
+    text.setAttribute('aria-describedby', error.id);
+    const initial = field.initial ? labels.indexOf(field.initial) : 0;
+    let index = field.writeIn?.index ?? (initial < 0 ? other : initial);
+    text.value = field.writeIn?.text ?? (initial < 0 ? field.initial : '');
+    const buttons = [...labels, 'Other…'].map((label, i) => {
+      const row = this.document.createElement('label');
+      const radio = this.document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'answer-' + field.field;
+      radio.setAttribute('aria-describedby', error.id);
+      radio.addEventListener('click', () => select(i));
+      row.append(radio, this.document.createTextNode(label));
+      element.append(row);
+      return radio;
+    });
+    element.append(text);
+    const select = (i, focus = true) => {
+      index = i;
+      buttons.forEach((radio, at) => { radio.checked = at === i; });
+      text.hidden = i !== other;
+      buttons[other].tabIndex = i === other ? -1 : 0;
+      field.input = i === other ? text : buttons[i];
+      if (focus) {
+        this.fieldError(field, '');
+        field.input.focus();
+      }
+    };
+    text.addEventListener('input', () => this.fieldError(field, ''));
+    field.move = step => select((index + step + buttons.length) % buttons.length);
+    field.read = () => index === other ? text.value : labels[index];
+    field.capture = () => ({ index, text: text.value });
+    select(index, false);
   }
 
   renderField(field) {
     const multi = field.kind === 'multi', select = field.kind === 'select' || field.kind === 'boolean';
-    const element = this.document.createElement(multi ? 'fieldset' : 'div');
-    const label = this.document.createElement(multi ? 'legend' : 'label');
+    const presets = field.kind === 'text' && field.options.length && this.active.kind === 'Question';
+    const element = this.document.createElement(multi || presets ? 'fieldset' : 'div');
+    const label = this.document.createElement(multi || presets ? 'legend' : 'label');
     const error = this.document.createElement('p');
     const id = `request-field-${field.field}`;
     label.textContent = field.required === '1' ? `${field.label} (required)` : field.label;
@@ -283,7 +340,10 @@ export class FormPanel {
     error.className = 'request-field-error';
     error.setAttribute('role', 'status');
     field.error = error;
-    if (multi) {
+    if (presets) {
+      element.append(label);
+      this.renderAnswerChoices(field, element, error);
+    } else if (multi) {
       const initial = new Set((field.initial || '').split('\n'));
       element.append(label);
       const choices = field.options.map(option => {

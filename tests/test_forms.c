@@ -68,6 +68,11 @@ static const sl_form_request_t other_question = {
     answer_action,
     1};
 
+static const sl_form_field_t preset_field = {
+    "answer", "Branch", SL_FORM_TEXT, 1, NULL, options, 2};
+static const sl_form_request_t preset_question = {
+    "preset", "Chat", "Choose a branch", &preset_field, 1, answer_action, 1};
+
 typedef struct {
   int begin, text, fields, options, actions, end, fail_after, frames;
   int saw_approve, saw_dismiss, saw_error;
@@ -138,6 +143,13 @@ static int web_forms(void) {
   CHECK(sl_www_show_form(wire_write, &wire, &request) == SL_OK);
   CHECK(wire.begin == 1 && wire.text == 1 && wire.fields == 6 &&
         wire.options == 4 && wire.actions == 3 && wire.end == 1);
+  wire_t choices = {.fail_after = -1};
+  CHECK(sl_www_show_form(wire_write, &choices, &preset_question) == SL_OK &&
+        choices.fields == 1 && choices.options == 2 && choices.actions == 1 &&
+        choices.end == 1);
+  sl_form_request_t invalid = preset_question;
+  invalid.actions = actions;
+  CHECK(sl_www_show_form(wire_write, &choices, &invalid) == SL_ERROR_INVALID);
   wire.fail_after = wire.frames + 1;
   CHECK(sl_www_show_form(wire_write, &wire, &request) == SL_ERROR_NOT_READY &&
         wire.end == 1);
@@ -215,12 +227,29 @@ typedef struct {
   int master, phase, calls, previews, failed, live_output;
   sl_t *editor;
   sl_form_t *form, *confirmation, *question, *other_question;
+  const char *expected_answer;
 } native_t;
+
+static const struct {
+  const char *initial, *keys, *answer;
+} preset_cases[] = {{NULL, "\033a\r", "Alpha"},
+                    {NULL, "\033a\033[B\r", "Beta"},
+                    {"Beta", "\033ap\r", "Alpha"},
+                    {NULL, "\033ann\rnhl\033[D\020\016p\r", "nhpl"},
+                    {"custom", "\033ax\r", "customx"},
+                    {NULL, "\033a\033[Ahello\033a\033a!\r", "hello!"}};
 
 static int native_action(void *context, const sl_form_result_t *result) {
   native_t *host = context;
   if (strcmp(sl_buffer(host->editor), "unsent") || sl_cursor(host->editor) != 2)
     host->failed = 1;
+  if (!strcmp(result->id, preset_question.id)) {
+    if (strcmp(result->action, "reply") || result->count != 1 ||
+        strcmp(result->values[0].text, host->expected_answer))
+      host->failed = 1;
+    ++host->calls;
+    return SL_OK;
+  }
   if (!strcmp(result->id, confirmation.id)) {
     if (strcmp(result->action, "cancel") || result->count)
       host->failed = 1;
@@ -405,6 +434,23 @@ static void native_idle(sl_t *editor, void *context) {
   }
 }
 
+typedef struct {
+  native_t *host;
+  const char *keys;
+} preset_input_t;
+
+static void preset_idle(sl_t *editor, void *context) {
+  preset_input_t *input = context;
+  const char *keys = input->keys;
+  if (keys && sl_set_buffer(editor, "unsent") == SL_OK &&
+      sl_set_cursor(editor, 2) == SL_OK &&
+      write(input->host->master, keys, strlen(keys)) == (ssize_t)strlen(keys)) {
+    input->keys = NULL;
+    return;
+  }
+  (void)sl_cancel(editor);
+}
+
 static int native_read(int master, int slave, int live_output) {
   native_t host = {0};
   sl_config_t config;
@@ -438,6 +484,22 @@ static int native_read(int master, int slave, int live_output) {
   line = sl_readline(host.editor, "> ");
   CHECK(!host.failed && host.calls == 5 && line && !strcmp(line, "unsent"));
   sl_free_string(host.editor, line);
+  for (size_t i = 0; i < sizeof(preset_cases) / sizeof(*preset_cases); ++i) {
+    sl_form_field_t field = preset_field;
+    sl_form_request_t choice = preset_question;
+    sl_form_t *form;
+    preset_input_t input = {&host, preset_cases[i].keys};
+    host.calls = 0;
+    host.expected_answer = preset_cases[i].answer;
+    field.initial = preset_cases[i].initial;
+    choice.fields = &field;
+    CHECK(sl_form_open(host.editor, &choice, native_action, NULL, &host,
+                       &form) == SL_OK);
+    CHECK(sl_set_idle_callback(host.editor, preset_idle, &input) == SL_OK);
+    line = sl_readline(host.editor, "> ");
+    CHECK(!line && !host.failed && host.calls == 1);
+    sl_form_close(form);
+  }
   if (live_output)
     CHECK(sl_output_stream_end(host.editor) == SL_OK);
   sl_destroy(host.editor);
@@ -488,6 +550,8 @@ static int native_forms(int live_output) {
     const char *attachment = strstr(output, "Attachment: final.pdf");
     CHECK(agent && attachment && agent < attachment);
   }
+  CHECK(strstr(output, "[ Alpha ]") && strstr(output, "[ Other… ]") &&
+        strstr(output, "? Other: "));
   CHECK(
       strstr(output, "Test server") && strstr(output, "Full text above") &&
       strstr(output, "Agent output during review") &&

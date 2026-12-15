@@ -156,7 +156,8 @@
 #request-fields > div { display: grid; gap: 4px; }
 #request-fields fieldset { margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
 #request-fields fieldset label { display: flex; gap: 8px; align-items: baseline; margin: 3px 0; }
-#request-fields input:not([type=checkbox]), #request-fields select, #request-fields textarea {
+#request-fields input[type=radio] { accent-color: var(--accent); }
+#request-fields input:not([type=checkbox]):not([type=radio]), #request-fields select, #request-fields textarea {
   width: 100%;
   padding: 8px;
   border: 1px solid var(--line);
