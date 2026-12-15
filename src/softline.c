@@ -3331,8 +3331,7 @@ typedef struct {
   size_t remaining;
   int question;
   const sl_form_field_t *presets;
-  const char *write_in;
-  size_t option, offset, selected, preset_count;
+  size_t option, offset, selected;
   char heading_style[48], text_style[48];
 } sl_dialog_text_t;
 
@@ -3347,13 +3346,6 @@ static int sl_dialog_text_init(sl_impl_t *impl, sl_dialog_text_t *body,
       if (form->request->fields[0].option_count) {
         body->presets = form->request->fields;
         body->selected = form->option;
-        body->preset_count = body->presets->option_count;
-        /* When Tab moves to the actions, the editor row becomes a button
-         * row. Keep the write-in visible as part of the list. */
-        if (!sl_dialog_field(form)) {
-          body->write_in = *form->values[0] ? form->values[0] : "Other…";
-          ++body->preset_count;
-        }
       }
     }
     body->title = body->question ? NULL : form->request->source;
@@ -3413,9 +3405,7 @@ static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row, int width,
  * first word. Scrollback carries the choices without a stale selection. */
 static int sl_dialog_preset_row(sl_dialog_text_t *body, sl_row_t *row,
                                 int width, int scrollback) {
-  const char *label = body->option < body->presets->option_count
-                          ? body->presets->options[body->option].label
-                          : body->write_in;
+  const char *label = body->presets->options[body->option].label;
   const char *text = label + body->offset;
   int active = !scrollback && body->option == body->selected;
   int indent = width >= 10 ? 6 : width > 2 ? 2 : 0;
@@ -3450,7 +3440,7 @@ static int sl_dialog_preset_row(sl_dialog_text_t *body, sl_row_t *row,
 static int sl_dialog_preset_window(sl_dialog_text_t *body, int width,
                                    int limit) {
   sl_dialog_text_t probe = *body;
-  size_t count = body->preset_count;
+  size_t count = body->presets->option_count;
   size_t active = body->selected < count ? body->selected : count - 1;
   int rows = 0;
   if (limit <= 0)
@@ -3564,14 +3554,14 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
   overflow = body.title != NULL || body.remaining != 0 || body.option != 0;
   if (available > 0 && sl_dialog_line(render, "", "", 0) != 0)
     return -1;
-  while (preset_rows-- > 0 && body.option < body.preset_count) {
-    if (sl_dialog_presets(form) && body.option == body.selected && !body.offset)
+  while (preset_rows-- > 0 && body.option < body.presets->option_count) {
+    if (body.option == body.selected && !body.offset)
       render->preset_cursor = render->count + 1;
     if (sl_render_new_row_at(render, 0, 0) ||
         sl_dialog_preset_row(&body, &render->rows[render->count - 1], width, 0))
       return -1;
   }
-  if (body.option < body.preset_count)
+  if (body.presets && body.option < body.presets->option_count)
     overflow = 1;
   if (form)
     form->overflow = overflow;

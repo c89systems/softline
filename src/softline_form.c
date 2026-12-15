@@ -261,9 +261,11 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
       form->request->fields[0].option_count) {
     size_t last = form->request->fields[0].option_count;
     int preset = form->option < last;
-    int previous = key == SL_KEY_UP || key == SL_KEY_CTRL_P ||
+    int previous = key == SL_KEY_BACKTAB || key == SL_KEY_UP ||
+                   key == SL_KEY_CTRL_P ||
                    (preset && (key == SL_KEY_LEFT || key == 'h' || key == 'p'));
-    int next = key == SL_KEY_DOWN || key == SL_KEY_CTRL_N ||
+    int next = key == SL_KEY_TAB || key == SL_KEY_DOWN ||
+               key == SL_KEY_CTRL_N ||
                (preset && (key == SL_KEY_RIGHT || key == 'l' || key == 'n'));
     if (previous || next) {
       form->option = (form->option + (previous ? last : 1)) % (last + 1);

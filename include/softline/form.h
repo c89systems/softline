@@ -61,7 +61,10 @@ typedef struct sl_form_field {
   const char *initial;
   /* Select options or suggested answers for an SL_FORM_ANSWER text field.
    * Suggested answers return the label as text and add an editable Other
-   * choice at the end. Use NULL for a plain text editor. */
+   * choice at the end. In the TUI, Tab and Shift+Tab cycle answers, Enter
+   * submits directly and Escape returns to chat without responding. The
+   * TUI shows no separate action buttons for this question type.
+   * Use NULL for a plain text editor. */
   const sl_form_option_t *options;
   /* Number of host options, excluding Other. Zero for fields without options.
    */

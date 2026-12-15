@@ -1273,8 +1273,10 @@ static int dialog_case(const char *example) {
           strstr(s.text, "\n      the stable release") &&
           !strstr(s.text, "Other"));
   send_input(&c, "\t");
-  REQUIRE(wait_visible(&c, "[ Send answer ]") == 0);
-  REQUIRE(wait_visible(&c, "(●) custom") == 0);
+  REQUIRE(wait_visible(&c, "(●) Use trunk") == 0);
+  s = visible_frame(&c, frames->observed[0]);
+  REQUIRE(strstr(s.text, "? ( ) custom") && !strstr(s.text, "Send answer") &&
+          !strstr(s.text, "[ Cancel ]"));
   send_input(&c, "\033[Z");
   REQUIRE(wait_visible(&c, "? (●) custom") == 0);
   REQUIRE(window_resize(&c, 97, 24) == 0);

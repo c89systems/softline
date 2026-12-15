@@ -195,11 +195,12 @@ Call `sl_form_close()` after the result or when the host withdraws the request.
 To suggest answers, set `options` and `option_count` on the single
 `SL_FORM_TEXT` field of an `SL_FORM_ANSWER` question. Each preset starts on
 a new line and wraps beneath its first word. The final row is a write-in
-editor with an **Other…** placeholder
-that disappears as you type. Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n
-also move. On **Other…**, type immediately. Enter sends the highlighted
-label or typed text in one press. Moving away and back keeps the write-in
-draft. Use `SL_FORM_SELECT` for a closed list of option IDs.
+editor with an **Other…** placeholder that disappears as you type.
+Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n also move.
+In the TUI, Tab and Shift+Tab cycle only through answers, including the
+write-in. Enter sends the selected label or typed text directly. Escape
+returns to chat and leaves the question pending. Moving away and back keeps
+the draft and caret. Use `SL_FORM_SELECT` for a closed list of option IDs.
 
 On the WebUI, send the same descriptor with `sl_www_show_form()` to the
 selected peer. Decode responses with `sl_www_form_result()`. The host binds

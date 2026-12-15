@@ -250,6 +250,9 @@ static const struct {
   const char *initial, *keys, *answer;
 } preset_cases[] = {{NULL, "\033a\r", "Alpha"},
                     {NULL, "\033a\033[B\r", "Beta"},
+                    {NULL, "\033a\t\r", "Beta"},
+                    {NULL, "\033a\033[Zcustom\r", "custom"},
+                    {"custom", "\033a\033[D\t\033[Z!\r", "custo!m"},
                     {"Beta", "\033ap\r", "Alpha"},
                     {NULL, "\033ann\rnhl\033[D\020\016p\r", "nhpl"},
                     {"custom", "\033ax\r", "customx"},
