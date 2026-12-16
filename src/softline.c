@@ -3527,10 +3527,16 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
     keys = "Alt+A next · h/l move · x choose · Tab next · Esc chat";
   else
     keys = "Alt+A next · h/l move · x choose · Esc chat";
+  if (body.presets)
+    header = available > 2 + (detail != NULL);
   if (header && sl_render_new_row_at(render, 0, 0) != 0)
     return -1;
   available -= render->count + 1 + (detail != NULL);
   if (body.presets) {
+    /* Even a single-row viewport needs the selected answer. The cursor
+     * pages it into view ahead of the inactive write-in editor. */
+    if (available < 1 && body.selected < body.presets->option_count)
+      available = 1;
     preset_rows = sl_dialog_preset_window(&body, width, available);
     if (preset_rows < 0)
       return -1;
@@ -8607,7 +8613,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_review_target_t review;
     sl_prompt_id_t modal_target = 0;
-    int was_reviewing;
+    int was_reviewing, was_in_form;
+    unsigned long form_epoch;
     sl_completion_match_t completion;
     sl_key_action_t action;
     int redraw_backend = sl_backend_pump(self);
@@ -8636,6 +8643,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
                     : 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
     was_reviewing = sl_queue_reviewing(impl);
+    was_in_form = impl->form && !sl_transcript_visible(self);
+    form_epoch = impl->form_epoch;
     if (impl->len && !was_reviewing &&
         sl_backend_wait_key(impl, SL_KEY_ALT_A)) {
       int index = sl_prompt_review_index(impl, 0);
@@ -8678,8 +8687,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     }
     /* A watch may dismiss the modal while reading its key. Discard the
      * complete input in that case, including any remaining paste bytes. */
-    if (was_reviewing && !sl_queue_reviewing(impl) && !impl->form_paste &&
-        key != SL_KEY_NONE) {
+    if (((was_reviewing && !sl_queue_reviewing(impl)) ||
+         (was_in_form && form_epoch != impl->form_epoch)) &&
+        !impl->form_paste && key != SL_KEY_NONE) {
       if (key == SL_KEY_PASTE_BEGIN)
         impl->form_paste = 1;
       else if (key >= 128 && key < 256)

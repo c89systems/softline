@@ -341,6 +341,8 @@ as Markdown and shows a themed answer editor. With `form_option` events on
 its single text field, the editor lists the answers vertically. Each label
 wraps independently. The final row is a text area with an **Other…**
 placeholder. Use ↑/↓ to move. Selecting the last row focuses it immediately.
+Cycling to another request preserves the write-in text and caret even when
+a preset is selected.
 Enter sends the selected label or typed answer as the field text.
 Shift+Enter inserts a newline in the text area.
 Click an approval action, or use h/l or the arrow keys to reach it and `x`

@@ -118,8 +118,8 @@ export class FormPanel {
         field.initial = field.read();
         if (field.capture) field.writeIn = field.capture();
         field.errorText = field.error.textContent;
-        if (field.input.tagName === 'TEXTAREA')
-          field.selection = [field.input.selectionStart, field.input.selectionEnd, field.input.selectionDirection];
+        const text = field.textarea;
+        if (text) field.selection = [text.selectionStart, text.selectionEnd, text.selectionDirection];
       }
       this.active.errorText = this.error.textContent;
     }
@@ -282,8 +282,6 @@ export class FormPanel {
     const field = form.fields.values().next().value;
     if (answer && field && !form.pending) {
       field.input.focus({ preventScroll: true });
-      if (field.selection && field.input.tagName === 'TEXTAREA')
-        field.input.setSelectionRange(...field.selection);
     } else this.message.focus({ preventScroll: true });
   }
 
@@ -291,6 +289,7 @@ export class FormPanel {
     const labels = field.options.map(option => option.label);
     const other = labels.length;
     const text = this.document.createElement('textarea');
+    field.textarea = text;
     text.rows = 2;
     text.placeholder = 'Other…';
     text.setAttribute('aria-label', 'Other answer');
@@ -379,13 +378,17 @@ export class FormPanel {
           input.append(entry);
         }
       } else if (field.kind !== 'text') input.inputMode = 'decimal';
-      else input.rows = this.active.kind === 'Question' ? 2 : 3;
+      else {
+        field.textarea = input;
+        input.rows = this.active.kind === 'Question' ? 2 : 3;
+      }
       input.value = field.initial || '';
       input.addEventListener('input', () => this.fieldError(field, ''));
       element.append(label, input);
       field.input = input;
       field.read = () => input.value;
     }
+    if (field.selection && field.textarea) field.textarea.setSelectionRange(...field.selection);
     element.append(error);
     this.fields.append(element);
     if (field.errorText) this.fieldError(field, field.errorText);

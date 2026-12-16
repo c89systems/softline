@@ -569,13 +569,22 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         key('Enter');
         assert(!results().length, 'empty required answer sent');
         ui.document.activeElement.value = expected;
+        writeIn.setSelectionRange(1, 3);
         key('p', true);
         assert(ui.document.activeElement.checked, 'Ctrl+P did not select a preset');
         assert(!writeIn.hidden && writeIn.value === expected, 'switching hid the custom answer');
+        ui.event({ type: 'form_begin', id: 'another', source: 'Chat' });
+        ui.event({ type: 'form_action', id: 'another', choice: 'yes', label: 'Yes', kind: 'collect' });
+        ui.event({ type: 'form_end', id: 'another' });
+        ui.document.fire('keydown', { key: 'a', altKey: true });
+        ui.document.fire('keydown', { key: 'a', altKey: true });
+        assert(ui.document.activeElement.checked, 'cycling forgot the selected preset');
         key('Escape');
         open();
         key('n', true);
         assert(ui.document.activeElement.value === expected, 'switching lost the write-in draft');
+        assert(ui.document.activeElement.selectionStart === 1 && ui.document.activeElement.selectionEnd === 3,
+          'leaving on a preset lost the write-in selection');
       }
       key('Enter');
       assert(results().length === 1 && results()[0].get('f_branch') === expected, 'wrong answer');

@@ -606,6 +606,7 @@ static const sl_form_request_t settings = {"settings",
 
 struct focus_host {
   sl_form_t *settings, *provider, *question, *retry;
+  sl_form_t *preset;
   int master;
   int responses;
   int between_reads_accepted;
@@ -653,6 +654,24 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
   char command;
   CHECK(read(event->fd, &command, 1) == 1);
   switch (command) {
+  case 'p':
+    CHECK(sl_form_open(editor, &preset_question, focus_response, NULL, host,
+                       &host->preset) == SL_OK);
+    return sl_form_focus(host->preset);
+  case 'e':
+  case 'b':
+  case 'm': {
+    /* A watch and terminal input can become ready in one poll. Deliver
+     * the bytes before the post-watch terminal readiness check. */
+    const char *input = command == 'e'   ? "\r"
+                        : command == 'b' ? "\033[200~lost\r\033[201~"
+                                         : "tail\r\033[201~";
+    sl_form_close(host->preset);
+    host->preset = NULL;
+    CHECK(sl_form_focus(host->provider) == SL_OK);
+    CHECK(write(host->master, input, strlen(input)) == (ssize_t)strlen(input));
+    return SL_OK;
+  }
   case 'o':
     CHECK(sl_set_buffer(editor, "unsent") == SL_OK &&
           sl_set_cursor(editor, 2) == SL_OK);
@@ -686,7 +705,7 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
     CHECK(sl_form_focus(host->retry) == SL_OK);
     CHECK(sl_form_focus(host->provider) == SL_ERROR_NOT_READY);
     /* Ctrl+Space is ignored, but its NUL byte does not end the input drain. */
-    CHECK(write(host->master, "\0x", 2) == 2);
+    CHECK(write(host->master, "\0x\030", 3) == 3);
     return SL_OK;
   default:
     return SL_ERROR_INVALID;
@@ -719,7 +738,7 @@ static int read_focused_forms(int master, int slave, int commands,
   CHECK(sl_watch_add(editor, commands, SL_WATCH_READ, focus_watch, &host,
                      &watch) == SL_OK);
   line = sl_readline(editor, "> ");
-  CHECK(line && !strcmp(line, "unzPASTExXsent") && host.responses == 4);
+  CHECK(line && !strcmp(line, "unzPASTExZXsent") && host.responses == 4);
   sl_free_string(editor, line);
   if (live_output) {
     sl_form_close(host.retry);
@@ -800,6 +819,22 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
   CHECK(write(commands, "o", 1) == 1);
   CHECK(!expect_frame(screen, "unsent", NULL));
   CHECK(!expect_row_tail_background(screen, status_label, 1));
+  {
+    const char *scenario;
+    for (scenario = "ebm"; *scenario; ++scenario) {
+      CHECK(write(commands, "p", 1) == 1);
+      CHECK(!expect_frame(screen, "Choose a branch", NULL));
+      if (*scenario == 'm') {
+        static const char start[] = "\033[A\033[200~prefix";
+        CHECK(write(master, start, sizeof(start) - 1) == sizeof(start) - 1);
+        CHECK(!expect_frame(screen, "prefix", NULL));
+      }
+      CHECK(write(commands, scenario, 1) == 1);
+      CHECK(!expect_frame(screen, "[ Yes ]", NULL));
+      CHECK(write(master, "\033", 1) == 1);
+      CHECK(!expect_frame(screen, "unsent", status_label));
+    }
+  }
   CHECK(write(master, "\024", 1) == 1);
   CHECK(!expect_frame(screen, "Verification output", NULL));
   CHECK(write(commands, "c", 1) == 1);
@@ -836,10 +871,11 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
   CHECK(write(master, "\033", 1) == 1);
   CHECK(!expect_frame(screen, "unzPASTExsent", status_label));
   CHECK(!expect_row_tail_background(screen, status_label, 1));
-  CHECK(write(master, "\033a", 2) == 2);
+  /* The Ctrl-X prefix from before focus must not consume the next key. */
+  CHECK(write(master, "Z\033a", 3) == 3);
   CHECK(!expect_frame(screen, "[ Yes ]", "\033[1m[ No ]"));
   CHECK(write(master, "x", 1) == 1);
-  CHECK(!expect_frame(screen, "unzPASTExsent", NULL));
+  CHECK(!expect_frame(screen, "unzPASTExZsent", NULL));
   if (live_output) {
     /* Submit chat and leave a decision key buffered for the next read. */
     CHECK(write(master, "X\rx", 3) == 3);

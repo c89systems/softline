@@ -67,6 +67,7 @@ static int write_question(void *context, const char *bytes, size_t length) {
 static void sl_form_set_active(sl_impl_t *impl, sl_form_live_t *form) {
   impl->form = form;
   ++impl->form_epoch;
+  impl->control_x_pending = 0;
   impl->form_preview_deadline = 0;
   if (form && !form->focus)
     sl_form_select_focus(form, 1);

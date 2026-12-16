@@ -174,7 +174,9 @@ On the terminal, call `sl_form_open()` on the editor owner thread to queue a
 request. Call `sl_form_focus(form)` to show a specific confirmation, question,
 or form, including from a watch callback. Softline processes buffered and
 deferred keys in the current view and finishes any bracketed paste before
-switching focus on redraw. Alt+A cycles through host requests in arrival
+switching focus on redraw. If the host withdraws the visible form during
+a read, Softline discards the in-flight key or the rest of the paste.
+Alt+A cycles through host requests in arrival
 order, then reviews the oldest held queue or steering prompt. Escape returns
 to the chat draft. The editor keeps each answer draft and caret when cycling,
 and agent output and queue work continue.
@@ -196,6 +198,7 @@ To suggest answers, set `options` and `option_count` on the single
 `SL_FORM_TEXT` field of an `SL_FORM_ANSWER` question. Each preset starts on
 a new line and wraps beneath its first word. The final row is a write-in
 editor with an **Other…** placeholder that disappears as you type.
+On short terminals the selected answer takes priority over the shortcuts.
 Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n also move.
 In the TUI, Tab and Shift+Tab cycle only through answers, including the
 write-in. Enter sends the selected label or typed text directly. Escape
