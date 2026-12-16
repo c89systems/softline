@@ -802,6 +802,7 @@ static int native_edit(int host_discard, int bound, int changed_after_save) {
 enum {
   REVIEW_CLEAR = 2,
   REVIEW_RACE,
+  REVIEW_RETURN,
   REVIEW_RELEASE,
   REVIEW_REMOVE,
   REVIEW_WATCH_REMOVE,
@@ -981,8 +982,13 @@ static int review_mutation_watch(sl_t *sl, const sl_watch_event_t *event,
 }
 
 static int modal_review_step(sl_t *sl, struct deferred_review *review) {
+  static const sl_form_request_t form = {
+      "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
   struct bridge *bridge = &review->bridge;
   int clear = review->modal == REVIEW_CLEAR;
+  int revisit = review->modal == REVIEW_RETURN;
+  int reject =
+      revisit ? review->keys[0] == 'x' : !strcmp(review->keys, "\033n");
   int dismissed = review->modal >= REVIEW_RELEASE;
   int escape = review->keys[strlen(review->keys) - 1] == '\033';
   int bound = !strncmp(review->keys, "\033ax", 3);
@@ -1005,6 +1011,9 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
       CHECK(write(bridge->master, "\033a", 2) == 2);
     break;
   case 1:
+    if (revisit)
+      CHECK(sl_form_open(sl, &form, review_response, NULL, review,
+                         &review->form) == SL_OK);
     /* A watch can start the mutation while the editor is reading Alt-A. */
     if (review->modal == REVIEW_WATCH_REMOVE)
       CHECK(write(bridge->signal[1], "s", 1) == 1);
@@ -1019,7 +1028,9 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
       break;
     }
     /* Let Enter queue behind Alt+A, or move the selection after x. */
-    if (review->modal == REVIEW_RACE)
+    if (revisit)
+      CHECK(write(bridge->master, "\033a\033a", 4) == 4);
+    else if (review->modal == REVIEW_RACE)
       CHECK(write(bridge->signal[1], "r", 1) == 1);
     else if (!strcmp(review->keys, "x"))
       CHECK(write(bridge->master, "l", 1) == 1);
@@ -1073,7 +1084,12 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
                                    : escape ? "drazft"
                                             : "draft") &&
             sl_cursor(sl) == strlen(sl_buffer(sl)) - 2);
-    if (paired) {
+    if (revisit) {
+      const char *fresh = reject ? "\033n" : "x";
+      CHECK(bridge->calls == 1 && !review->responses);
+      CHECK(write(bridge->master, fresh, strlen(fresh)) ==
+            (ssize_t)strlen(fresh));
+    } else if (paired) {
       CHECK(bridge->calls == 1);
       if (dismissed && !strcmp(review->keys, "\033a\033[200~"))
         CHECK(write(bridge->master, "tail\033[201~", 10) == 10);
@@ -1093,9 +1109,8 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
       break;
     }
     CHECK(bridge->calls == 2 && !strcmp(bridge->revision, "v1"));
-    CHECK(bridge->request.operation == (!strcmp(review->keys, "\033n")
-                                            ? SL_QUEUE_WITHDRAW
-                                            : SL_QUEUE_APPROVE));
+    CHECK(bridge->request.operation ==
+          (reject ? SL_QUEUE_WITHDRAW : SL_QUEUE_APPROVE));
     CHECK(!strcmp(sl_buffer(sl), clear ? "" : "draft") &&
           sl_cursor(sl) == (clear ? 0u : 3u));
     CHECK(sl_suspend(sl) == SL_OK);
@@ -1331,6 +1346,8 @@ static int review_revision(void) {
   CHECK(!deferred_review_keys("\033y\025\033ax\r", REVIEW_CLEAR));
   CHECK(!deferred_review_keys("\033n", REVIEW_RACE));
   CHECK(!deferred_review_keys("x", REVIEW_RACE));
+  CHECK(!deferred_review_keys("x", REVIEW_RETURN));
+  CHECK(!deferred_review_keys("\033n", REVIEW_RETURN));
   CHECK(!review_change(NULL, 0));
   CHECK(!deferred_review_keys("\033a\033", 1));
   CHECK(!deferred_review_keys("\033yq\033a\033", 1));

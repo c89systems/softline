@@ -635,6 +635,15 @@ static int sl_queue_reviewing(const sl_impl_t *impl) {
          sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0;
 }
 
+static void sl_focus_approval(sl_prompt_queue_t *queue, int index, int modal) {
+  /* Even an unchanged item needs a fresh decision after leaving its view. */
+  ++queue->approval_epoch;
+  queue->approval_id = queue->items[index].info.id;
+  queue->approval_focused = 1;
+  queue->approval_review = modal;
+  queue->approval_reject = 0;
+}
+
 static char *sl_prompt_queue_deliver_raw(sl_prompt_queue_t *queue, int index) {
   sl_prompt_id_t id = queue->items[index].info.id;
   char *text;
@@ -8481,13 +8490,9 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     impl->prompt_queue.approval_focused = 0;
     impl->prompt_queue.approval_review = 0;
     sl_form_cycle(self);
-    if (!impl->form && queue_index >= 0) {
-      impl->prompt_queue.approval_id =
-          impl->prompt_queue.items[queue_index].info.id;
-      impl->prompt_queue.approval_focused = 1;
-      impl->prompt_queue.approval_review = 1;
-      impl->prompt_queue.approval_reject = 0;
-    } else if (!impl->form)
+    if (!impl->form && queue_index >= 0)
+      sl_focus_approval(&impl->prompt_queue, queue_index, 1);
+    else if (!impl->form)
       sl_form_cycle(self);
   } else if (sl_queue_reviewing(impl)) {
     if (*key == 'x' || sl_approval_answer_key(*key)) {
@@ -9157,14 +9162,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (key == SL_KEY_ALT_A) {
         int index = sl_prompt_review_index(impl, 0);
         if (index >= 0) {
-          impl->prompt_queue.approval_id =
-              impl->prompt_queue.items[index].info.id;
-          impl->prompt_queue.approval_focused = 1;
           /* A deferred opener reserves its dialog even if earlier queued
            * editing keys have since emptied the draft. */
-          impl->prompt_queue.approval_review =
-              impl->len != 0 || (replayed && review.id);
-          impl->prompt_queue.approval_reject = 0;
+          sl_focus_approval(&impl->prompt_queue, index,
+                            impl->len != 0 || (replayed && review.id));
           break;
         }
       }

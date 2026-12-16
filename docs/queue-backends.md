@@ -144,7 +144,8 @@ admission is pending. Input typed while the edit hold is being acquired stays
 in a bounded frontend key queue, including whole UTF-8 characters and bracketed
 paste. Subsequent edit/approval keys wait for the preceding item operation's
 outcome. A deferred decision applies only to the revision focused when the
-operator pressed the key. In the review dialog, `x` retains the button selected
+operator pressed the key. Cycling away and returning requires a new decision
+even if the revision is unchanged. In the review dialog, `x` retains the button selected
 at keypress even if the selection moves while the operation finishes.
 Decisions keep their input order when a backend acknowledgement arrives
 during a later keypress. Alt-A pressed over a draft still opens the dialog
