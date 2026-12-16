@@ -12,10 +12,20 @@ cc="$(printf '%s\n' "${description}" | sed -n 's/^cc=//p')"
 ld="$(printf '%s\n' "${description}" | sed -n 's/^ld=//p')"
 osxcross_root="$(printf '%s\n' "${description}" | sed -n 's/^root=//p')"
 osxcross_host="$(printf '%s\n' "${description}" | sed -n 's/^prefix=//p')"
+migcom="$(printf '%s\n' "${description}" | sed -n 's/^migcom=//p')"
 
 if [ ! -x "${cc}" ] || [ ! -x "${ld}" ]; then
+  if [[ -v OSXCROSS_SDKROOT ]]; then
+    echo "ERROR: explicit Darwin SDK did not produce a usable toolchain" >&2
+    exit 1
+  fi
   echo "SKIP: Darwin linker route test: osxcross compiler/linker unavailable"
   exit 0
+fi
+
+if [[ ! -x "$migcom" ]] || ! "$migcom" -version | grep -Fxq cpkt-host-mig; then
+  echo "ERROR: selected Darwin SDK requires a working pinned host MIG compiler" >&2
+  exit 1
 fi
 
 dry_run() {

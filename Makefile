@@ -178,7 +178,7 @@ test-terminal-cache: ## Verify offline reconstruction of cached terminal test to
 
 .PHONY: test-lua-platform
 test-lua-platform: ## Verify local Lua builds with Darwin platform settings
-	@./scripts/test-host.sh -R "^(lua_platform)$$"
+	@./scripts/test-host.sh --darwin -R "^(lua_platform)$$"
 
 .PHONY: test-lua-env
 test-lua-env: ## Verify Lua environments reject missing local interpreters
@@ -291,7 +291,7 @@ test-tool-discovery: ## Verify cross-target tool discovery
 
 .PHONY: test-darwin-linker-route
 test-darwin-linker-route: ## Verify osxcross Darwin links use the target linker
-	@./scripts/test-host.sh -R "^(darwin_linker_route)$$"
+	@./scripts/test-host.sh --darwin -R "^(darwin_linker_route)$$"
 
 .PHONY: test-release-version
 test-release-version: ## Verify release version source precedence

@@ -462,7 +462,10 @@ osxcross prefix, including installations with only dotted executable names.
 It requires the prefix's `install_name_tool` and a usable local macOS SDK.
 Set `OSXCROSS_ROOT` to select the installation, `CPKT_OSXCROSS_HOST` to select
 a specific prefix, or `OSXCROSS_SDKROOT` to select an SDK by absolute path.
-An unusable explicit SDK selection stops packaging. When Darwin is selected,
+On Linux, `make test-host`, `make test-darwin-linker-route` and
+`make test-lua-platform` prepare pinned host MIG for an explicitly selected
+SDK. Without an override, unavailable Darwin checks are skipped. An unusable
+explicit SDK selection stops the Darwin checks and packaging. When Darwin is selected,
 standalone packaging compiles, links, and inspects a Mach-O smoke executable
 before staging. A nonempty CMake cache setting for `CPKT_OSXCROSS_HOST`
 takes precedence over the environment. Staging checks the selected compiler,
