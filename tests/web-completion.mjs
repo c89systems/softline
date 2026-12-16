@@ -590,6 +590,44 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       assert(results().length === 1 && results()[0].get('f_branch') === expected, 'wrong answer');
     });
   }
+  for (const [initial, height] of [['Option 24', 48], ['Option 24', 300], ['custom', 64]]) {
+    await check('long question reveals ' + initial + ' at row height ' + height, ui => {
+      const id = 'long-choice', field = 'answer', panel = ui.get('request-form');
+      panel.rect = { top: 100, bottom: 300, height: 200 };
+      panel.clientHeight = 200;
+      panel.scrollHeight = 1600;
+      const create = ui.document.createElement;
+      ui.document.createElement = tag => {
+        const element = create(tag);
+        const bounds = element.getBoundingClientRect.bind(element);
+        element.getBoundingClientRect = () => {
+          if (element.className !== 'answer-choice') return bounds();
+          const top = 140 + (element.parent.children.indexOf(element) - 1) * 40 - panel.scrollTop;
+          return { top, bottom: top + height, height };
+        };
+        return element;
+      };
+      ui.event({ type: 'form_begin', id, source: 'Chat' });
+      ui.event({ type: 'form_field', id, field, kind: 'text', label: 'Choose', initial });
+      for (let i = 1; i <= 24; ++i)
+        ui.event({ type: 'form_option', id, field, option: 'o' + i, label: 'Option ' + i });
+      ui.event({ type: 'form_action', id, choice: 'reply', label: 'Answer', kind: 'answer' });
+      ui.event({ type: 'form_end', id });
+      const open = () => ui.get('request-list').children[0].click();
+      const visible = () => {
+        const row = ui.document.activeElement.closest('.answer-choice').getBoundingClientRect();
+        assert(row.top >= panel.rect.top && row.top + Math.min(height, panel.clientHeight) <= panel.rect.bottom,
+          'selected answer is outside the visible panel');
+      };
+      open();
+      visible();
+      panel.fire('keydown', { key: initial === 'custom' ? 'ArrowUp' : 'ArrowDown', target: ui.document.activeElement });
+      panel.fire('keydown', { key: 'Escape', target: ui.document.activeElement });
+      open();
+      visible();
+      assert((ui.document.activeElement.tagName === 'TEXTAREA') === (initial !== 'custom'), 'wrong answer restored');
+    });
+  }
   await check('requests queue without stealing focus and Enter sends an answer', ui => {
     function show(id, answer = false) {
       ui.event({ type: 'form_begin', id, source: id });

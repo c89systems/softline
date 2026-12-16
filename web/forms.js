@@ -243,9 +243,7 @@ export class FormPanel {
     if (this.active !== form) this.leave();
     else {
       if (!this.panel.contains(this.document.activeElement)) {
-        const answer = form.kind === 'Question' && !form.pending
-          ? form.fields.values().next().value?.input : null;
-        (answer || this.message).focus({ preventScroll: true });
+        this.focusRequest(form);
       }
       return;
     }
@@ -279,10 +277,23 @@ export class FormPanel {
     this.panel.inert = false;
     this.panel.scrollTop = 0;
     this.updateList();
-    const field = form.fields.values().next().value;
-    if (answer && field && !form.pending) {
-      field.input.focus({ preventScroll: true });
-    } else this.message.focus({ preventScroll: true });
+    this.focusRequest(form);
+  }
+
+  focusRequest(form) {
+    const field = form.kind === 'Question' && !form.pending ? form.fields.values().next().value : null;
+    const input = field?.input || this.message;
+    input.focus({ preventScroll: true });
+    const row = input.closest('.answer-choice');
+    if (!row) return;
+    // Reveal the whole label within the panel without moving the conversation.
+    // For a taller answer keep its radio and the start of the text visible.
+    const bounds = row.getBoundingClientRect();
+    const panel = this.panel.getBoundingClientRect();
+    if (bounds.top < panel.top || bounds.height > panel.height)
+      this.panel.scrollTop += bounds.top - panel.top;
+    else if (bounds.bottom > panel.bottom)
+      this.panel.scrollTop += bounds.bottom - panel.bottom;
   }
 
   renderAnswerChoices(field, element, error) {
@@ -321,7 +332,7 @@ export class FormPanel {
       field.input = i === other ? text : buttons[i];
       if (focus) {
         this.fieldError(field, '');
-        field.input.focus();
+        this.focusRequest(this.active);
       }
     };
     text.addEventListener('focus', () => { if (index !== other) select(other, false); });
