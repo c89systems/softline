@@ -829,6 +829,21 @@ static int expect_frame(struct form_screen *screen, const char *last,
   return 1;
 }
 
+/* expect_frame can return before the final cursor positioning bytes. Finish
+ * that frame, then check the next two idle ticks for any terminal writes. */
+static int expect_idle_screen(struct form_screen *screen) {
+  struct pollfd fd = {screen->master, POLLIN, 0};
+  char bytes[1024];
+  int i;
+  for (i = 0; i < 16 && poll(&fd, 1, 20) == 1; ++i) {
+    ssize_t n = read(screen->master, bytes, sizeof(bytes));
+    CHECK(n > 0);
+    vterm_input_write(screen->terminal, bytes, (size_t)n);
+  }
+  CHECK(poll(&fd, 1, 230) == 0);
+  return 0;
+}
+
 static int expect_row_tail_background(struct form_screen *screen,
                                       const char *label, int is_default) {
   VTermScreen *cells = vterm_obtain_screen(screen->terminal);
@@ -880,7 +895,13 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
         CHECK(!ioctl(master, TIOCSWINSZ, &size));
         CHECK(write(master, "\033[Z", 3) == 3);
         CHECK(!expect_frame(screen, "(●) \033[1mAlpha", NULL));
-        if (!live_output) {
+        if (live_output) {
+          struct pollfd fd = {master, POLLIN, 0};
+          CHECK(!expect_idle_screen(screen));
+          /* A host callback requests layout without changing the form. */
+          CHECK(write(commands, "W", 1) == 1);
+          CHECK(poll(&fd, 1, 150) == 0);
+        } else {
           /* A full logical row still paints to the physical right edge. */
           CHECK(write(commands, "w", 1) == 1);
           CHECK(!expect_frame(screen, "○ Beta", NULL));
@@ -898,6 +919,8 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
       CHECK(!expect_frame(screen, "[ Yes ]", NULL));
       CHECK(write(master, "\033", 1) == 1);
       CHECK(!expect_frame(screen, "unsent", status_label));
+      if (live_output && *scenario == 'e')
+        CHECK(!expect_idle_screen(screen));
     }
   }
   CHECK(write(master, "\024", 1) == 1);

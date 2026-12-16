@@ -238,8 +238,6 @@ typedef struct sl_impl {
   /* Logical cursor is part of the prompt frame; this tracks whether the
    * terminal cursor currently matches it. Output may invalidate only this. */
   int rendered_cursor_valid;
-  /* Owner-requested repaint; cached geometry remains available for reflow. */
-  int render_reset;
   int rendered_width;
   int rendered_height;
   int native_prompt_rows;

@@ -39,6 +39,8 @@ typedef struct sl_render {
   int cap;
   int count;
   int dialog;
+  /* Full repaint applies only to this frame, including after dialog reflow. */
+  int reset;
   int preset_cursor;
   int cursor_row;
   int cursor_col;
@@ -2980,7 +2982,7 @@ static int sl_render_store_reflow(sl_impl_t *impl, int width, int height,
 
 static int sl_row_equal(sl_impl_t *impl, sl_render_t *render, int row,
                         int render_row) {
-  if (impl->render_reset || impl->rendered_dialog != render->dialog)
+  if (render->reset || impl->rendered_dialog != render->dialog)
     return 0;
   if (row >= impl->rendered_rows || render_row >= render->count)
     return 0;
@@ -5077,7 +5079,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     if (result != 0)
       return result;
     if (dialog)
-      impl->render_reset = 1;
+      render->reset = 1;
   }
   if (impl->auto_scroll_pinned && !impl->output_stream_active &&
       !impl->output_surface && impl->rendered_rows > 0 &&
@@ -5132,7 +5134,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
       return -1;
     }
   }
-  if (impl->render_reset) {
+  if (render->reset) {
     if (sl_surface_is_native(impl->output_surface)) {
       if (sl_surface_native_restore_region(impl->output_surface) != 0)
         return -1;
@@ -5181,7 +5183,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     if (old_row < 0 || old_row >= old_rows ||
         !sl_row_equal(impl, render, old_row, render_row)) {
       /* Dialogs paint the blank tail beyond the stored text width. */
-      int erase = impl->render_reset || old_row < 0 || old_row >= old_rows ||
+      int erase = render->reset || old_row < 0 || old_row >= old_rows ||
                   (impl->rendered_dialog && !dialog) ||
                   impl->rendered_cols[old_row] > render->rows[render_row].cols;
       patch_row = 0;
@@ -5266,7 +5268,7 @@ static void sl_queue_rendered(sl_prompt_queue_t *queue,
   queue->approval_rendered_epoch = queue->approval_epoch;
 }
 
-static int sl_render_apply(sl_t *self, const char *prompt) {
+static int sl_render_apply_frame(sl_t *self, const char *prompt, int reset) {
   sl_impl_t *impl;
   sl_render_t render;
   int old_rows;
@@ -5302,6 +5304,7 @@ retry:
     sl_set_error(self, "failed to render editor state");
     return -1;
   }
+  render.reset = reset;
   if (impl->preferred_column_valid &&
       impl->preferred_column_width != render.width)
     impl->preferred_column_valid = 0;
@@ -5399,8 +5402,7 @@ retry:
       if (rc == 0 &&
           (i >= render.count ||
            (!render.dialog && render.rows[i].cols < columns &&
-            (impl->render_reset ||
-             (resizing_width && render.rows[i].cols < width) ||
+            (render.reset || (resizing_width && render.rows[i].cols < width) ||
              (i < old_rows &&
               (impl->rendered_dialog ||
                impl->rendered_cols[i] > render.rows[i].cols))))) &&
@@ -5433,6 +5435,10 @@ retry:
   if (rc != 0)
     sl_set_error(self, "failed to write terminal output");
   return rc;
+}
+
+static int sl_render_apply(sl_t *self, const char *prompt) {
+  return sl_render_apply_frame(self, prompt, 0);
 }
 
 static void sl_save_handoff_frame(sl_impl_t *impl) {
@@ -9101,15 +9107,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         break;
       }
       if (action == SL_KEY_ACTION_RESET || key == SL_KEY_CTRL_L) {
-        int reset_status;
         render_prompt = impl->history_search_active && search.prompt
                             ? search.prompt
                             : prompt;
         impl->active_prompt = render_prompt;
-        impl->render_reset = 1;
-        reset_status = sl_render_apply(self, render_prompt);
-        impl->render_reset = 0;
-        if (reset_status != 0) {
+        if (sl_render_apply_frame(self, render_prompt, 1) != 0) {
           sl_set_error(self, "failed to reset prompt layout");
           failed = 1;
           done = 1;
