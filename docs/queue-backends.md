@@ -146,6 +146,9 @@ paste. Subsequent edit/approval keys wait for the preceding item operation's
 outcome. A deferred decision applies only to the revision focused when the
 operator pressed the key. In the review dialog, `x` retains the button selected
 at keypress even if the selection moves while the operation finishes.
+Decisions keep their input order when a backend acknowledgement arrives
+during a later keypress. Alt-A pressed over a draft still opens the dialog
+if earlier queued edits clear the draft before replay.
 If Alt-A and the decision both wait for replay, choose again once the approval
 has focus. Replayed Enter cannot submit the draft behind the dialog.
 Escape dismisses a pending Alt-A review over a draft immediately. Softline

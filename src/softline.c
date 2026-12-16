@@ -8463,7 +8463,10 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
         /* Freeze the selected button while the preceding mutation completes.
          * Replay validates the original target before routing this answer. */
         int answer = reject ? SL_KEY_ALT_BASE + 'n' : SL_KEY_ALT_Y;
-        if (sl_backend_wait_key(impl, answer))
+        /* A watch can acknowledge the operation during this read. A live
+         * decision still belongs behind any keys awaiting replay. */
+        if ((!replayed && sl_backend_has_keys(impl)) ||
+            sl_backend_wait_key(impl, answer))
           result = sl_backend_push_key(self, answer, NULL, 0, 0, review);
         else {
           impl->prompt_queue.approval_id = 0;
@@ -9116,7 +9119,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           impl->prompt_queue.approval_id =
               impl->prompt_queue.items[index].info.id;
           impl->prompt_queue.approval_focused = 1;
-          impl->prompt_queue.approval_review = impl->len != 0;
+          /* A deferred opener reserves its dialog even if earlier queued
+           * editing keys have since emptied the draft. */
+          impl->prompt_queue.approval_review =
+              impl->len != 0 || (replayed && review.id);
           impl->prompt_queue.approval_reject = 0;
           break;
         }
