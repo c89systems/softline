@@ -8779,13 +8779,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         key = SL_KEY_UNKNOWN;
       }
     }
-    /* Tab may complete held text and earlier typing not yet available in the
-     * draft. Classify it only after the edit outcome and deferred input. */
+    /* A pending modal owns dialog keys even when chat binds them. Preserve
+     * global controls and defer Tab until the draft is available. */
     if ((waiting_edit || sl_backend_wait_key(impl, key)) &&
         key != SL_KEY_NONE && key != SL_KEY_CTRL_C && key != SL_KEY_CTRL_L &&
         key != SL_KEY_ESCAPE &&
         (impl->bracketed_paste || sl_backend_reading_paste(impl) ||
          !sl_find_key_binding(impl, (sl_key_t)key) || key == SL_KEY_ENTER ||
+         (key != SL_KEY_CTRL_T && sl_backend_review_pending(impl)) ||
          (key == SL_KEY_TAB && impl->completion.provider_count) ||
          key == (int)impl->prompt_queue.keys.enqueue_draft ||
          key == (int)impl->prompt_queue.keys.submit_or_promote_newest)) {

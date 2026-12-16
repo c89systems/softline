@@ -47,6 +47,7 @@ struct sl_backend {
   int synchronized, callback_active, needs_sync, sync_pending;
   backend_key_t *keys;
   size_t key_count, key_capacity, key_head;
+  size_t review_openers;
   int reading_paste;
 };
 
@@ -963,6 +964,9 @@ static int pending_item(const sl_impl_t *impl) {
 int sl_backend_has_keys(const sl_impl_t *impl) {
   return impl->backend && impl->backend->key_count;
 }
+int sl_backend_review_pending(const sl_impl_t *impl) {
+  return impl->backend && impl->backend->review_openers;
+}
 int sl_backend_wait_keys(const sl_impl_t *impl) {
   return sl_backend_wait_edit(impl) ||
          (sl_backend_has_keys(impl) && pending_item(impl));
@@ -1018,6 +1022,8 @@ int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
   if (len)
     memcpy(b->keys[index].bytes, bytes, len);
   ++b->key_count;
+  if (key == SL_KEY_ALT_A && review.id)
+    ++b->review_openers;
   if (key == SL_KEY_PASTE_BEGIN)
     b->reading_paste = 1;
   if (key == SL_KEY_PASTE_END)
@@ -1036,6 +1042,8 @@ int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
   if (*len)
     memcpy(bytes, b->keys[b->key_head].bytes, *len);
   --b->key_count;
+  if (*key == SL_KEY_ALT_A && review->id)
+    --b->review_openers;
   /* Once replay catches up, the editor owns any unfinished paste and
    * consumes its terminator directly from the terminal. */
   if (!b->key_count)
@@ -1124,12 +1132,13 @@ int sl_backend_cancel_edit(sl_t *self) {
 int sl_backend_dismiss_review(sl_impl_t *impl) {
   sl_backend_t *b = impl->backend;
   size_t i;
-  if (!b || b->reading_paste)
+  if (!sl_backend_review_pending(impl) || b->reading_paste)
     return 0;
   for (i = 0; i < b->key_count; ++i) {
     const backend_key_t *queued = &b->keys[(b->key_head + i) % b->key_capacity];
     if (queued->key == SL_KEY_ALT_A && queued->review.id) {
       b->key_count = i;
+      b->review_openers = 0;
       return 1;
     }
   }
@@ -1138,6 +1147,7 @@ int sl_backend_dismiss_review(sl_impl_t *impl) {
 
 void sl_backend_discard_keys(sl_impl_t *impl) {
   impl->backend->key_count = 0;
+  impl->backend->review_openers = 0;
   impl->backend->key_head = 0;
   impl->backend->reading_paste = 0;
 }

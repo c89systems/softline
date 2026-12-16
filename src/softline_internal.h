@@ -325,6 +325,7 @@ int sl_backend_wait_keys(const sl_impl_t *impl);
 int sl_backend_wait_key(const sl_impl_t *impl, int key);
 int sl_backend_reading_paste(const sl_impl_t *impl);
 int sl_backend_has_keys(const sl_impl_t *impl);
+int sl_backend_review_pending(const sl_impl_t *impl);
 typedef struct {
   sl_prompt_id_t id;
   unsigned long epoch;

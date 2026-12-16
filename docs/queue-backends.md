@@ -151,6 +151,8 @@ during a later keypress. Alt-A pressed over a draft still opens the dialog
 if earlier queued edits clear the draft before replay.
 If Alt-A and the decision both wait for replay, choose again once the approval
 has focus. Replayed Enter cannot submit the draft behind the dialog.
+While a modal review is waiting to open, dialog keys also wait, even if the
+host binds them in chat. Ctrl-C, Ctrl-L and a bound Ctrl-T remain available.
 Escape dismisses a pending Alt-A review over a draft immediately. Softline
 discards the opener and any dialog input queued behind it. Earlier queued
 keys retain their order, and subsequent typing edits the draft.

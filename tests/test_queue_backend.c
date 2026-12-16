@@ -815,8 +815,19 @@ struct deferred_review {
   int responses;
   int focus_deferred;
   int typed_after_escape;
+  int draft_bindings;
   int modal;
 };
+
+static int review_draft_key(sl_t *sl, sl_key_t key, void *context,
+                            sl_key_action_t *action) {
+  struct deferred_review *review = context;
+  (void)sl;
+  ++review->draft_bindings;
+  *action = key == 'x' && !review->typed_after_escape ? SL_KEY_ACTION_SUBMIT
+                                                      : SL_KEY_ACTION_PASS;
+  return SL_OK;
+}
 
 static int review_response(void *context, const sl_form_result_t *result) {
   struct deferred_review *review = context;
@@ -954,6 +965,7 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
   int clear = review->modal == REVIEW_CLEAR;
   int dismissed = review->modal >= REVIEW_RELEASE;
   int escape = review->keys[strlen(review->keys) - 1] == '\033';
+  int bound = !strncmp(review->keys, "\033ax", 3);
   /* Alt-Y queues the following q before the review opener. */
   int earlier = !strncmp(review->keys, "\033yq", 3);
   int paired = clear || earlier || !strncmp(review->keys, "\033a", 2);
@@ -963,6 +975,10 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
                        : escape && strlen(review->keys) == 4;
   switch (bridge->stage++) {
   case 0:
+    if (bound) {
+      CHECK(sl_bind_key(sl, 'x', review_draft_key, review) == SL_OK);
+      CHECK(sl_bind_key(sl, 'z', review_draft_key, review) == SL_OK);
+    }
     CHECK(sl_set_buffer(sl, "draft") == SL_OK);
     CHECK(sl_set_cursor(sl, clear ? 5 : 3) == SL_OK);
     if (!paired)
@@ -992,6 +1008,8 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
     sl_queue_result_t result = {0};
     if (review->modal == REVIEW_RACE)
       break;
+    if (bound)
+      CHECK(review->draft_bindings == review->typed_after_escape);
     CHECK(bridge->calls == 1);
     /* Send a distinct key after standalone Escape, before the result.
      * It must edit chat even if the original item disappears. */
@@ -1043,6 +1061,8 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
     }
     break;
   case 5:
+    if (bound)
+      CHECK(review->draft_bindings == (escape ? 2 : 0));
     if (dismissed || escape) {
       CHECK(bridge->calls == 1);
       CHECK(!strcmp(sl_buffer(sl), earlier  ? "draqzxft"
@@ -1292,6 +1312,7 @@ static int review_revision(void) {
   CHECK(!deferred_review_keys("\033a\033", 1));
   CHECK(!deferred_review_keys("\033yq\033a\033", 1));
   CHECK(!deferred_review_keys("\033a\r\033", 1));
+  CHECK(!deferred_review_keys("\033ax", 1));
   CHECK(!deferred_review_keys("\033ax\033", REVIEW_REMOVE));
   CHECK(!deferred_review_keys("\033a\033", REVIEW_NEXT));
   CHECK(!deferred_review_keys("\033a\r", REVIEW_REMOVE));
