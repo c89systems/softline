@@ -8648,12 +8648,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     was_reviewing = sl_queue_reviewing(impl);
     was_in_form = impl->form && !sl_transcript_visible(self);
     form_epoch = impl->form_epoch;
-    if (impl->len && !was_reviewing &&
-        sl_backend_wait_key(impl, SL_KEY_ALT_A)) {
-      int index = sl_prompt_review_index(impl, 0);
-      if (index >= 0)
-        modal_target = impl->prompt_queue.items[index].info.id;
-    }
     if ((!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
                            &review))
@@ -8661,8 +8655,16 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     else if (impl->form_paste || impl->bracketed_paste ||
              (waiting_edit && sl_backend_reading_paste(impl)))
       key = sl_read_paste_input(self, paste_bytes, &paste_len);
-    else
+    else {
+      /* A watch can start a mutation during the read. Capture the target
+       * of a possible Alt-A before dispatching watches, even when idle. */
+      if (impl->backend && impl->len && !was_reviewing && !was_in_form) {
+        int index = sl_prompt_review_index(impl, 0);
+        if (index >= 0)
+          modal_target = impl->prompt_queue.items[index].info.id;
+      }
       key = sl_read_key(self, &idle_read);
+    }
     /* A host can request focus while reading a key. Finish processing the
      * available input, including a bracketed paste, in the old view. */
     if (idle_read && errno == 0 && !impl->request_submit &&

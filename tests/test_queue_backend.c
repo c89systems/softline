@@ -802,6 +802,7 @@ enum {
   REVIEW_RACE,
   REVIEW_RELEASE,
   REVIEW_REMOVE,
+  REVIEW_WATCH_REMOVE,
   REVIEW_NEXT
 };
 
@@ -915,14 +916,27 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
   return 0;
 }
 
-static int review_ack_watch(sl_t *sl, const sl_watch_event_t *event,
-                            void *context) {
+static int start_review_mutation(sl_t *sl, struct deferred_review *review) {
+  struct bridge *bridge = &review->bridge;
+  sl_queue_request_t request = {0};
+  request.operation = SL_QUEUE_SET_INTENT;
+  request.item_id = "held";
+  CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+  CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
+        (ssize_t)strlen(review->keys));
+  return SL_OK;
+}
+
+static int review_mutation_watch(sl_t *sl, const sl_watch_event_t *event,
+                                 void *context) {
   struct deferred_review *review = context;
   struct bridge *bridge = &review->bridge;
   sl_queue_result_t result = {0};
   const char *key = review->keys[0] == 'x' ? "\033n" : "x";
   char byte;
   CHECK(read(event->fd, &byte, 1) == 1);
+  if (byte == 's')
+    return start_review_mutation(sl, review);
   CHECK(bridge->calls == 1 && bridge->request.operation == SL_QUEUE_SET_INTENT);
   result.request_id = bridge->request.request_id;
   result.item_id = "held";
@@ -952,15 +966,13 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
     if (!paired)
       CHECK(write(bridge->master, "\033a", 2) == 2);
     break;
-  case 1: {
-    sl_queue_request_t request = {0};
-    request.operation = SL_QUEUE_SET_INTENT;
-    request.item_id = "held";
-    CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
-    CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
-          (ssize_t)strlen(review->keys));
+  case 1:
+    /* A watch can start the mutation while the editor is reading Alt-A. */
+    if (review->modal == REVIEW_WATCH_REMOVE)
+      CHECK(write(bridge->signal[1], "s", 1) == 1);
+    else
+      CHECK(start_review_mutation(sl, review) == SL_OK);
     break;
-  }
   case 2:
     /* Each deferred key produces an idle callback. Wait through any
      * prefix, dialog input, or paste payload and closing delimiter. */
@@ -1081,10 +1093,10 @@ static int deferred_review_keys(const char *keys, int modal) {
   entries[1].text = "Other";
   entries[1].held = modal == REVIEW_NEXT;
   CHECK(snapshot(bridge->sl, "q1", entries, 2) == SL_OK);
-  if (modal == REVIEW_RACE) {
+  if (modal == REVIEW_RACE || modal == REVIEW_WATCH_REMOVE) {
     CHECK(!pipe(bridge->signal));
     CHECK(sl_watch_add(bridge->sl, bridge->signal[0], SL_WATCH_READ,
-                       review_ack_watch, &review, &watch) == SL_OK);
+                       review_mutation_watch, &review, &watch) == SL_OK);
   }
   CHECK(sl_set_idle_callback(bridge->sl, deferred_review_idle, &review) ==
         SL_OK);
@@ -1092,7 +1104,7 @@ static int deferred_review_keys(const char *keys, int modal) {
   CHECK(!bridge->failed && bridge->stage == (modal ? 6 : 7));
   sl_form_close(review.form);
   sl_destroy(bridge->sl);
-  if (modal == REVIEW_RACE) {
+  if (modal == REVIEW_RACE || modal == REVIEW_WATCH_REMOVE) {
     close(bridge->signal[0]);
     close(bridge->signal[1]);
   }
@@ -1240,6 +1252,7 @@ static int review_revision(void) {
   CHECK(!deferred_review_keys("\033ax\033", REVIEW_REMOVE));
   CHECK(!deferred_review_keys("\033a\033", REVIEW_NEXT));
   CHECK(!deferred_review_keys("\033a\r", REVIEW_REMOVE));
+  CHECK(!deferred_review_keys("\033a\r", REVIEW_WATCH_REMOVE));
   CHECK(!deferred_review_keys("\033a\033\r", REVIEW_RELEASE));
   CHECK(!deferred_review_keys("\033a\r", REVIEW_NEXT));
   CHECK(!deferred_review_keys("\033a\033[200~x\033[201~", REVIEW_REMOVE));
