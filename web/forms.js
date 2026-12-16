@@ -325,15 +325,13 @@ export class FormPanel {
       return radio;
     });
     const select = (i, focus = true) => {
+      if (index !== i) this.fieldError(field, '');
       index = i;
       buttons.forEach((radio, at) => { radio.checked = at === i; });
       text.tabIndex = i === other ? 0 : -1;
       buttons[other].tabIndex = i === other ? -1 : 0;
       field.input = i === other ? text : buttons[i];
-      if (focus) {
-        this.fieldError(field, '');
-        this.focusRequest(this.active);
-      }
+      if (focus) this.focusRequest(this.active);
     };
     text.addEventListener('focus', () => { if (index !== other) select(other, false); });
     text.addEventListener('input', () => this.fieldError(field, ''));

@@ -568,6 +568,15 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         assert(ui.document.activeElement.tagName === 'TEXTAREA', 'Other did not accept typing immediately');
         key('Enter');
         assert(!results().length, 'empty required answer sent');
+        const error = ui.get('request-fields').children[0].querySelector('p');
+        assert(writeIn['aria-invalid'] === 'true' && error.textContent, 'required write-in error missing');
+        key('p', true);
+        const radio = ui.document.activeElement;
+        assert(writeIn['aria-invalid'] === 'false' && !error.textContent, 'preset retained the write-in error');
+        ui.event({ type: 'form_error', id, field, text: 'Choose a different answer.' });
+        assert(radio['aria-invalid'] === 'true' && error.textContent, 'preset error missing');
+        writeIn.focus();
+        assert(radio['aria-invalid'] === 'false' && !error.textContent, 'direct focus retained the preset error');
         ui.document.activeElement.value = expected;
         writeIn.setSelectionRange(1, 3);
         key('p', true);
