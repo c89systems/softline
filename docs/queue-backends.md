@@ -97,6 +97,10 @@ also show the saved revision before the acknowledgement identifies it.
 If another update supersedes that revision before dispatch, Softline releases
 the request slot. Superseded and rejected saves both leave approval
 to the operator.
+When a subscription gap triggers recovery after the acknowledgement, that
+snapshot also reconciles the save, even if it skips the saved revision.
+A snapshot requested before the acknowledgement may still show the old edit
+hold, so that snapshot alone cannot establish that the saved revision was superseded.
 If the bridge refuses or the backend rejects the automatic approval, the queue
 panel reports that the edit was saved. Alt+A reviews the oldest held prompt
 while preserving any newer draft and its cursor.

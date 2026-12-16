@@ -403,8 +403,15 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   if (out)
     *out = pending.value.request_id;
   backend->pending[backend->pending_count++] = pending;
-  if (input->operation == SL_QUEUE_SYNCHRONIZE)
+  if (input->operation == SL_QUEUE_SYNCHRONIZE) {
+    size_t index;
     backend->sync_pending = 1;
+    /* A gap recovery also covers saves accepted before this handoff.
+     * Acknowledgements arriving afterwards may postdate its snapshot. */
+    for (index = 0; index < backend->pending_count; ++index)
+      if (awaiting_approval(&backend->pending[index]))
+        backend->pending[index].sync_requested = 1;
+  }
   return SL_OK;
 }
 

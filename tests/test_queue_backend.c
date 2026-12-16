@@ -38,6 +38,8 @@ enum sync_outcome {
   SYNC_REJECTED,
   SYNC_RECONNECT,
   SYNC_GAP,
+  SYNC_GAP_SKIPPED_SAVE,
+  SYNC_GAP_BEFORE_ACK,
   SYNC_EARLY_SNAPSHOT,
   SYNC_EARLY_DELTA
 };
@@ -1219,6 +1221,9 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   int superseded = bridge->approval_outcome == APPROVAL_SUPERSEDED || lifted;
   int rejected = bridge->approval_outcome == APPROVAL_REJECTED || replaced;
   int reconnect = bridge->save_sync == SYNC_RECONNECT;
+  int skipped = bridge->save_sync == SYNC_GAP_SKIPPED_SAVE;
+  int before_ack = bridge->save_sync == SYNC_GAP_BEFORE_ACK;
+  int gap = bridge->save_sync == SYNC_GAP || skipped || before_ack;
   int early = bridge->save_sync == SYNC_EARLY_SNAPSHOT ||
               bridge->save_sync == SYNC_EARLY_DELTA;
   int check_capacity =
@@ -1304,9 +1309,10 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   change.entries = &entry;
   change.count = change.total_count = 1;
   change.request_id = result.request_id;
-  switch (reconnect && bridge->calls == 3        ? 4
-          : check_capacity && bridge->calls == 4 ? 3
-                                                 : bridge->calls) {
+  switch (reconnect && bridge->calls == 3 ? 4
+          : (check_capacity || before_ack) && bridge->calls == 4
+              ? 3
+              : bridge->calls) {
   case 0:
     CHECK(write(bridge->master, "\033a\033e", 4) == 4);
     return SL_OK;
@@ -1331,9 +1337,9 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     bridge->save_request = result.request_id;
     result.item_id = entry.id;
     result.item_revision = "v3";
-    if (!early)
+    if (!early && !before_ack)
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-    if (bridge->save_sync == SYNC_GAP || early) {
+    if (gap || early) {
       /* Force recovery for the subscription, independently of the save. */
       change.kind = SL_QUEUE_STATE;
       change.previous_revision = "missed";
@@ -1359,6 +1365,22 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     }
     return SL_OK;
   case 3:
+    if (before_ack && bridge->calls == 3) {
+      /* Recovery was requested before the save was acknowledged. A stale
+       * snapshot arriving after the acknowledgement must not retire it. */
+      sl_queue_result_t saved = {0};
+      CHECK(bridge->request.operation == SL_QUEUE_SYNCHRONIZE);
+      saved.request_id = bridge->save_request;
+      saved.item_id = entry.id;
+      saved.item_revision = "v3";
+      CHECK(sl_queue_backend_result(sl, &saved) == SL_OK);
+      entry.revision = "v2";
+      entry.text = "original";
+      entry.edit_held = 1;
+      entry.edit_token = "owned";
+      CHECK(snapshot(sl, "q2", &entry, 1) == SL_OK);
+      return sl_queue_backend_result(sl, &result);
+    }
     if (check_capacity && bridge->calls == 4) {
       CHECK(bridge->request.operation == SL_QUEUE_OFFER);
       CHECK(write(bridge->signal[1], "a", 1) == 1);
@@ -1395,7 +1417,12 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       entry.held = 0;
       entry.revision = "v4";
     }
-    if (bridge->state_before_save || save_delta) {
+    if (skipped) {
+      /* The first recovery snapshot is already past the accepted edit. */
+      entry.revision = "v4";
+      entry.text = "superseding edit";
+      CHECK(snapshot(sl, "q4", &entry, 1) == SL_OK);
+    } else if (bridge->state_before_save || save_delta) {
       sl_queue_entry_t borrowed;
       CHECK(sl_queue_backend_entry(sl, 0, &borrowed) == SL_OK);
       entry.id = borrowed.id;
@@ -1414,7 +1441,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       change.previous_revision = saved_queue_revision;
       change.revision = advanced_queue_revision;
       CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
-    } else if (superseded && !lifted) {
+    } else if (superseded && !lifted && !skipped) {
       /* Both ordered updates arrive before the readline loop can pump. */
       entry.id = "remote/edit";
       entry.revision = "v4";
@@ -1424,7 +1451,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       change.request_id = 0;
       CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
     }
-    if (bridge->save_sync == SYNC_GAP || early)
+    if (!save_delta || early)
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
     if (early) {
       /* Only now does the owner identify the saved revision. */
@@ -1437,9 +1464,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       CHECK(write(bridge->signal[1], "o", 1) == 1);
       return SL_OK;
     }
-    if (early)
-      return SL_OK;
-    return save_delta ? SL_OK : sl_queue_backend_result(sl, &result);
+    return SL_OK;
   case 4:
   case 5:
     if (superseded) {
@@ -1562,7 +1587,8 @@ static int recover_saved_edit(int state_before_save,
   CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
   CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_EOF);
   CHECK(source == SL_PROMPT_SOURCE_NONE &&
-        bridge.calls + (sync == SYNC_RECONNECT) - check_capacity ==
+        bridge.calls + (sync == SYNC_RECONNECT) - check_capacity -
+                (sync == SYNC_GAP_BEFORE_ACK) ==
             (outcome == APPROVAL_ACCEPTED || superseded ? 4
              : outcome == APPROVAL_REPLACED             ? 6
                                                         : 5));
@@ -2530,6 +2556,8 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_LIFTED, SYNC_REFUSED) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_GAP) ||
+         recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_GAP_SKIPPED_SAVE) ||
+         recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_GAP_BEFORE_ACK) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_EARLY_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REHELD, SYNC_EARLY_DELTA) ||
          recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_EARLY_SNAPSHOT) ||
