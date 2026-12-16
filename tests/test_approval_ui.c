@@ -65,6 +65,8 @@ enum scenario {
   UPPER_APPROVE,
   UPPER_REJECT,
   ALT_A_BACK,
+  HOST_APPROVE_FIRST,
+  HOST_REJECT_FIRST,
   ALT_UNFOCUSED
 };
 struct ui {
@@ -117,6 +119,9 @@ static int is_steer(enum scenario kind) {
 static int is_preview(enum scenario kind) {
   return kind >= MESSAGE_TRUNCATE && kind <= MESSAGE_WORDS_TABS;
 }
+static int host_resolves_first(enum scenario kind) {
+  return kind == HOST_APPROVE_FIRST || kind == HOST_REJECT_FIRST;
+}
 static int binding(sl_t *sl, sl_key_t key, void *data,
                    sl_key_action_t *action) {
   struct ui *state = data;
@@ -161,6 +166,19 @@ static int ready(sl_t *sl, const sl_watch_event_t *event, void *data) {
     }
   }
   state->text[state->used] = 0;
+  if (host_resolves_first(state->kind) && state->phase == 1) {
+    if (strstr(state->text + state->mark, "[ Approve ]")) {
+      REQUIRE(!strcmp(sl_buffer(sl), "draft"));
+      REQUIRE((state->kind == HOST_APPROVE_FIRST
+                   ? sl_prompt_queue_approve(sl, state->id)
+                   : sl_prompt_queue_reject(sl, state->id)) == SL_OK);
+      /* Alt-E arrives in the same read as the host decision. It belongs
+       * to the retired modal, not the chat binding or the next approval. */
+      REQUIRE(send_keys(state, "\033e\r"));
+      state->phase = 3;
+    }
+    return SL_OK;
+  }
   question = strstr(state->text + state->mark, "Alt-A");
   if (!strstr(state->text + state->mark, "Alt-E") ||
       (!strstr(state->text + state->mark, "Queued:") &&
@@ -276,7 +294,10 @@ static int ready(sl_t *sl, const sl_watch_event_t *event, void *data) {
         REQUIRE(strstr(state->text, "edited café") &&
                 strstr(state->text, "second line"));
     }
-    if (is_preview(state->kind)) {
+    if (host_resolves_first(state->kind)) {
+      REQUIRE(send_keys(state, "draft\033a"));
+      state->phase = 1;
+    } else if (is_preview(state->kind)) {
       REQUIRE(strstr(state->text, "message-line-00"));
       if (state->kind >= MESSAGE_WORDS) {
         const char *expected =
@@ -460,6 +481,10 @@ static int run_ui(enum scenario kind, int native, int width, struct ui *state) {
   }
   if (!deferred) {
     CHECK(sl_prompt_queue_append(sl, message, 1, &state->id) == SL_OK);
+    if (host_resolves_first(kind)) {
+      CHECK(sl_prompt_queue_append(sl, "second", 1, &state->other) == SL_OK);
+      CHECK(sl_bind_key(sl, SL_KEY_ALT_E, binding, state) == SL_OK);
+    }
     if (is_steer(kind))
       CHECK(sl_prompt_queue_set_mode(sl, 0, SL_PROMPT_QUEUE_MODE_STEER) ==
             SL_OK);
@@ -518,8 +543,16 @@ static int run_ui(enum scenario kind, int native, int width, struct ui *state) {
                                      kind == ESC_BACK || kind == ALT_A_BACK
                                  ? 2
                                  : 1));
-  if ((kind >= TYPE_NORMAL && kind <= ENTER_NORMAL) || kind == ENTER_FOCUSED ||
-      kind == ARROW_INPUT || kind == ALT_A_BACK || kind == ALT_UNFOCUSED) {
+  if (host_resolves_first(kind)) {
+    CHECK(state->phase == 3 && line && !strcmp(line, "draft") &&
+          source == SL_PROMPT_SOURCE_DIRECT);
+    CHECK(sl_prompt_queue_info(sl, index_of(sl, state->other), &info) ==
+              SL_OK &&
+          info.held);
+    sl_free_string(sl, line);
+  } else if ((kind >= TYPE_NORMAL && kind <= ENTER_NORMAL) ||
+             kind == ENTER_FOCUSED || kind == ARROW_INPUT ||
+             kind == ALT_A_BACK || kind == ALT_UNFOCUSED) {
     CHECK(line &&
           !strcmp(line, kind == ENTER_NORMAL || kind == ENTER_FOCUSED ? ""
                         : kind == ARROW_INPUT   ? "history-draft"

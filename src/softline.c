@@ -619,20 +619,25 @@ static int sl_prompt_review_index(const sl_impl_t *impl, sl_prompt_id_t id) {
   return sl_prompt_held_index(impl, id);
 }
 
+/* Zero asks the FIFO lookup for its next candidate. It can never identify
+ * the dialog that owns input, even if a watch just resolved its item. */
+static sl_prompt_id_t sl_modal_review_id(const sl_prompt_queue_t *queue) {
+  return queue->approval_review && queue->approval_focused ? queue->approval_id
+                                                           : 0;
+}
+
 /* Offer inline approvals at an empty editing boundary. Explicit review can
  * keep a held item focused while the operator's draft is present. */
 static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
   if (impl && impl->len &&
-      !(impl->prompt_queue.approval_review &&
-        impl->prompt_queue.approval_focused))
+      (!id || id != sl_modal_review_id(&impl->prompt_queue)))
     return -1;
   return sl_prompt_review_index(impl, id);
 }
 
 static int sl_queue_reviewing(const sl_impl_t *impl) {
-  return impl->prompt_queue.approval_review &&
-         impl->prompt_queue.approval_focused &&
-         sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0;
+  sl_prompt_id_t id = sl_modal_review_id(&impl->prompt_queue);
+  return id && sl_prompt_review_index(impl, id) >= 0;
 }
 
 static void sl_focus_approval(sl_prompt_queue_t *queue, int index, int modal) {
