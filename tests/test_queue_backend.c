@@ -1221,8 +1221,16 @@ static void idle_review_revision(sl_t *sl, void *context) {
   }
 }
 
+static volatile sig_atomic_t stop_signals;
+static void stop_signal(int sig) {
+  (void)sig;
+  ++stop_signals;
+}
+
 static int review_change(const char *keys, int remove) {
   struct bridge bridge = {0};
+  struct sigaction action = {0}, previous;
+  int interrupt = keys && !strcmp(keys, "\003");
   struct winsize size = {24, 80, 0, 0};
   sl_queue_entry_t entry = {0};
   sl_prompt_source_t source;
@@ -1250,11 +1258,23 @@ static int review_change(const char *keys, int remove) {
                      watch_review_revision, &bridge, &watch) == SL_OK);
   CHECK(sl_set_idle_callback(bridge.sl, idle_review_revision, &bridge) ==
         SL_OK);
+  if (interrupt) {
+    action.sa_handler = stop_signal;
+    sigemptyset(&action.sa_mask);
+    stop_signals = 0;
+    CHECK(!sigaction(SIGINT, &action, &previous));
+  }
   CHECK(write(bridge.signal[1], "s", 1) == 1);
   CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
-  CHECK(!bridge.failed &&
-        sl_last_readline_status(bridge.sl) == SL_READLINE_EOF &&
-        bridge.calls == (keys ? 0 : 1) && (!keys || bridge.stage == 4));
+  CHECK(!bridge.failed);
+  if (interrupt) {
+    CHECK(!sigaction(SIGINT, &previous, NULL));
+    CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_INTERRUPTED &&
+          stop_signals == 1 && bridge.stops == 1 && bridge.calls == 1);
+  } else {
+    CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_EOF &&
+          bridge.calls == (keys ? 0 : 1) && (!keys || bridge.stage == 4));
+  }
   sl_destroy(bridge.sl);
   close(bridge.master);
   close(slave);
@@ -1281,6 +1301,7 @@ static int review_revision(void) {
   CHECK(!deferred_review_keys("\033a\033[200~x\033[201~", REVIEW_REMOVE));
   CHECK(!deferred_review_keys("\033a\033[200~", REVIEW_RELEASE));
   for (remove = 0; remove <= 1; ++remove) {
+    CHECK(!review_change("\003", remove));
     CHECK(!review_change("\033", remove));
     CHECK(!review_change("\r", remove));
     CHECK(!review_change("\033\r", remove));
@@ -2312,11 +2333,6 @@ static int reconnect_edit(int kind) {
   return 0;
 }
 
-static volatile sig_atomic_t stop_signals;
-static void stop_signal(int sig) {
-  (void)sig;
-  ++stop_signals;
-}
 struct stop_fixture {
   struct bridge b;
   int phase, ticks, kind;

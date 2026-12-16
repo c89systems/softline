@@ -260,8 +260,9 @@ Enter neither answers nor submits the draft. Escape restores the draft.
 An approval or rejection applies to the displayed revision.
 If the entry changes while a decision key is being read, Softline redraws the
 review and waits for another decision. If the item is removed or released
-while the dialog owns input, Softline discards the in-flight key or bracketed
-paste. The next input goes to the restored draft at its preserved cursor.
+while the dialog owns input, Softline discards in-flight dialog input, including
+bracketed paste. Ctrl-C still reaches the host binding or interrupts the read.
+The next input goes to the restored draft at its preserved cursor.
 An open transcript keeps its keyboard input when a review closes behind it.
 
 An inline question stays visible when typing resumes. The input keeps its

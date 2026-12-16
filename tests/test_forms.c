@@ -610,6 +610,7 @@ struct focus_host {
   sl_form_t *preset;
   int master;
   int responses;
+  int interrupts;
   int between_reads_accepted;
 };
 
@@ -649,6 +650,15 @@ static int focus_response(void *context, const sl_form_result_t *result) {
   return SL_OK;
 }
 
+static int focus_interrupt(sl_t *editor, sl_key_t key, void *context,
+                           sl_key_action_t *action) {
+  struct focus_host *host = context;
+  CHECK(key == SL_KEY_CTRL_C && !strcmp(sl_buffer(editor), "unsent"));
+  ++host->interrupts;
+  *action = SL_KEY_ACTION_HANDLED;
+  return SL_OK;
+}
+
 static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
                        void *context) {
   struct focus_host *host = context;
@@ -664,11 +674,13 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
                        &host->preset) == SL_OK);
     return sl_form_focus(host->preset);
   case 'e':
+  case 'i':
   case 'b':
   case 'm': {
     /* A watch and terminal input can become ready in one poll. Deliver
      * the bytes before the post-watch terminal readiness check. */
     const char *input = command == 'e'   ? "\r"
+                        : command == 'i' ? "\003"
                         : command == 'b' ? "\033[200~lost\r\033[201~"
                                          : "tail\r\033[201~";
     sl_form_close(host->preset);
@@ -740,9 +752,11 @@ static int read_focused_forms(int master, int slave, int commands,
   if (live_output)
     CHECK(sl_output_stream_begin(editor) == SL_OK);
   CHECK(sl_form_focus(NULL) == SL_ERROR_INVALID);
+  CHECK(sl_bind_key(editor, SL_KEY_CTRL_C, focus_interrupt, &host) == SL_OK);
   CHECK(sl_watch_add(editor, commands, SL_WATCH_READ, focus_watch, &host,
                      &watch) == SL_OK);
   line = sl_readline(editor, "> ");
+  CHECK(host.interrupts == 1);
   CHECK(line && !strcmp(line, "unzPASTExZXsent") && host.responses == 4);
   sl_free_string(editor, line);
   if (live_output) {
@@ -826,7 +840,7 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
   CHECK(!expect_row_tail_background(screen, status_label, 1));
   {
     const char *scenario;
-    for (scenario = "ebm"; *scenario; ++scenario) {
+    for (scenario = "eibm"; *scenario; ++scenario) {
       CHECK(write(commands, "p", 1) == 1);
       CHECK(!expect_frame(screen, "Choose a branch", NULL));
       if (*scenario == 'e') {

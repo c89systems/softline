@@ -175,7 +175,8 @@ request. Call `sl_form_focus(form)` to show a specific confirmation, question,
 or form, including from a watch callback. Softline processes buffered and
 deferred keys in the current view and finishes any bracketed paste before
 switching focus on redraw. If the host withdraws the visible form during
-a read, Softline discards the in-flight key or the rest of the paste.
+a read, Softline discards in-flight form input or the rest of the paste.
+Ctrl-C still reaches the host binding or interrupts the read.
 Alt+A cycles through host requests in arrival
 order, then reviews the oldest held queue or steering prompt. Escape returns
 to the chat draft. The editor keeps each answer draft and caret when cycling,

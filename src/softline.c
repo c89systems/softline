@@ -8701,11 +8701,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         errno = 0;
       }
     }
-    /* A watch may dismiss the modal while reading its key. Discard the
-     * complete input in that case, including any remaining paste bytes. */
+    /* A watch may dismiss the modal while reading its key. Discard dialog
+     * input, including a partial paste, but keep the global interrupt. */
     if (((was_reviewing && !sl_queue_reviewing(impl)) ||
          (was_in_form && form_epoch != impl->form_epoch)) &&
-        !impl->form_paste && key != SL_KEY_NONE) {
+        !impl->form_paste && key != SL_KEY_NONE && key != SL_KEY_CTRL_C) {
       if (key == SL_KEY_PASTE_BEGIN)
         impl->form_paste = 1;
       else if (key >= 128 && key < 256)
