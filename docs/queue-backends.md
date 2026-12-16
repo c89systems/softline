@@ -158,6 +158,8 @@ discards the opener and any dialog input queued behind it. Earlier queued
 keys retain their order, and subsequent typing edits the draft.
 If the original item is no longer first in line for approval when Alt-A
 replays over a draft, Softline discards the input queued behind Alt-A.
+If another deferred Alt-A cycles away from that review, Softline also
+discards the remaining dialog input, including any unfinished paste.
 A new keystroke is required to edit the draft or review another item.
 A host focus request waits for deferred input and any unfinished paste, even
 if the backend acknowledges the operation midway through the paste.

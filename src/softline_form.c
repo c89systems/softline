@@ -250,7 +250,7 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
   const sl_form_action_t *actions = sl_form_actions(form->request, &count);
   if (impl->form_paste) {
     if (key == SL_KEY_PASTE_END)
-      impl->form_paste = 0;
+      impl->form_paste = SL_FORM_PASTE_NONE;
     else if (sl_form_editing(form))
       return sl_form_edit_key(form, key, bytes, length, 1);
     return SL_OK;
@@ -280,7 +280,7 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
     sl_form_set_active(impl, NULL);
     break;
   case SL_KEY_PASTE_BEGIN:
-    impl->form_paste = 1;
+    impl->form_paste = SL_FORM_PASTE_EDIT;
     break;
   case SL_KEY_ENTER:
   case SL_KEY_TAB:

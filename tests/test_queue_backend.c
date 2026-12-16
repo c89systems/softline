@@ -832,6 +832,8 @@ static int review_draft_key(sl_t *sl, sl_key_t key, void *context,
 static int review_response(void *context, const sl_form_result_t *result) {
   struct deferred_review *review = context;
   CHECK(!strcmp(result->id, "confirm"));
+  if (!strncmp(review->keys, "\033a\033a", 4))
+    CHECK(result->count == 1 && !strcmp(result->values[0].text, "original"));
   ++review->responses;
   return SL_OK;
 }
@@ -839,9 +841,15 @@ static int review_response(void *context, const sl_form_result_t *result) {
 static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
   static const sl_form_request_t form = {
       "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
+  static const sl_form_field_t field = {
+      "answer", "Branch", SL_FORM_TEXT, 1, "original", NULL, 0};
+  static const sl_form_action_t action = {"answer", "Reply", SL_FORM_ANSWER};
+  static const sl_form_request_t question = {
+      "confirm", "Service", "Which branch?", &field, 1, &action, 1};
   struct bridge *bridge = &review->bridge;
   int split_paste = strstr(review->keys, "\033[200~") != NULL;
-  int focus_form = split_paste || !strcmp(review->keys, "\033a");
+  int cycle = !strncmp(review->keys, "\033a\033a", 4);
+  int focus_form = cycle || split_paste || !strcmp(review->keys, "\033a");
   int paired = strlen(review->keys) == 4;
   const char *answer = review->keys + (paired ? 2 : 0);
   switch (bridge->stage++) {
@@ -861,6 +869,16 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     break;
   }
   case 2:
+    if (cycle) {
+      /* Announce a passive question either between the two Alt-A keys or
+       * after both have been queued. The third key must reach neither draft. */
+      if (review->focus_deferred == (review->keys[4] == 'x' ? 0 : 1))
+        CHECK(sl_form_open(sl, &question, review_response, NULL, review,
+                           &review->form) == SL_OK);
+      if (!review->focus_deferred++)
+        --bridge->stage;
+      break;
+    }
     /* Each deferred key reaches the idle callback. Wait for the answer
      * or the paste opener, then acknowledge after the first pasted byte. */
     if ((paired || split_paste) && !review->focus_deferred) {
@@ -904,7 +922,9 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     CHECK(bridge->calls == 1 && review->responses == 0);
     break;
   case 5:
-    if (focus_form)
+    if (cycle)
+      CHECK(write(bridge->master, "\r", 1) == 1);
+    else if (focus_form)
       CHECK(write(bridge->master, "x", 1) == 1);
     else
       CHECK(write(bridge->master, answer, 2) == 2);
@@ -1305,6 +1325,9 @@ static int review_change(const char *keys, int remove) {
 
 static int review_revision(void) {
   int remove;
+  CHECK(!deferred_review_keys("\033a\033a\r", 0));
+  CHECK(!deferred_review_keys("\033a\033ax", 0));
+  CHECK(!deferred_review_keys("\033a\033a\033[200~", 0));
   CHECK(!deferred_review_keys("\033y\025\033ax\r", REVIEW_CLEAR));
   CHECK(!deferred_review_keys("\033n", REVIEW_RACE));
   CHECK(!deferred_review_keys("x", REVIEW_RACE));

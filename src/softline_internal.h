@@ -139,7 +139,11 @@ typedef struct sl_impl {
   sl_form_live_t *forms, *form, *form_focus_pending;
   unsigned long form_epoch;
   int64_t form_preview_deadline;
-  int form_paste;
+  enum {
+    SL_FORM_PASTE_NONE,
+    SL_FORM_PASTE_EDIT,
+    SL_FORM_PASTE_DISCARD
+  } form_paste;
   sl_image_t *image;
   sl_image_paste_callback_t image_callback;
   void *image_context;

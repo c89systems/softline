@@ -8445,6 +8445,14 @@ static int sl_approval_answer_key(int key) {
          key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N';
 }
 
+/* A change of review target invalidates all input reserved for the old
+ * dialog. A paste may still have bytes in the terminal after replay. */
+static void sl_discard_review_input(sl_impl_t *impl) {
+  if (sl_backend_reading_paste(impl))
+    impl->form_paste = SL_FORM_PASTE_DISCARD;
+  sl_backend_discard_keys(impl);
+}
+
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
                                int replayed, sl_review_target_t review) {
   sl_impl_t *impl = sl_impl(self);
@@ -8453,10 +8461,10 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
       (replayed && !sl_queue_reviewing(impl) && !impl->form_paste))
     return SL_OK;
   if (impl->form_paste) {
-    if (impl->form)
+    if (impl->form && impl->form_paste == SL_FORM_PASTE_EDIT)
       result = sl_form_key(self, *key, bytes, length);
     else if (*key == SL_KEY_PASTE_END)
-      impl->form_paste = 0;
+      impl->form_paste = SL_FORM_PASTE_NONE;
   } else if (impl->bracketed_paste ||
              (!replayed && sl_backend_reading_paste(impl)) ||
              sl_transcript_visible(self))
@@ -8464,6 +8472,12 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
   else if (*key == SL_KEY_ALT_A && (impl->forms || sl_queue_reviewing(impl))) {
     int after_last = impl->form && !impl->form->next;
     int queue_index = after_last ? sl_prompt_review_index(impl, 0) : -1;
+    /* A newly announced form must not intercept a second Alt-A before
+     * the queued opener. After cycling, require fresh input in that view. */
+    if (!replayed && sl_backend_review_pending(impl))
+      return SL_OK;
+    if (replayed)
+      sl_discard_review_input(impl);
     impl->prompt_queue.approval_focused = 0;
     impl->prompt_queue.approval_review = 0;
     sl_form_cycle(self);
@@ -8508,7 +8522,7 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     else if (*key == SL_KEY_ESCAPE)
       impl->prompt_queue.approval_focused = 0;
     else if (*key == SL_KEY_PASTE_BEGIN)
-      impl->form_paste = 1;
+      impl->form_paste = SL_FORM_PASTE_DISCARD;
     else if (*key == SL_KEY_CTRL_C || *key == SL_KEY_CTRL_T ||
              *key == SL_KEY_ALT_E)
       return SL_OK;
@@ -8709,8 +8723,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (!replayed)
         review.id = modal_target;
       else if (review.id && sl_prompt_review_index(impl, review.id) < 0) {
-        impl->form_paste = sl_backend_reading_paste(impl);
-        sl_backend_discard_keys(impl);
+        sl_discard_review_input(impl);
         key = SL_KEY_NONE;
         errno = 0;
       }
@@ -8721,7 +8734,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
          (was_in_form && form_epoch != impl->form_epoch)) &&
         !impl->form_paste && key != SL_KEY_NONE && key != SL_KEY_CTRL_C) {
       if (key == SL_KEY_PASTE_BEGIN)
-        impl->form_paste = 1;
+        impl->form_paste = SL_FORM_PASTE_DISCARD;
       else if (key >= 128 && key < 256)
         (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
       key = SL_KEY_NONE;
