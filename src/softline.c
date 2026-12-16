@@ -34,7 +34,7 @@ typedef struct sl_row {
 } sl_row_t;
 
 typedef struct sl_render {
-  int width;
+  int width, columns;
   sl_row_t *rows;
   int cap;
   int count;
@@ -3379,8 +3379,8 @@ static int sl_dialog_row_style(sl_row_t *row, const char *style, int indent) {
          sl_row_append_cells(row, "  ", (size_t)indent, indent);
 }
 
-static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row, int width,
-                              int scrollback) {
+static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row,
+                              int width) {
   int indent = width > 4 ? 2 : 0;
   if (body->title) {
     if (sl_dialog_row_style(row, body->heading_style, indent) != 0 ||
@@ -3402,7 +3402,7 @@ static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row, int width,
     body->remaining -= used;
     body->question = 0;
   }
-  return sl_dialog_fill(row, width, scrollback);
+  return 0;
 }
 
 /* Wrap each answer independently, with continuation lines aligned to the
@@ -3436,7 +3436,7 @@ static int sl_dialog_preset_row(sl_dialog_text_t *body, sl_row_t *row,
     ++body->option;
     body->offset = 0;
   }
-  return sl_dialog_fill(row, width, scrollback);
+  return 0;
 }
 
 /* Reserve room for the list before laying out a long question. On a short
@@ -3471,8 +3471,7 @@ static int sl_dialog_line(sl_render_t *render, const char *text,
     return -1;
   row = &render->rows[render->count - 1];
   return sl_dialog_row_style(row, style, indent) ||
-         sl_queue_row_append_preview(row, text, render->width - indent, "") ||
-         sl_dialog_fill(row, render->width, 0);
+         sl_queue_row_append_preview(row, text, render->width - indent, "");
 }
 
 static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *keys,
@@ -3496,8 +3495,7 @@ static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *keys,
   while (row->cols < left)
     if (sl_row_append_cells(row, " ", 1, 1) != 0)
       return -1;
-  return sl_queue_row_append_preview(row, keys, width - row->cols, "") ||
-         sl_dialog_fill(row, width, 0);
+  return sl_queue_row_append_preview(row, keys, width - row->cols, "");
 }
 
 static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
@@ -3548,7 +3546,7 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
   }
   if (available > 3 && body.title) {
     if (sl_render_new_row_at(render, 0, 0) != 0 ||
-        sl_dialog_body_row(&body, &render->rows[render->count - 1], width, 0) !=
+        sl_dialog_body_row(&body, &render->rows[render->count - 1], width) !=
             0 ||
         sl_dialog_line(render, "", "", 0) != 0)
       return -1;
@@ -3556,8 +3554,7 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
   }
   while (available > 0 && (body.title || body.remaining)) {
     if (sl_render_new_row_at(render, 0, 0) != 0 ||
-        sl_dialog_body_row(&body, &render->rows[render->count - 1], width, 0) !=
-            0)
+        sl_dialog_body_row(&body, &render->rows[render->count - 1], width) != 0)
       return -1;
     --available;
   }
@@ -3605,7 +3602,7 @@ static int sl_dialog_export_row(sl_t *self, void *context, const char **bytes,
   memset(&preview->row, 0, sizeof(preview->row));
   *length = 0;
   if (preview->body.title || preview->body.remaining) {
-    if (sl_dialog_body_row(&preview->body, &preview->row, preview->width, 1))
+    if (sl_dialog_body_row(&preview->body, &preview->row, preview->width))
       return SL_ERROR_NOMEM;
   } else if (preview->body.presets &&
              preview->body.option < preview->body.presets->option_count) {
@@ -3613,7 +3610,8 @@ static int sl_dialog_export_row(sl_t *self, void *context, const char **bytes,
       return SL_ERROR_NOMEM;
   } else
     return SL_OK;
-  if (sl_row_append(&preview->row, "\n", 1))
+  if (sl_dialog_fill(&preview->row, preview->width, 1) ||
+      sl_row_append(&preview->row, "\n", 1))
     return SL_ERROR_NOMEM;
   *bytes = preview->row.text;
   *length = preview->row.len;
@@ -4484,7 +4482,8 @@ static int sl_render_layout(sl_t *self, const char *prompt,
   impl = sl_impl(self);
   if (!impl)
     return -1;
-  width = sl_terminal_width(impl);
+  render->columns = sl_terminal_columns(impl);
+  width = sl_wrap_width(impl, render->columns);
   if (width < 1)
     width = 1;
   render->width = width;
@@ -4812,11 +4811,9 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
       return -1;
     if (presets && !render->input_len)
       return sl_queue_row_append_preview(row, "Other…",
-                                         render->width - row->cols, "") ||
-             sl_dialog_fill(row, render->width, 0);
+                                         render->width - row->cols, "");
     if (buttons)
-      return sl_render_dialog_buttons(impl, row, render->width) ||
-             sl_dialog_fill(row, render->width, 0);
+      return sl_render_dialog_buttons(impl, row, render->width);
     if (sl_row_append(row, input_style, strlen(input_style)) != 0)
       return -1;
     while (pos < row->text_end) {
@@ -4852,8 +4849,6 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
     if ((dim || input_style[0]) && sl_row_append(row, "\033[0m", 4) != 0)
       return -1;
     if (row->cols != indent)
-      return -1;
-    if (modal && sl_dialog_fill(row, render->width, 0))
       return -1;
   }
   return 0;
@@ -5294,6 +5289,16 @@ retry:
     sl_render_free(&render);
     sl_set_error(self, "failed to format prompt viewport");
     return -1;
+  }
+  /* Wrap content at the configured width, then paint every visible dialog
+   * row to the physical terminal margin, including the editor. */
+  if (render.dialog) {
+    for (i = 0; i < render.count; ++i)
+      if (sl_dialog_fill(&render.rows[i], render.columns, 0)) {
+        sl_render_free(&render);
+        sl_set_error(self, "failed to finish dialog row");
+        return -1;
+      }
   }
   if (impl->live_scroll_region && !sl_prompt_uses_absolute_rows(impl) &&
       impl->rendered_rows == 0 && isatty(impl->input_fd) &&
@@ -8620,7 +8625,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_review_target_t review;
     sl_prompt_id_t modal_target = 0;
-    int was_reviewing, was_in_form;
+    int was_reviewing, was_in_form, in_transcript;
     unsigned long form_epoch;
     sl_completion_match_t completion;
     sl_key_action_t action;
@@ -8644,13 +8649,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
-    review.id = impl->prompt_queue.approval_focused && !impl->form &&
-                        !sl_transcript_visible(self)
-                    ? impl->prompt_queue.approval_id
-                    : 0;
+    in_transcript = sl_transcript_visible(self);
+    review.id =
+        impl->prompt_queue.approval_focused && !impl->form && !in_transcript
+            ? impl->prompt_queue.approval_id
+            : 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
-    was_reviewing = sl_queue_reviewing(impl);
-    was_in_form = impl->form && !sl_transcript_visible(self);
+    was_reviewing = !in_transcript && sl_queue_reviewing(impl);
+    was_in_form = !in_transcript && impl->form;
     form_epoch = impl->form_epoch;
     if ((!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
@@ -8662,7 +8668,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     else {
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
-      if (impl->backend && impl->len && !was_reviewing && !was_in_form) {
+      if (impl->backend && impl->len && !in_transcript && !was_reviewing &&
+          !was_in_form) {
         int index = sl_prompt_review_index(impl, 0);
         if (index >= 0)
           modal_target = impl->prompt_queue.items[index].info.id;

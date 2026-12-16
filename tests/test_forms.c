@@ -655,6 +655,10 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
   char command;
   CHECK(read(event->fd, &command, 1) == 1);
   switch (command) {
+  case 'w':
+    return sl_set_screen_width(editor, 7);
+  case 'W':
+    return sl_set_screen_width(editor, 0);
   case 'p':
     CHECK(sl_form_open(editor, &preset_question, focus_response, NULL, host,
                        &host->preset) == SL_OK);
@@ -839,6 +843,14 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
         CHECK(!ioctl(master, TIOCSWINSZ, &size));
         CHECK(write(master, "\033[Z", 3) == 3);
         CHECK(!expect_frame(screen, "(●) \033[1mAlpha", NULL));
+        if (!live_output) {
+          /* A full logical row still paints to the physical right edge. */
+          CHECK(write(commands, "w", 1) == 1);
+          CHECK(!expect_frame(screen, "○ Beta", NULL));
+          CHECK(!expect_row_tail_background(screen, "Alpha", 0));
+          CHECK(write(commands, "W", 1) == 1);
+          CHECK(!expect_frame(screen, "(●) \033[1mAlpha", NULL));
+        }
       }
       if (*scenario == 'm') {
         static const char start[] = "\033[A\033[200~prefix";

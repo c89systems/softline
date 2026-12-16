@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <softline/form.h>
 #include <softline/softline.h>
+#include <softline/transcript.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,7 @@ struct bridge {
   int state_before_save;
   const char *dismiss_keys;
   int remove_review;
+  sl_transcript_id_t transcript;
   enum approval_outcome approval_outcome;
   enum sync_outcome save_sync;
   sl_queue_request_id_t save_request;
@@ -1129,13 +1131,17 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
     CHECK(sl_set_buffer(sl, "unsent draft") == SL_OK);
     CHECK(sl_set_cursor(sl, 3) == SL_OK);
     bridge->stage = 1;
-    CHECK(write(bridge->master, "\033a", 2) == 2);
+    if (bridge->transcript)
+      CHECK(write(bridge->master, "\033a\024", 3) == 3);
+    else
+      CHECK(write(bridge->master, "\033a", 2) == 2);
     return SL_OK;
   case 'u': {
     sl_queue_entry_t entry = {0};
     sl_queue_change_t change = {0};
     const char *keys = bridge->dismiss_keys ? bridge->dismiss_keys : "x";
     CHECK(strstr(frame, "Original plan"));
+    CHECK(!bridge->transcript || sl_transcript_visible(sl));
     CHECK(write(bridge->master, keys, strlen(keys)) == (ssize_t)strlen(keys));
     entry.id = "remote/review";
     entry.revision = "v2";
@@ -1153,7 +1159,8 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
       change.count = change.total_count = 0;
     }
     CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
-    CHECK(write(bridge->signal[1], "n", 1) == 1);
+    if (!bridge->transcript)
+      CHECK(write(bridge->signal[1], "n", 1) == 1);
     return SL_OK;
   }
   case 'n':
@@ -1183,6 +1190,18 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
 
 static void idle_review_revision(sl_t *sl, void *context) {
   struct bridge *bridge = context;
+  /* A second watch could run during Escape's continuation-byte wait.
+   * Observe the viewer only after the complete key has been routed. */
+  if (bridge->stage == 2 && bridge->transcript) {
+    if (sl_transcript_visible(sl) || bridge->calls ||
+        strcmp(sl_buffer(sl), "unsent draft") || sl_cursor(sl) != 3 ||
+        write(bridge->master, "!", 1) != 1) {
+      bridge->failed = 1;
+      (void)sl_suspend(sl);
+    }
+    bridge->stage = 3;
+    return;
+  }
   if (bridge->stage == 3) {
     if (strcmp(sl_buffer(sl), "uns!ent draft") || sl_cursor(sl) != 4 ||
         sl_set_buffer(sl, "") != SL_OK ||
@@ -1216,6 +1235,10 @@ static int review_change(const char *keys, int remove) {
   bridge.dismiss_keys = keys;
   bridge.remove_review = remove;
   CHECK(create(&bridge, slave, slave, 1));
+  /* Escape belongs to the viewer even if the review underneath disappears. */
+  if (keys && !strcmp(keys, "\033"))
+    CHECK(sl_transcript_add(bridge.sl, "Log", 1, 80, &bridge.transcript) ==
+          SL_OK);
   CHECK(sl_set_prompt_queue_profile(
             bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
   entry.id = "remote/review";
@@ -1258,6 +1281,7 @@ static int review_revision(void) {
   CHECK(!deferred_review_keys("\033a\033[200~x\033[201~", REVIEW_REMOVE));
   CHECK(!deferred_review_keys("\033a\033[200~", REVIEW_RELEASE));
   for (remove = 0; remove <= 1; ++remove) {
+    CHECK(!review_change("\033", remove));
     CHECK(!review_change("\r", remove));
     CHECK(!review_change("\033\r", remove));
     CHECK(!review_change("x", remove));
