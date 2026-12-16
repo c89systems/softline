@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vterm.h>
@@ -824,6 +825,21 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
     for (scenario = "ebm"; *scenario; ++scenario) {
       CHECK(write(commands, "p", 1) == 1);
       CHECK(!expect_frame(screen, "Choose a branch", NULL));
+      if (*scenario == 'e') {
+        /* The two-cell marker and Alpha fill a seven-column terminal.
+         * Check the final screen after the next row has been painted. */
+        struct winsize size = {18, 7, 0, 0};
+        vterm_set_size(screen->terminal, size.ws_row, size.ws_col);
+        CHECK(!ioctl(master, TIOCSWINSZ, &size));
+        CHECK(write(master, "\t", 1) == 1);
+        CHECK(!expect_frame(screen, "● \033[1mBeta", NULL));
+        CHECK(!expect_row_tail_background(screen, "Alpha", 0));
+        size.ws_col = 72;
+        vterm_set_size(screen->terminal, size.ws_row, size.ws_col);
+        CHECK(!ioctl(master, TIOCSWINSZ, &size));
+        CHECK(write(master, "\033[Z", 3) == 3);
+        CHECK(!expect_frame(screen, "(●) \033[1mAlpha", NULL));
+      }
       if (*scenario == 'm') {
         static const char start[] = "\033[A\033[200~prefix";
         CHECK(write(master, start, sizeof(start) - 1) == sizeof(start) - 1);

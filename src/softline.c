@@ -3264,6 +3264,10 @@ static const char sl_dialog_selection[] = "\033[48;2;60;60;60m";
 static int sl_dialog_fill(sl_row_t *row, int width, int scrollback) {
   static const char spaces[] =
       "                                                                ";
+  /* At the right margin the cursor still occupies the last painted cell.
+   * Erasing to the end of the line would erase that cell too. */
+  if (row->cols >= width)
+    return sl_row_append(row, "\033[0m", 4);
   if (sl_row_append(row, sl_dialog_background,
                     sizeof(sl_dialog_background) - 1) != 0)
     return -1;
