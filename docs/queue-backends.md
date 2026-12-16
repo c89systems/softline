@@ -51,6 +51,12 @@ They stay visible if older entries are consumed. Once an empty queue is drawn,
 the delay applies again. Entries added while the queue is hidden age
 independently; consuming them before their deadline never adds a row. Each entry
 keeps its age across subscription updates with the same identity.
+Pending notices for edit holds and withdrawals use the configured delay
+even when the queue is visible. Alt-E keeps the current row in place until
+the owned hold opens, then draws the edit immediately. Discarding an edit
+hides that revision from the preview while the owner processes the withdrawal.
+Rejection or an unknown outcome restores the preview. A replacement revision
+is visible independently of the old request.
 Queue APIs and dispatch are immediate. Approvals, active edits, rejected/unknown
 outcomes and connection notices remain immediate. The editor's input wait wakes
 at the next display deadline; this adds no worker or recurring polling timer.

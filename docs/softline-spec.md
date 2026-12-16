@@ -188,8 +188,9 @@ queue entries must be removable and must reflow with the active editor.
 Application key bindings retain precedence over the Tab and Alt-E defaults.
 
 Queue and pending-send previews use a 500 ms display delay while the queue is
-hidden. New entries appear immediately while the queue is visible. An empty
-rendered queue rearms the delay. Change it with
+hidden. New entries appear immediately while the queue is visible. Pending
+notices for remote edit holds and withdrawals still use the configured delay.
+An empty rendered queue rearms the delay. Change it with
 `sl_config_t.prompt_queue_display_delay_ms` or
 `sl_set_prompt_queue_display_delay()`. Zero displays immediately. Queue
 operations and dispatch are immediate, as are approvals, active edits and

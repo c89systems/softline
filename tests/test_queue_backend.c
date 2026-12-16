@@ -45,10 +45,21 @@ enum sync_outcome {
   SYNC_EARLY_DELTA
 };
 
+enum edit_case {
+  EDIT_SAVE,
+  EDIT_STEER,
+  EDIT_BOUND,
+  EDIT_SUPERSEDED,
+  DISCARD_ACK_FIRST,
+  DISCARD_REJECTED,
+  DISCARD_REPLACED,
+  DISCARD_HOLD_REFUSED
+};
+
 struct bridge {
   sl_t *sl;
   int calls, detached, reentry, failed, stage, master, signal[2], version;
-  int host_discard, changed_after_save;
+  enum edit_case edit_case;
   int reject_sync;
   int wake_requests;
   int state_before_save;
@@ -102,6 +113,9 @@ static int request(void *context, const sl_queue_request_t *value) {
   bridge->request.item_revision =
       value->item_revision ? bridge->revision : NULL;
   bridge->request.edit_token = value->edit_token ? bridge->token : NULL;
+  if (value->operation == SL_QUEUE_BEGIN_EDIT &&
+      bridge->edit_case == DISCARD_HOLD_REFUSED)
+    return SL_ERROR_NOT_READY;
   if (value->operation == SL_QUEUE_APPROVE && bridge->calls == 4 &&
       bridge->approval_outcome == APPROVAL_REFUSED) {
     CHECK(write(bridge->signal[1], "f", 1) == 1);
@@ -568,7 +582,7 @@ static int edit_watch(sl_t *sl, const sl_watch_event_t *event, void *context) {
   CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
   if (bridge->stage == 6) {
     struct winsize size;
-    if (bridge->changed_after_save) {
+    if (bridge->edit_case == EDIT_SUPERSEDED) {
       entry.revision = "v4";
       entry.text = "concurrent replacement";
       change.previous_revision = revision;
@@ -589,31 +603,94 @@ static int edit_watch(sl_t *sl, const sl_watch_event_t *event, void *context) {
 
 static int edit_step(sl_t *sl, struct bridge *bridge) {
   sl_prompt_queue_entry_info_t draft, info;
-  char drain[2048];
-  while (read(bridge->master, drain, sizeof(drain)) > 0) {
-  }
+  int steer = bridge->edit_case == EDIT_STEER ||
+              bridge->edit_case == EDIT_BOUND ||
+              bridge->edit_case == EDIT_SUPERSEDED;
+  int quick_discard = bridge->edit_case >= DISCARD_ACK_FIRST;
+  char frame[8192];
+  size_t used = 0;
+  ssize_t n;
+  while (used < sizeof(frame) - 1 &&
+         (n = read(bridge->master, frame + used, sizeof(frame) - 1 - used)) > 0)
+    used += (size_t)n;
+  frame[used] = '\0';
   CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
   switch (bridge->stage) {
   case 0:
-    CHECK(write(bridge->master, "\033a\033e", 4) == 4);
+    if (quick_discard)
+      CHECK(write(bridge->master, "\033a\033e\033n", 6) == 6);
+    else
+      CHECK(write(bridge->master, "\033a\033e", 4) == 4);
     bridge->stage = 1;
     break;
   case 1:
   case 11:
+    if (bridge->edit_case == DISCARD_HOLD_REFUSED && bridge->calls) {
+      /* A failed Alt-E must not reinterpret a queued discard as rejection. */
+      CHECK(bridge->calls == 1 &&
+            bridge->request.operation == SL_QUEUE_BEGIN_EDIT);
+      CHECK(!draft.id && sl_prompt_queue_count(sl) == 1);
+      bridge->stage = 18;
+      CHECK(write(bridge->master, "\004", 1) == 1);
+      break;
+    }
     if (bridge->calls != (bridge->stage == 1 ? 1 : 4))
       break;
     CHECK(bridge->request.operation == SL_QUEUE_BEGIN_EDIT && !draft.id &&
           !*sl_buffer(sl));
+    /* A quick hold must not insert a pending row or collapse the preview. */
+    CHECK(!strstr(frame, "P 1 pending"));
     ++bridge->stage;
     CHECK(write(bridge->signal[1], "x", 1) == 1);
     break;
   case 3:
+    CHECK(!strstr(frame, "Alt-A focus"));
+    if (quick_discard) {
+      if (bridge->calls == 1 && !draft.id)
+        break;
+      CHECK(bridge->calls == 2 &&
+            bridge->request.operation == SL_QUEUE_WITHDRAW);
+      CHECK(!strcmp(bridge->revision, "v2") &&
+            !strcmp(bridge->token, "lease-one"));
+      CHECK(!draft.id && !*sl_buffer(sl));
+      CHECK(!strstr(frame, "original") && !strstr(frame, "P 1 pending"));
+      /* The ordered mirror still owns the original until REMOVE. */
+      CHECK(sl_prompt_queue_count(sl) == 1);
+      if (bridge->edit_case == DISCARD_REPLACED) {
+        sl_queue_entry_t replacement = {0};
+        sl_queue_change_t change = {0};
+        replacement.id = bridge->id;
+        replacement.revision = "v3";
+        replacement.text = "replacement";
+        replacement.held = 1;
+        change.kind = SL_QUEUE_UPSERT;
+        change.previous_revision = "q2";
+        change.revision = "q3";
+        change.entries = &replacement;
+        change.count = change.total_count = 1;
+        CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      } else {
+        sl_queue_result_t result = {0};
+        result.request_id = bridge->request.request_id;
+        result.item_id = bridge->id;
+        result.item_revision = "v3";
+        result.status = bridge->edit_case == DISCARD_REJECTED
+                            ? SL_QUEUE_REJECTED
+                            : SL_QUEUE_ACCEPTED;
+        CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      }
+      bridge->stage = 20;
+      break;
+    }
     if (!draft.id)
       break;
+    /* The hold was reconciled before this idle tick. Its first paint
+     * must already be on the terminal, without waiting for another key. */
+    CHECK(strstr(frame, "H editing") && strstr(frame, "original"));
     CHECK(draft.id == bridge->local_id && draft.held && draft.stopped &&
           !strcmp(sl_buffer(sl), "original"));
     CHECK(sl_set_buffer(sl, "  edited \n") == SL_OK);
-    if (bridge->host_discard)
+    if (steer)
       CHECK(write(bridge->master, "\033\r", 2) == 2);
     else
       CHECK(write(bridge->master, "\r", 1) == 1);
@@ -628,7 +705,7 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
           !strcmp(bridge->revision, "v2"));
     CHECK(!strcmp(bridge->token, "lease-one") &&
           bridge->request.mode == SL_PROMPT_QUEUE_MODE_STEER &&
-          bridge->request.enabled == bridge->host_discard);
+          bridge->request.enabled == steer);
     CHECK(!draft.id && !*sl_buffer(sl));
     CHECK(write(bridge->master, "new", 3) == 3);
     bridge->stage = 5;
@@ -642,13 +719,13 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
   case 7:
     CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
           info.id == bridge->local_id && info.held);
-    if (bridge->host_discard && bridge->calls == 2) {
+    if (steer && bridge->calls == 2) {
       sl_queue_backend_info_t backend;
       CHECK(sl_queue_backend_info(sl, &backend) == SL_OK);
       if (backend.pending_count)
         break;
     }
-    if (bridge->changed_after_save) {
+    if (bridge->edit_case == EDIT_SUPERSEDED) {
       sl_queue_entry_t entry;
       CHECK(bridge->calls == 2 && !strcmp(sl_buffer(sl), "new"));
       CHECK(sl_queue_backend_entry(sl, 0, &entry) == SL_OK &&
@@ -658,7 +735,7 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
       CHECK(write(bridge->master, "\033n\004", 3) == 3);
       break;
     }
-    if (bridge->host_discard) {
+    if (steer) {
       CHECK(bridge->calls == 3 && !strcmp(sl_buffer(sl), "new"));
       CHECK(sl_set_buffer(sl, "") == SL_OK);
     } else {
@@ -686,8 +763,9 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
   case 13:
     if (!draft.id)
       break;
+    CHECK(strstr(frame, "S editing") && strstr(frame, "edited"));
     CHECK(draft.id == bridge->local_id && !strcmp(sl_buffer(sl), "edited"));
-    if (bridge->host_discard) {
+    if (steer) {
       CHECK(sl_history_add(sl, "search candidate") == SL_OK);
       CHECK(write(bridge->master, "\022", 1) == 1);
       bridge->stage = 19;
@@ -701,12 +779,13 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
       break;
     CHECK(bridge->request.operation == SL_QUEUE_WITHDRAW && !draft.id &&
           !*sl_buffer(sl));
+    CHECK(!strstr(frame, "edited") && !strstr(frame, "P 1 pending"));
     bridge->stage = 15;
     CHECK(write(bridge->signal[1], "x", 1) == 1);
     break;
   case 16:
     CHECK(sl_prompt_queue_count(sl) == 0);
-    if (bridge->host_discard) {
+    if (steer || quick_discard) {
       CHECK(!*sl_buffer(sl) && !sl_history_search_active(sl));
       CHECK(write(bridge->master, "\007\004", 2) == 2);
       bridge->stage = 18;
@@ -721,6 +800,19 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
     CHECK(!draft.id && sl_prompt_queue_count(sl) == 0);
     CHECK(write(bridge->master, "\033n\004", 3) == 3);
     bridge->stage = 18;
+    break;
+  case 20:
+    if (bridge->edit_case == DISCARD_ACK_FIRST) {
+      CHECK(!strstr(frame, "original"));
+      bridge->stage = 15;
+      CHECK(write(bridge->signal[1], "x", 1) == 1);
+    } else {
+      CHECK(strstr(frame, bridge->edit_case == DISCARD_REJECTED
+                              ? "original"
+                              : "replacement"));
+      bridge->stage = 18;
+      CHECK(write(bridge->master, "\004", 1) == 1);
+    }
     break;
   case 19:
     if (!sl_history_search_active(sl))
@@ -749,7 +841,7 @@ static int submit_alt_enter(sl_t *sl, sl_key_t key, void *context,
   *action = SL_KEY_ACTION_SUBMIT;
   return SL_OK;
 }
-static int native_edit(int host_discard, int bound, int changed_after_save) {
+static int native_edit(enum edit_case scenario) {
   struct bridge bridge;
   sl_queue_entry_t entry;
   sl_prompt_queue_entry_info_t info;
@@ -759,8 +851,7 @@ static int native_edit(int host_discard, int bound, int changed_after_save) {
   int slave;
   memset(&bridge, 0, sizeof(bridge));
   bridge.version = 1;
-  bridge.host_discard = host_discard;
-  bridge.changed_after_save = changed_after_save;
+  bridge.edit_case = scenario;
   memset(&size, 0, sizeof(size));
   size.ws_col = 80;
   size.ws_row = 24;
@@ -777,7 +868,7 @@ static int native_edit(int host_discard, int bound, int changed_after_save) {
   entry.stopped = 1;
   CHECK(sl_set_prompt_queue_profile(
             bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
-  if (bound)
+  if (scenario == EDIT_BOUND)
     CHECK(sl_bind_key(bridge.sl, SL_KEY_ALT_ENTER, submit_alt_enter, NULL) ==
           SL_OK);
   CHECK(snapshot(bridge.sl, "q1", &entry, 1) == SL_OK);
@@ -789,7 +880,10 @@ static int native_edit(int host_discard, int bound, int changed_after_save) {
   CHECK(sl_output_stream_begin(bridge.sl) == SL_OK);
   CHECK(sl_next_prompt(bridge.sl, "> ", &source) == NULL);
   CHECK(source == SL_PROMPT_SOURCE_NONE && bridge.stage == 18 &&
-        !bridge.failed && bridge.calls == (changed_after_save ? 2 : 5));
+        !bridge.failed &&
+        bridge.calls == (scenario == DISCARD_HOLD_REFUSED ? 1
+                         : scenario >= EDIT_SUPERSEDED    ? 2
+                                                          : 5));
   CHECK(sl_output_stream_end(bridge.sl) == SL_OK);
   sl_destroy(bridge.sl);
   close(bridge.master);
@@ -2682,7 +2776,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "headless-edit"))
     return headless_edit();
   if (argc == 2 && !strcmp(argv[1], "bound-edit"))
-    return native_edit(1, 1, 0);
+    return native_edit(EDIT_BOUND);
   if (argc == 3 && !strcmp(argv[1], "edit-reconnect"))
     return reconnect_edit(atoi(argv[2]));
   if (argc == 2 && !strcmp(argv[1], "large-edit"))
@@ -2692,8 +2786,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "reconcile"))
     return delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
-  return api() || failures() || fifo() || native() || native_edit(0, 0, 0) ||
-         native_edit(1, 0, 0) || native_edit(1, 1, 0) || native_edit(1, 0, 1) ||
+  return api() || failures() || fifo() || native() ||
+         native_edit(DISCARD_HOLD_REFUSED) || native_edit(DISCARD_ACK_FIRST) ||
+         native_edit(DISCARD_REJECTED) || native_edit(DISCARD_REPLACED) ||
+         native_edit(EDIT_SAVE) || native_edit(EDIT_STEER) ||
+         native_edit(EDIT_BOUND) || native_edit(EDIT_SUPERSEDED) ||
          delayed_edit(0) || delayed_edit(1) || delayed_edit(2) ||
          delayed_edit(3) || delayed_edit(4) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||

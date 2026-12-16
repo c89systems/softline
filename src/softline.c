@@ -608,7 +608,7 @@ static int sl_prompt_held_index(const sl_impl_t *impl, sl_prompt_id_t id) {
     return -1;
   for (i = 0; i < impl->prompt_queue.len; i++)
     if (impl->prompt_queue.items[i].info.id == head)
-      return i;
+      return sl_backend_withdrawing(impl, i) ? -1 : i;
   return -1;
 }
 
@@ -4296,7 +4296,7 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
     return 0;
   held = 0;
   for (i = 0; i < queue->len; i++)
-    held += queue->items[i].info.held != 0;
+    held += queue->items[i].info.held && !sl_backend_withdrawing(impl, i);
   (void)snprintf(summary, sizeof(summary), "%d %s", held,
                  held == 1 ? "approval" : "awaiting approval");
   approval =
@@ -4332,7 +4332,7 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
     const char *entry_prefix;
     int prefix_width;
     sl_row_t *row;
-    if (queue->items[i].info.held)
+    if (queue->items[i].info.held || sl_backend_withdrawing(impl, i))
       continue;
     if (!sl_queue_display_ready(impl, queue->items[i].display_started, now,
                                 &render->queue_deadline))
@@ -8563,6 +8563,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   unsigned int deferred_since_render = 0;
   int replaying_review_paste = 0;
   int draining_dialog = 0;
+  int acquiring_approval_edit = 0;
   impl = sl_impl(self);
   if (!impl || (impl->form && impl->form->callback_active))
     return NULL;
@@ -8671,6 +8672,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     if (impl->prompt_queue.approval_id &&
         sl_prompt_held_index(impl, impl->prompt_queue.approval_id) < 0)
       impl->prompt_queue.approval_id = 0;
+    /* Alt-E transfers input to the edit. A refused or lost hold must
+     * never turn a following discard into rejection of the old approval. */
+    if (acquiring_approval_edit && !sl_backend_wait_edit(impl)) {
+      acquiring_approval_edit = 0;
+      if (impl->prompt_queue.approval_focused && impl->prompt_queue.approval_id)
+        redraw_backend = 1;
+      impl->prompt_queue.approval_focused = 0;
+    }
     if (!impl->prompt_queue.approval_id ||
         sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) < 0)
       impl->prompt_queue.approval_focused = 0;
@@ -8685,10 +8694,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
     in_transcript = sl_transcript_visible(self);
-    review.id =
-        impl->prompt_queue.approval_focused && !impl->form && !in_transcript
-            ? impl->prompt_queue.approval_id
-            : 0;
+    /* While acquiring a hold the old row is still painted, but typeahead
+     * belongs to the edit, not to the formerly focused approval. */
+    review.id = impl->prompt_queue.approval_focused && !impl->form &&
+                        !in_transcript && !acquiring_approval_edit
+                    ? impl->prompt_queue.approval_id
+                    : 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
     was_reviewing = !in_transcript && sl_queue_reviewing(impl);
     was_in_form = !in_transcript && impl->form;
@@ -9015,8 +9026,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
             failed = done = 1;
             break;
           }
-          queue->approval_id = 0;
-          queue->approval_focused = 0;
+          /* A remote edit takes over the row only once its hold opens.
+           * Keep the offered approval stable during the round trip. */
+          if (key == SL_KEY_ALT_E && impl->backend)
+            acquiring_approval_edit = queue->approval_focused;
+          else {
+            queue->approval_id = 0;
+            queue->approval_focused = 0;
+          }
           rc = key == SL_KEY_ALT_E ? sl_prompt_queue_edit_at(self, index)
                : key == SL_KEY_ALT_BASE + 'y' || key == SL_KEY_ALT_BASE + 'Y'
                    ? sl_prompt_queue_approve(self, id)

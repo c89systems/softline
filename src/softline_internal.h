@@ -324,6 +324,7 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode);
 int sl_backend_edit(sl_t *self, int index);
 int sl_backend_promote_newest(sl_t *self);
 int sl_prompt_is_empty(const sl_impl_t *impl);
+int sl_backend_withdrawing(const sl_impl_t *impl, int index);
 int sl_backend_wait_edit(const sl_impl_t *impl);
 int sl_backend_wait_keys(const sl_impl_t *impl);
 int sl_backend_wait_key(const sl_impl_t *impl, int key);

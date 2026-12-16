@@ -8,6 +8,7 @@ typedef struct {
   sl_queue_entry_t value;
   sl_prompt_id_t local_id;
   int64_t display_started;
+  sl_queue_request_id_t withdrawal_id;
   sl_queue_request_id_t automatic_approval_id;
   int automatic_approval_failed;
 } backend_entry_t;
@@ -391,7 +392,13 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   if (retain_request(&pending))
     return error(self, SL_ERROR_NOMEM, "cannot retain backend request");
   pending.pending = 1;
-  pending.display_started = sl_queue_display_start(impl);
+  /* A hold or withdrawal changes an existing row. Only announce it if
+   * the round trip outlasts the configured delay, even on a visible queue. */
+  if (input->operation == SL_QUEUE_BEGIN_EDIT ||
+      input->operation == SL_QUEUE_WITHDRAW)
+    pending.display_started = sl_queue_display_now();
+  else
+    pending.display_started = sl_queue_display_start(impl);
   backend->callback_active = 1;
   backend->active_request = &pending;
   status = backend->callbacks.request(backend->context, &pending.value);
@@ -404,6 +411,9 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   if (out)
     *out = pending.value.request_id;
   backend->pending[backend->pending_count++] = pending;
+  if (input->operation == SL_QUEUE_WITHDRAW &&
+      !strcmp(entry->value.revision, pending.value.item_revision))
+    entry->withdrawal_id = pending.value.request_id;
   if (input->operation == SL_QUEUE_SYNCHRONIZE) {
     size_t index;
     backend->sync_pending = 1;
@@ -414,6 +424,17 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
         backend->pending[index].sync_requested = 1;
   }
   return SL_OK;
+}
+
+/* An accepted withdrawal can precede REMOVE. Keep the exact revision out
+ * of the preview until then, without changing the authoritative queue. */
+static void clear_withdrawal(sl_backend_t *backend,
+                             const backend_pending_t *p) {
+  if (p->value.operation == SL_QUEUE_WITHDRAW) {
+    backend_entry_t *entry = find(backend, p->value.item_id);
+    if (entry && entry->withdrawal_id == p->value.request_id)
+      entry->withdrawal_id = 0;
+  }
 }
 
 int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
@@ -474,6 +495,8 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   pending->result_token = edit_token;
   pending->pending = 0;
   pending->status = result->status;
+  if (result->status != SL_QUEUE_ACCEPTED)
+    clear_withdrawal(backend, pending);
   if (awaiting_approval(pending) &&
       !strcmp(pending->observed_revision, pending->result_revision))
     pending->seen = 1;
@@ -537,6 +560,9 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (before) {
       entries[index].local_id = before->local_id;
       entries[index].display_started = before->display_started;
+      if (before->withdrawal_id &&
+          !strcmp(before->value.revision, entries[index].value.revision))
+        entries[index].withdrawal_id = before->withdrawal_id;
       if (entries[index].value.held &&
           !strcmp(before->value.text, entries[index].value.text)) {
         entries[index].automatic_approval_id = before->automatic_approval_id;
@@ -699,6 +725,7 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
       if (pending->pending || pending->status == SL_QUEUE_ACCEPTED) {
         pending->pending = 0;
         pending->status = SL_QUEUE_UNKNOWN;
+        clear_withdrawal(backend, pending);
       }
     }
     return error(self, SL_OK,
@@ -931,6 +958,16 @@ int sl_backend_promote_newest(sl_t *self) {
                    impl->prompt_queue.items[impl->prompt_queue.len - 1].info.id,
                    SL_QUEUE_SET_INTENT)
              : SL_OK;
+}
+
+int sl_backend_withdrawing(const sl_impl_t *impl, int index) {
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  if (!impl->backend)
+    return 0;
+  /* The editor takes its row out of the ordered mirror projection. */
+  if (queue->editing.info.id && index >= queue->editing_index)
+    ++index;
+  return impl->backend->entries[index].withdrawal_id != 0;
 }
 
 int sl_backend_wait_edit(const sl_impl_t *impl) {
@@ -1345,8 +1382,12 @@ int sl_backend_pump(sl_t *self) {
       if (impl->prompt_queue.items[queue_index].info.id == entry->local_id)
         break;
     if (queue_index < impl->prompt_queue.len &&
-        sl_queue_cached_edit_begin(self, queue_index) == SL_OK)
+        sl_queue_cached_edit_begin(self, queue_index) == SL_OK) {
       request_remove(backend, index--);
+      /* A deferred edit key will paint its own result on this iteration. */
+      if (!sl_backend_has_keys(impl) || sl_backend_wait_keys(impl))
+        redraw = 1;
+    }
   }
   return redraw;
 }
