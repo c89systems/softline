@@ -174,7 +174,16 @@ static int ready(sl_t *sl, const sl_watch_event_t *event, void *data) {
                    : sl_prompt_queue_reject(sl, state->id)) == SL_OK);
       /* Alt-E arrives in the same read as the host decision. It belongs
        * to the retired modal, not the chat binding or the next approval. */
-      REQUIRE(send_keys(state, "\033e\r"));
+      REQUIRE(send_keys(state, "\033ex\r"));
+      state->mark = state->used;
+      state->phase = 2;
+    }
+    return SL_OK;
+  }
+  if (host_resolves_first(state->kind) && state->phase == 2) {
+    if (strstr(state->text + state->mark, "draft")) {
+      REQUIRE(!strcmp(sl_buffer(sl), "draft"));
+      REQUIRE(send_keys(state, "!\r"));
       state->phase = 3;
     }
     return SL_OK;
@@ -544,7 +553,7 @@ static int run_ui(enum scenario kind, int native, int width, struct ui *state) {
                                  ? 2
                                  : 1));
   if (host_resolves_first(kind)) {
-    CHECK(state->phase == 3 && line && !strcmp(line, "draft") &&
+    CHECK(state->phase == 3 && line && !strcmp(line, "draft!") &&
           source == SL_PROMPT_SOURCE_DIRECT);
     CHECK(sl_prompt_queue_info(sl, index_of(sl, state->other), &info) ==
               SL_OK &&

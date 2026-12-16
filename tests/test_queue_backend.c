@@ -1214,19 +1214,12 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
       change.count = change.total_count = 0;
     }
     CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
-    if (!bridge->transcript)
+    if (!bridge->dismiss_keys)
       CHECK(write(bridge->signal[1], "n", 1) == 1);
     return SL_OK;
   }
   case 'n':
     CHECK(bridge->calls == 0);
-    if (bridge->dismiss_keys) {
-      CHECK(!strcmp(sl_buffer(sl), "unsent draft") && sl_cursor(sl) == 3);
-      /* Only fresh input after the dialog closes belongs to the draft. */
-      CHECK(write(bridge->master, "!", 1) == 1);
-      bridge->stage = 3;
-      return SL_OK;
-    }
     CHECK(strstr(frame, "Replacement plan"));
     CHECK(write(bridge->master, "x", 1) == 1);
     return SL_OK;
@@ -1245,9 +1238,8 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
 
 static void idle_review_revision(sl_t *sl, void *context) {
   struct bridge *bridge = context;
-  /* A second watch could run during Escape's continuation-byte wait.
-   * Observe the viewer only after the complete key has been routed. */
-  if (bridge->stage == 2 && bridge->transcript) {
+  /* Send fresh input only after the old view's typeahead has drained. */
+  if (bridge->stage == 2 && bridge->dismiss_keys) {
     if (sl_transcript_visible(sl) || bridge->calls ||
         strcmp(sl_buffer(sl), "unsent draft") || sl_cursor(sl) != 3 ||
         write(bridge->master, "!", 1) != 1) {
@@ -1366,9 +1358,9 @@ static int review_revision(void) {
     CHECK(!review_change("\033", remove));
     CHECK(!review_change("\r", remove));
     CHECK(!review_change("\033\r", remove));
-    CHECK(!review_change("x", remove));
+    CHECK(!review_change("x\r", remove));
     CHECK(!review_change("\033n", remove));
-    CHECK(!review_change("z", remove));
+    CHECK(!review_change("zab\r", remove));
     CHECK(!review_change("\xc3\xa9", remove));
     CHECK(!review_change("\033[200~hidden\033[201~", remove));
   }

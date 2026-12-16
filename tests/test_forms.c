@@ -702,10 +702,10 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
   case 'm': {
     /* A watch and terminal input can become ready in one poll. Deliver
      * the bytes before the post-watch terminal readiness check. */
-    const char *input = command == 'e'   ? "\r"
-                        : command == 'i' ? "\003"
-                        : command == 'b' ? "\033[200~lost\r\033[201~"
-                                         : "tail\r\033[201~";
+    const char *input = command == 'e'   ? "x\r"
+                        : command == 'i' ? "lost\003tail"
+                        : command == 'b' ? "é\033[200~lost\003\r\033[201~\r"
+                                         : "tail\r\033[201~x\r";
     sl_form_close(host->preset);
     host->preset = NULL;
     CHECK(sl_form_focus(host->provider) == SL_OK);

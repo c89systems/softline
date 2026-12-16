@@ -7342,7 +7342,7 @@ static int sl_read_utf8_input(sl_t *self, char first, char *buf, size_t *len) {
   return 0;
 }
 
-static int sl_read_key(sl_t *self, int *idle_read) {
+static int sl_read_key(sl_t *self, int *idle_read, int drain) {
   sl_impl_t *impl;
   char ch;
   ssize_t n;
@@ -7350,7 +7350,7 @@ static int sl_read_key(sl_t *self, int *idle_read) {
   if (!impl)
     return SL_KEY_NONE;
   errno = 0;
-  n = sl_read_input_byte(self, &ch, -1);
+  n = sl_read_input_byte(self, &ch, drain ? 0 : -1);
   *idle_read = n == 0;
   if (n <= 0)
     return SL_KEY_NONE;
@@ -8536,13 +8536,9 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     else if (*key == SL_KEY_CTRL_C || *key == SL_KEY_CTRL_T ||
              *key == SL_KEY_ALT_E)
       return SL_OK;
-  } else if (impl->form && *key != SL_KEY_CTRL_C && *key != SL_KEY_CTRL_T) {
-    unsigned long epoch = impl->form_epoch;
-    if (*key >= 128 && *key < 256)
-      (void)sl_read_utf8_input(self, (char)*key, bytes, &length);
-    if (impl->form_epoch == epoch)
-      result = sl_form_key(self, *key, bytes, length);
-  } else if (*key != SL_KEY_ESCAPE || !sl_backend_dismiss_review(impl))
+  } else if (impl->form && *key != SL_KEY_CTRL_C && *key != SL_KEY_CTRL_T)
+    result = sl_form_key(self, *key, bytes, length);
+  else if (*key != SL_KEY_ESCAPE || !sl_backend_dismiss_review(impl))
     return SL_OK;
   *key = SL_KEY_NONE;
   errno = 0;
@@ -8566,6 +8562,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   size_t pasted_since_render = 0;
   unsigned int deferred_since_render = 0;
   int replaying_review_paste = 0;
+  int draining_dialog = 0;
   impl = sl_impl(self);
   if (!impl || (impl->form && impl->form->callback_active))
     return NULL;
@@ -8696,7 +8693,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     was_reviewing = !in_transcript && sl_queue_reviewing(impl);
     was_in_form = !in_transcript && impl->form;
     form_epoch = impl->form_epoch;
-    if ((!impl->form_paste || replaying_review_paste) && !waiting_edit &&
+    if (!draining_dialog && (!impl->form_paste || replaying_review_paste) &&
+        !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
                            &review))
       replayed = 1;
@@ -8712,7 +8710,31 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         if (index >= 0)
           modal_target = impl->prompt_queue.items[index].info.id;
       }
-      key = sl_read_key(self, &idle_read);
+      key = sl_read_key(self, &idle_read, draining_dialog);
+      /* Continuation-byte reads can dispatch watches too. */
+      if ((was_in_form || was_reviewing || draining_dialog) && key >= 128 &&
+          key < 256)
+        (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
+    }
+    /* A watch may withdraw a dialog in the middle of a burst of input.
+     * Poll without waiting until its typeahead is exhausted. Decode whole
+     * keys and pastes, keeping Ctrl-C available outside pasted text. */
+    if ((was_reviewing && !sl_queue_reviewing(impl)) ||
+        (was_in_form && form_epoch != impl->form_epoch))
+      draining_dialog = 1;
+    if (draining_dialog) {
+      if (idle_read)
+        draining_dialog = 0;
+      else if (impl->form_paste || key != SL_KEY_CTRL_C) {
+        if (key == SL_KEY_PASTE_END)
+          impl->form_paste = SL_FORM_PASTE_NONE;
+        else if (key == SL_KEY_PASTE_BEGIN)
+          impl->form_paste = SL_FORM_PASTE_DISCARD;
+        if (key != SL_KEY_NONE ||
+            (!errno && !impl->request_submit && !impl->request_cancel &&
+             !impl->request_suspend))
+          continue;
+      }
     }
     /* A host can request focus while reading a key. Finish processing the
      * available input, including a bracketed paste, in the old view. */
@@ -8737,18 +8759,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         key = SL_KEY_NONE;
         errno = 0;
       }
-    }
-    /* A watch may dismiss the modal while reading its key. Discard dialog
-     * input, including a partial paste, but keep the global interrupt. */
-    if (((was_reviewing && !sl_queue_reviewing(impl)) ||
-         (was_in_form && form_epoch != impl->form_epoch)) &&
-        !impl->form_paste && key != SL_KEY_NONE && key != SL_KEY_CTRL_C) {
-      if (key == SL_KEY_PASTE_BEGIN)
-        impl->form_paste = SL_FORM_PASTE_DISCARD;
-      else if (key >= 128 && key < 256)
-        (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
-      key = SL_KEY_NONE;
-      errno = 0;
     }
     /* A deferred Alt-A can establish focus only during replay. An answer
      * typed before that focus had no reviewed target. Keep ordinary draft

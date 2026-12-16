@@ -264,8 +264,9 @@ When an edit changes a held prompt that exceeds the dialog height,
 the next review prints the revised text in scrollback before approval.
 If the entry changes while a decision key is being read, Softline redraws the
 review and waits for another decision. If the item is removed or released
-while the dialog owns input, Softline discards in-flight dialog input, including
-bracketed paste. Ctrl-C still reaches the host binding or interrupts the read.
+while the dialog owns input, Softline discards all available dialog input,
+including the rest of any bracketed paste. Ctrl-C outside a paste still
+reaches the host binding or interrupts the read.
 The next input goes to the restored draft at its preserved cursor.
 An open transcript keeps its keyboard input when a review closes behind it.
 
