@@ -423,12 +423,22 @@ static void sl_prompt_queue_restore_edit_order(sl_prompt_queue_t *queue) {
   queue->items[index] = entry;
 }
 
+static void sl_invalidate_approval(sl_prompt_queue_t *queue,
+                                   sl_prompt_id_t id) {
+  if (queue->approval_preview_id == id)
+    queue->approval_preview_id = 0;
+  if (queue->approval_id == id)
+    ++queue->approval_epoch;
+}
+
 static void sl_prompt_queue_finish_requeue(sl_prompt_queue_t *queue) {
   if (queue->editing.info.id)
     sl_prompt_queue_restore_edit_order(queue);
   if (queue->editing.info.held) {
     queue->approval_id = queue->editing.info.id;
     queue->approval_focused = 0;
+    if (strcmp(queue->editing.text, queue->items[queue->editing_index].text))
+      sl_invalidate_approval(queue, queue->approval_id);
   }
   sl_prompt_queue_finish_edit(queue);
 }
@@ -617,6 +627,12 @@ static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
         impl->prompt_queue.approval_focused))
     return -1;
   return sl_prompt_review_index(impl, id);
+}
+
+static int sl_queue_reviewing(const sl_impl_t *impl) {
+  return impl->prompt_queue.approval_review &&
+         impl->prompt_queue.approval_focused &&
+         sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0;
 }
 
 static char *sl_prompt_queue_deliver_raw(sl_prompt_queue_t *queue, int index) {
@@ -1755,6 +1771,15 @@ static int sl_cancel_prompt_simulation_method(sl_t *self) {
   return SL_OK;
 }
 
+/* Check ownership both when scheduling and before each simulated key.
+ * A pending request alone does not take input away from chat. */
+static int sl_prompt_simulation_blocked(sl_t *self) {
+  sl_impl_t *impl = sl_impl(self);
+  return impl->history_search_active || impl->prompt_queue.editing.info.id ||
+         sl_image_pending(impl) || impl->bracketed_paste || impl->form ||
+         sl_queue_reviewing(impl) || sl_transcript_visible(self);
+}
+
 static int
 sl_simulate_prompt_method(sl_t *self, const char *text,
                           const sl_prompt_simulation_options_t *options) {
@@ -1777,11 +1802,8 @@ sl_simulate_prompt_method(sl_t *self, const char *text,
        (!sl_prompt_queue_enabled(impl) ||
         impl->prompt_queue.keys.submit_or_promote_newest == SL_KEY_NONE)))
     return SL_ERROR_UNSUPPORTED;
-  if (impl->len || impl->prompt_simulation.text ||
-      impl->history_search_active || impl->prompt_queue.editing.info.id ||
-      sl_image_pending(impl) || impl->terminal_active ||
-      impl->readline_suspended || impl->bracketed_paste ||
-      sl_transcript_visible(self))
+  if (impl->len || impl->prompt_simulation.text || impl->terminal_active ||
+      impl->readline_suspended || sl_prompt_simulation_blocked(self))
     return SL_ERROR_NOT_READY;
   now = sl_queue_display_now();
   if (now < 0)
@@ -1808,9 +1830,7 @@ static int sl_prompt_simulation_key(sl_t *self, int key) {
   if (!impl->prompt_simulation.text)
     return key;
   if (impl->prompt_simulation.revision != impl->draft_revision ||
-      impl->cursor != impl->len || impl->history_search_active ||
-      impl->prompt_queue.editing.info.id || sl_image_pending(impl) ||
-      impl->bracketed_paste || sl_transcript_visible(self)) {
+      impl->cursor != impl->len || sl_prompt_simulation_blocked(self)) {
     (void)sl_cancel_prompt_simulation_method(self);
     return key;
   }
@@ -3281,12 +3301,6 @@ static int sl_dialog_fill(sl_row_t *row, int width, int scrollback) {
       return -1;
   }
   return sl_row_append(row, "\033[0m", 4);
-}
-
-static int sl_queue_reviewing(const sl_impl_t *impl) {
-  return impl->prompt_queue.approval_review &&
-         impl->prompt_queue.approval_focused &&
-         sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0;
 }
 
 static const sl_form_field_t *sl_dialog_field(const sl_form_live_t *form) {
@@ -10254,12 +10268,8 @@ static int sl_prompt_queue_replace_method(sl_t *self, size_t index,
     sl_set_error(self, "failed to replace prompt queue entry");
     return SL_ERROR_NOMEM;
   }
-  if (strcmp(entry->text, text)) {
-    if (queue->approval_preview_id == entry->info.id)
-      queue->approval_preview_id = 0;
-    if (queue->approval_id == entry->info.id)
-      ++queue->approval_epoch;
-  }
+  if (strcmp(entry->text, text))
+    sl_invalidate_approval(queue, entry->info.id);
   free(entry->text);
   entry->text = copy;
   entry->info.policy = policy;
@@ -10363,12 +10373,8 @@ static int sl_prompt_queue_update_mode(sl_t *self, size_t index,
   }
   queue = &impl->prompt_queue;
   entry = &queue->items[index];
-  if (entry->info.mode != mode) {
-    if (queue->approval_preview_id == entry->info.id)
-      queue->approval_preview_id = 0;
-    if (queue->approval_id == entry->info.id)
-      ++queue->approval_epoch;
-  }
+  if (entry->info.mode != mode)
+    sl_invalidate_approval(queue, entry->info.id);
   entry->info.mode = mode;
   if (promote)
     entry->info.stopped = 0;

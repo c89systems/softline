@@ -520,6 +520,24 @@ static int native_read(int master, int slave, int live_output) {
     CHECK(!line && !host.failed && host.calls == 1);
     sl_form_close(form);
   }
+  {
+    /* Open the full scrollback copy, return to chat, clear the draft and
+     * edit the held entry. Reopen over a fresh draft before approving. */
+    preset_input_t input = {&host, "\033a\033a\033n\033e!\rfresh\033ax\r"};
+    sl_prompt_queue_entry_info_t entry;
+    sl_prompt_id_t id;
+    const char *long_prompt =
+        "preview start\n1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+        "10\n11\n12\n13\n14\n15\n16\n17\n18\npreview tail";
+    CHECK(sl_prompt_queue_clear(host.editor) == SL_OK);
+    CHECK(sl_prompt_queue_append(host.editor, long_prompt, 1, &id) == SL_OK);
+    CHECK(sl_set_idle_callback(host.editor, preset_idle, &input) == SL_OK);
+    line = sl_readline(host.editor, "> ");
+    CHECK(line && !strcmp(line, "fresh"));
+    CHECK(sl_prompt_queue_info(host.editor, 0, &entry) == SL_OK &&
+          entry.id == id && !entry.held);
+    sl_free_string(host.editor, line);
+  }
   if (live_output)
     CHECK(sl_output_stream_end(host.editor) == SL_OK);
   sl_destroy(host.editor);
@@ -558,6 +576,11 @@ static int native_forms(int live_output) {
   CHECK(waitpid(process, &status, 0) == process);
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   output[used] = 0;
+  {
+    const char *original = strstr(output, "preview tail");
+    const char *fresh = original ? strstr(original, "fresh") : NULL;
+    CHECK(fresh && strstr(fresh, "preview tail!"));
+  }
   {
     const char *attachment = strstr(output, "Attachment: final.pdf");
     const char *question_tail = strstr(output, "Question overflow tail");

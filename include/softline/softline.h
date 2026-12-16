@@ -1465,7 +1465,8 @@ struct sl {
   int (*get_osc8_info)(const sl_t *self, sl_osc8_info_t *info);
   /* Copy and schedule a prompt on an empty TTY draft. Null `options` inserts
    * and submits immediately with queued intent once the editor runs.
-   * An occupied draft or active simulation returns `SL_ERROR_NOT_READY`. */
+   * An occupied draft, focused dialog or active simulation returns
+   * `SL_ERROR_NOT_READY`. */
   int (*simulate_prompt)(sl_t *self, const char *text,
                          const sl_prompt_simulation_options_t *options);
   /* Cancel a pending simulation, preserving the visible draft. */
@@ -2029,7 +2030,8 @@ char *sl_prepare_prompt(const sl_t *self, const char *text);
  * The editor advances it during readline/next_prompt and submits via the
  * normal admission path. Steer requires the editor's steer key to be
  * configured. Real input takes over the draft. Escape cancels and clears
- * the simulated text. Paced input follows normal completion-trigger removal.
+ * the simulated text. Focusing a dialog cancels automation and keeps text
+ * already typed. Paced input follows normal completion-trigger removal.
  *
  * Copies `text` during this call. Null `options` selects all-zero timing
  * and queued intent. Returns `SL_OK` after scheduling, or

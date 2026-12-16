@@ -358,6 +358,8 @@ live scroll regions, status lines, and spinners are off; the theme is
   `softline.QUEUE_MODE_STEER`). All delays default to zero and the mode
   defaults to queued. With zero character delay, the full prompt is inserted
   together. Real input takes over the draft and cancels auto-submit.
+  A focused dialog blocks new simulations and cancels any current one,
+  preserving text already typed.
 - `sl:cancel_prompt_simulation()` cancels automation and leaves visible text
   editable.
 - `sl:cancel()` cancels the active `readline()`.
