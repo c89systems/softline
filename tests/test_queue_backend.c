@@ -950,6 +950,15 @@ static int keyboard_target(enum keyboard_target scenario) {
   CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
   if (scenario != FOCUSED_PENDING)
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  if (!held) {
+    /* A duplicate must not take ownership of the confirmed withdrawal.
+     * The keyboard checks below must still skip this revision. */
+    sl_queue_request_id_t duplicate = result.request_id;
+    request.item_revision = promote ? entries[1].revision : NULL;
+    CHECK(sl_queue_backend_request(sl, &request, &duplicate) ==
+          SL_ERROR_NOT_READY);
+    CHECK(!duplicate && bridge->calls == 1);
+  }
   input.keys = scenario == RECOVER_FULL           ? "\033e"
                : scenario == UNFOCUS_RECOVER_FULL ? "\033a\033a\033e"
                : held                             ? "\033a\033e"
@@ -963,6 +972,20 @@ static int keyboard_target(enum keyboard_target scenario) {
         (bridge->request.operation ==
              (promote ? SL_QUEUE_SET_INTENT : SL_QUEUE_BEGIN_EDIT) &&
          !strcmp(bridge->id, "visible") && !strcmp(bridge->revision, "v1")));
+  if (empty) {
+    /* The same identity with a new revision is eligible again. */
+    sl_queue_change_t change = {0};
+    entries[1].revision = "replacement";
+    change.kind = SL_QUEUE_UPSERT;
+    change.previous_revision = "q1";
+    change.revision = "q2";
+    change.entries = entries + 1;
+    change.count = change.total_count = 1;
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    request.item_revision = NULL;
+    CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK &&
+          !strcmp(bridge->revision, "replacement"));
+  }
   sl_destroy(sl);
   close(bridge->master);
   close(slave);
@@ -1034,6 +1057,7 @@ enum {
   REVIEW_RACE,
   REVIEW_RETURN,
   REVIEW_RELEASE,
+  REVIEW_REVISED,
   REVIEW_REMOVE,
   REVIEW_WATCH_REMOVE,
   REVIEW_NEXT,
@@ -1470,7 +1494,9 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
       --bridge->stage;
       break;
     }
-    if (dismissed) {
+    if (review->modal == REVIEW_REVISED)
+      CHECK(change_review_target(sl, review) == SL_OK);
+    else if (dismissed) {
       sl_queue_change_t change = {0};
       sl_queue_entry_t entry = {0};
       change.previous_revision = "q1";
@@ -3279,6 +3305,7 @@ int main(int argc, char **argv) {
     /* Only the first two keys (three when cycling) reach the deferred
      * queue before acknowledgement. The rest are still in the PTY. */
     failures += deferred_review_keys("\033a\rz\r", REVIEW_NEXT);
+    failures += deferred_review_keys("\033al", REVIEW_REVISED);
     failures += deferred_review_keys("\033a\033axz\r", 0);
     failures +=
         deferred_review_keys("\033a\033[200~lost\033[201~\r", REVIEW_NEXT);

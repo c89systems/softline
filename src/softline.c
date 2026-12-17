@@ -8859,11 +8859,13 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     }
     review_key = key != SL_KEY_NONE;
     /* Alt-A over a draft reserves the following deferred input for that
-     * dialog. Never replay it into chat or a different FIFO head. */
+     * revision. The FIFO head can keep its ID across a replacement. */
     if (key == SL_KEY_ALT_A) {
       if (!replayed)
         review.id = modal_target;
-      else if (review.id && sl_prompt_review_index(impl, review.id) < 0) {
+      else if (review.id &&
+               (review.epoch != impl->prompt_queue.approval_epoch ||
+                sl_prompt_review_index(impl, review.id) < 0)) {
         sl_discard_review_input(impl);
         key = SL_KEY_NONE;
         errno = 0;

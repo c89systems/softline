@@ -57,6 +57,8 @@ the owned hold opens, then draws the edit immediately. Discarding an edit
 hides that revision from the preview while the owner processes the withdrawal.
 Rejection or an unknown outcome restores the preview. If the owner later
 confirms withdrawal, Softline hides the original revision until removal.
+Another withdrawal of that revision returns `SL_ERROR_NOT_READY` without
+calling the bridge, including after acceptance while removal is pending.
 An automatic approval waiting for capacity also skips that withdrawn
 revision, even if the withdrawal acknowledgement arrives before removal.
 A replacement revision stays visible independently of the old request.
@@ -182,9 +184,10 @@ host binds them in chat. Ctrl-C, Ctrl-L and a bound Ctrl-T remain available.
 Escape dismisses a pending Alt-A review over a draft immediately. Softline
 discards the opener and any dialog input queued behind it. Earlier queued
 keys retain their order, and subsequent typing edits the draft.
-If the original item loses its place at the head of the approval queue
-while Softline reads or replays Alt-A over a draft, Softline discards the
-dialog input buffered behind Alt-A. Fresh typing resumes at the draft cursor.
+If the original item changes revision or loses its place at the head of
+the approval queue while Softline reads or replays Alt-A over a draft,
+Softline discards the dialog input buffered behind Alt-A. Fresh typing
+resumes at the draft cursor.
 The same rule applies when another deferred Alt-A cycles away from that
 review. Softline discards both deferred keys and bytes already waiting in
 the terminal. An unfinished paste is discarded through its closing delimiter.

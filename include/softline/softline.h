@@ -703,7 +703,8 @@ typedef enum sl_queue_operation {
   SL_QUEUE_ABORT_EDIT = 3,
   /* Release the item's human approval hold. */
   SL_QUEUE_APPROVE = 4,
-  /* Withdraw an unclaimed item. */
+  /* Withdraw an unclaimed item. Repeating a withdrawal for the same
+   * revision returns SL_ERROR_NOT_READY while awaiting removal. */
   SL_QUEUE_WITHDRAW = 5,
   /* Change Q/S intent, preserving identity and position. */
   SL_QUEUE_SET_INTENT = 6,
