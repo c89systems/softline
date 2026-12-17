@@ -1150,6 +1150,9 @@ int sl_backend_wait_key(const sl_impl_t *impl, int key) {
          (key == (int)impl->prompt_queue.keys.submit_or_promote_newest &&
           sl_prompt_is_empty(impl));
 }
+static int review_opener(int key, const sl_review_target_t *review) {
+  return key == SL_KEY_ALT_A && (review->id || review->inline_id);
+}
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
                         int binding_done, sl_review_target_t review) {
   sl_impl_t *impl = editor(self);
@@ -1191,7 +1194,7 @@ int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
   if (len)
     memcpy(b->keys[index].bytes, bytes, len);
   ++b->key_count;
-  if (key == SL_KEY_ALT_A && review.id)
+  if (review_opener(key, &review))
     ++b->review_openers;
   if (key == SL_KEY_PASTE_BEGIN)
     b->reading_paste = 1;
@@ -1211,7 +1214,7 @@ int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
   if (*len)
     memcpy(bytes, b->keys[b->key_head].bytes, *len);
   --b->key_count;
-  if (*key == SL_KEY_ALT_A && review->id)
+  if (review_opener(*key, review))
     --b->review_openers;
   /* Once replay catches up, the editor owns any unfinished paste and
    * consumes its terminator directly from the terminal. */
@@ -1296,22 +1299,27 @@ int sl_backend_cancel_edit(sl_t *self) {
   return status;
 }
 
-/* Escape closes an unshown review at its opener. Earlier queued input and
- * the outstanding owner operation still have their original ordering. */
+/* A modal opener owns everything after it. Inline focus leaves ordinary
+ * typing with chat, so remove only the focus shortcuts in that case. */
 int sl_backend_dismiss_review(sl_impl_t *impl) {
   sl_backend_t *b = impl->backend;
-  size_t i;
+  size_t i, kept = 0;
   if (!sl_backend_review_pending(impl) || b->reading_paste)
     return 0;
   for (i = 0; i < b->key_count; ++i) {
     const backend_key_t *queued = &b->keys[(b->key_head + i) % b->key_capacity];
-    if (queued->key == SL_KEY_ALT_A && queued->review.id) {
-      b->key_count = i;
-      b->review_openers = 0;
-      return 1;
+    if (review_opener(queued->key, &queued->review)) {
+      if (queued->review.id)
+        break;
+      continue;
     }
+    if (kept != i)
+      b->keys[(b->key_head + kept) % b->key_capacity] = *queued;
+    ++kept;
   }
-  return 0;
+  b->key_count = kept;
+  b->review_openers = 0;
+  return 1;
 }
 
 void sl_backend_discard_keys(sl_impl_t *impl) {

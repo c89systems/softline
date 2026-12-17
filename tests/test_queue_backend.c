@@ -1194,6 +1194,7 @@ enum {
   OFFER_EDIT_SAME,
   REVIEW_LATE,
   REVIEW_LATE_CLEAR,
+  INLINE_ESCAPE,
   REVIEW_LIVE_NEXT,
   REVIEW_LIVE_LATE,
   CYCLE_NEXT,
@@ -1735,6 +1736,33 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   int offered = review->modal == OFFER_EDIT_REMOVED ||
                 review->modal == OFFER_EDIT_CHANGED ||
                 review->modal == OFFER_EDIT_SAME;
+  if (review->modal == INLINE_ESCAPE) {
+    int typing = review->keys[2] == 'z';
+    sl_queue_result_t result = {0};
+    switch (bridge->stage++) {
+    case 0:
+      return start_review_mutation(sl, review);
+    case 1:
+      if (typing && !review->focus_deferred++)
+        --bridge->stage;
+      return SL_OK;
+    case 2:
+      result.request_id = bridge->request.request_id;
+      result.item_id = "held";
+      result.item_revision = "v1";
+      return sl_queue_backend_result(sl, &result);
+    case 3:
+      CHECK(!strcmp(sl_buffer(sl), typing ? "z" : ""));
+      CHECK(write(bridge->master, "\033y", 2) == 2);
+      return SL_OK;
+    case 4:
+      CHECK(bridge->calls == 1);
+      bridge->stage = 6;
+      return sl_suspend(sl);
+    default:
+      CHECK(0);
+    }
+  }
   if (review->modal >= CYCLE_NEXT) {
     static const sl_form_request_t form = {
         "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
@@ -2128,6 +2156,8 @@ static int review_revision(void) {
   failures += deferred_review_keys("\033ax", CYCLE_LATE);
   failures += deferred_review_keys("\033a\033y", INLINE_NEXT);
   failures += deferred_review_keys("\033a\033y", INLINE_LATE);
+  failures += deferred_review_keys("\033a\033", INLINE_ESCAPE);
+  failures += deferred_review_keys("\033az\033", INLINE_ESCAPE);
   CHECK(!failures);
   CHECK(!deferred_review_keys("\033a\033a\r", 0));
   CHECK(!deferred_review_keys("\033a\033ax", 0));
