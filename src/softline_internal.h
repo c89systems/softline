@@ -71,6 +71,7 @@ typedef struct sl_prompt_queue {
   int approval_overflow;
   int approval_focused;
   int approval_review;
+  int draining_inline;
   int approval_reject;
   /* Own the original while its text is edited; its queue slot stays reserved.
    */
@@ -90,6 +91,7 @@ typedef struct sl_prompt_queue {
 } sl_prompt_queue_t;
 
 sl_prompt_id_t sl_prompt_queue_approval_head(const sl_prompt_queue_t *queue);
+void sl_prompt_queue_approval_changed(sl_prompt_queue_t *queue);
 
 typedef struct sl_backend sl_backend_t;
 typedef struct sl_image sl_image_t;

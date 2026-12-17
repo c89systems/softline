@@ -425,12 +425,20 @@ static void sl_prompt_queue_restore_edit_order(sl_prompt_queue_t *queue) {
   queue->items[index] = entry;
 }
 
+void sl_prompt_queue_approval_changed(sl_prompt_queue_t *queue) {
+  ++queue->approval_epoch;
+  /* Inline review shares input with chat. A repaint is not evidence that
+   * the operator has seen a replacement and typed a new decision. */
+  if (queue->approval_focused && !queue->approval_review)
+    queue->draining_inline = 1;
+}
+
 static void sl_invalidate_approval(sl_prompt_queue_t *queue,
                                    sl_prompt_id_t id) {
   if (queue->approval_preview_id == id)
     queue->approval_preview_id = 0;
   if (queue->approval_id == id || sl_prompt_queue_approval_head(queue) == id)
-    ++queue->approval_epoch;
+    sl_prompt_queue_approval_changed(queue);
 }
 
 static void sl_prompt_queue_finish_requeue(sl_prompt_queue_t *queue) {
@@ -7415,10 +7423,13 @@ static int sl_read_utf8_input(sl_t *self, char first, char *buf, size_t *len) {
  * A quiet terminal ends the drain, but only the paste delimiter ends paste. */
 static ssize_t sl_read_key_start(sl_t *self, char *ch, int *idle_read) {
   sl_impl_t *impl = sl_impl(self);
-  ssize_t n = sl_read_input_byte(self, ch, impl->draining_dialog ? 0 : -1);
+  int draining = impl->draining_dialog || impl->prompt_queue.draining_inline;
+  ssize_t n = sl_read_input_byte(self, ch, draining ? 0 : -1);
   /* A watch can end this read before checking the terminal for input. */
   *idle_read = n == 0 && !impl->request_submit && !impl->request_cancel &&
                !impl->request_suspend;
+  if (*idle_read)
+    impl->prompt_queue.draining_inline = 0;
   return n;
 }
 
@@ -8834,6 +8845,16 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * keys and pastes, keeping Ctrl-C available outside pasted text. */
     if (!replayed)
       sl_check_review_owner(impl, review_owner, review.epoch);
+    if (!replayed && impl->prompt_queue.draining_inline && !in_transcript &&
+        !was_in_form && !impl->acquiring_approval_edit &&
+        !impl->bracketed_paste) {
+      /* Keep ordinary typing with chat. Only shortcuts that would transfer
+       * the following input to a different editor need a full drain. */
+      if (key == SL_KEY_ALT_A || key == SL_KEY_ALT_E)
+        impl->draining_dialog = 1;
+      else if (sl_approval_answer_key(key))
+        continue;
+    }
     if (impl->draining_dialog) {
       /* Only an exhausted input poll ends the drain. A live stream can
        * keep dialog typeahead buffered across separate readline calls. */
@@ -8892,10 +8913,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         (!sl_same_approval(impl, review) ||
          review.focus_epoch != impl->prompt_queue.focus_epoch ||
          !impl->prompt_queue.approval_focused)) {
-      /* Inline decisions also arrive in bursts. A redraw between two
-       * buffered Alt-Y/N keys cannot make the second decision fresh. */
-      if (!replayed && review.epoch != impl->prompt_queue.approval_epoch)
-        impl->draining_dialog = 1;
       key = SL_KEY_NONE;
       errno = 0;
     }

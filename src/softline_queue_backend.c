@@ -641,7 +641,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   /* Observe each transition, even if a later delta in this callback
    * restores the same head before the editor next handles input. */
   if (approval_changed || head != sl_prompt_queue_approval_head(queue))
-    ++queue->approval_epoch;
+    sl_prompt_queue_approval_changed(queue);
   queue->stopped = change->stopped;
   queue->auto_approval = change->auto_approval;
   /* Match borrowed IDs before releasing mirror or request storage. */

@@ -273,8 +273,9 @@ When an edit changes a held prompt that exceeds the dialog height,
 the next review prints the revised text in scrollback before approval.
 When a focused dialog changes revision, Softline discards the buffered
 dialog input and keeps focus on the revised item for a fresh decision.
-An inline Alt-Y or Alt-N interrupted by a revision change also discards
-the remaining burst of input. If a watch or idle callback removes
+For a focused inline approval, Softline ignores buffered Alt-Y and Alt-N
+across the change, even through a Ctrl-L redraw. Ordinary typing still
+goes to chat. If a watch or idle callback removes
 or releases the reviewed item, Softline discards all available dialog input,
 including the rest of any bracketed paste. Ctrl-C outside a paste still
 reaches the host binding or interrupts the read.

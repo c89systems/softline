@@ -63,7 +63,8 @@ enum review_update {
   RELEASE_REVIEW,
   REMOVE_REVIEW,
   REPLACE_REVIEW,
-  REPLACE_INLINE
+  REPLACE_INLINE,
+  REPLACE_INLINE_TYPING
 };
 
 struct bridge {
@@ -1894,7 +1895,7 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
   frame[used] = '\0';
   switch (byte) {
   case 's':
-    if (bridge->review_update != REPLACE_INLINE) {
+    if (bridge->review_update < REPLACE_INLINE) {
       CHECK(sl_set_buffer(sl, "unsent draft") == SL_OK);
       CHECK(sl_set_cursor(sl, 3) == SL_OK);
     }
@@ -1957,6 +1958,16 @@ static void idle_review_revision(sl_t *sl, void *context) {
   struct bridge *bridge = context;
   /* Send fresh input only after the old view's typeahead has drained. */
   if (bridge->stage == 2 && bridge->review_update >= REPLACE_REVIEW) {
+    if (bridge->review_update == REPLACE_INLINE_TYPING) {
+      if (bridge->calls || strcmp(sl_buffer(sl), "chat") ||
+          sl_cursor(sl) != 4 || sl_set_buffer(sl, "") != SL_OK ||
+          write(bridge->master, "\004", 1) != 1) {
+        bridge->failed = 1;
+        (void)sl_suspend(sl);
+      }
+      bridge->stage = 4;
+      return;
+    }
     if (bridge->calls || write(bridge->signal[1], "n", 1) != 1) {
       bridge->failed = 1;
       (void)sl_suspend(sl);
@@ -2044,9 +2055,9 @@ static int review_change(const char *keys, enum review_update update) {
     CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_INTERRUPTED &&
           stop_signals == 1 && bridge.stops == 1 && bridge.calls == 1);
   } else {
+    int answered = update == REPLACE_REVIEW || update == REPLACE_INLINE;
     CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_EOF &&
-          bridge.calls == (update >= REPLACE_REVIEW ? 1 : 0) &&
-          bridge.stage == (update >= REPLACE_REVIEW ? 5 : 4));
+          bridge.calls == answered && bridge.stage == (answered ? 5 : 4));
   }
   sl_destroy(bridge.sl);
   close(bridge.master);
@@ -2075,6 +2086,8 @@ static int review_revision(void) {
   CHECK(!review_change("xx", REPLACE_REVIEW));
   CHECK(!review_change("lx", REPLACE_REVIEW));
   CHECK(!review_change("\033y\033n", REPLACE_INLINE));
+  CHECK(!review_change("\014\033y", REPLACE_INLINE));
+  CHECK(!review_change("\033nchat", REPLACE_INLINE_TYPING));
   CHECK(!deferred_review_keys("\033a\033", 1));
   CHECK(!deferred_review_keys("\033yq\033a\033", 1));
   CHECK(!deferred_review_keys("\033a\r\033", 1));
