@@ -135,6 +135,16 @@ void sl_form_prepare_question(sl_form_live_t *form, int width) {
     free(text.bytes);
 }
 
+static void sl_form_field_changed(sl_form_live_t *form, size_t field) {
+  const sl_form_field_t *spec = &form->request->fields[field];
+  free(form->errors[field]);
+  form->errors[field] = NULL;
+  if (spec->type == SL_FORM_TEXT && spec->option_count) {
+    free(form->error);
+    form->error = NULL;
+  }
+}
+
 static int sl_form_replace(sl_form_live_t *form, size_t field, size_t start,
                            size_t end, const char *text, size_t length) {
   const char *old = form->values[field];
@@ -155,8 +165,8 @@ static int sl_form_replace(sl_form_live_t *form, size_t field, size_t start,
     form->cursor += sl_utf8_next_cluster_len(value, new_length, form->cursor);
   free(form->values[field]);
   form->values[field] = value;
-  free(form->errors[field]);
-  form->errors[field] = NULL;
+  if (start != end || length)
+    sl_form_field_changed(form, field);
   return SL_OK;
 }
 
@@ -289,8 +299,7 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
         return SL_OK;
       }
       form->option = (form->option + (previous ? last : 1)) % (last + 1);
-      free(form->errors[0]);
-      form->errors[0] = NULL;
+      sl_form_field_changed(form, 0);
       return SL_OK;
     }
   }

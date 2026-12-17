@@ -953,6 +953,8 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
     return sl_set_screen_width(editor, 7);
   case 'W':
     return sl_set_screen_width(editor, 0);
+  case 'v':
+    return sl_form_set_error(host->preset, NULL, "Rejected answer");
   case 'p':
     CHECK(sl_form_open(editor, &preset_question, focus_response, NULL, host,
                        &host->preset) == SL_OK);
@@ -1090,9 +1092,8 @@ static int expect_frame(struct form_screen *screen, const char *last,
   return 1;
 }
 
-/* expect_frame can return before the final cursor positioning bytes. Finish
- * that frame, then check the next two idle ticks for any terminal writes. */
-static int expect_idle_screen(struct form_screen *screen) {
+/* expect_frame can return before the last rows or cursor positioning. */
+static int finish_frame(struct form_screen *screen) {
   struct pollfd fd = {screen->master, POLLIN, 0};
   char bytes[1024];
   int i;
@@ -1101,6 +1102,12 @@ static int expect_idle_screen(struct form_screen *screen) {
     CHECK(n > 0);
     vterm_input_write(screen->terminal, bytes, (size_t)n);
   }
+  return 0;
+}
+
+static int expect_idle_screen(struct form_screen *screen) {
+  struct pollfd fd = {screen->master, POLLIN, 0};
+  CHECK(!finish_frame(screen));
   CHECK(poll(&fd, 1, 230) == 0);
   return 0;
 }
@@ -1128,6 +1135,22 @@ static int expect_row_tail_background(struct form_screen *screen,
   }
   fprintf(stderr, "missing terminal row containing %s\n", label);
   return 1;
+}
+
+static int expect_rejection_cleared(struct form_screen *screen) {
+  VTermScreen *cells = vterm_obtain_screen(screen->terminal);
+  int rows, cols;
+  char text[8192];
+  CHECK(!finish_frame(screen));
+  vterm_get_size(screen->terminal, &rows, &cols);
+  VTermRect rect = {0, rows, 0, cols};
+  size_t used = vterm_screen_get_text(cells, text, sizeof(text) - 1, rect);
+  text[used] = '\0';
+  if (strstr(text, "Rejected answer")) {
+    fprintf(stderr, "stale rejection on screen:\n%s\n", text);
+    return 1;
+  }
+  return 0;
 }
 
 static int exercise_host_focus(struct form_screen *screen, int commands,
@@ -1170,6 +1193,18 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
           CHECK(write(commands, "W", 1) == 1);
           CHECK(!expect_frame(screen, "(●) \033[1mAlpha", NULL));
         }
+      }
+      if (*scenario == 'i' || *scenario == 'b') {
+        int custom = *scenario == 'b';
+        if (custom) {
+          CHECK(write(master, "\033[AZ", 4) == 4);
+          CHECK(!expect_frame(screen, "Z", NULL));
+        }
+        CHECK(write(commands, "v", 1) == 1);
+        CHECK(!expect_frame(screen, "Rejected answer", NULL));
+        CHECK(write(master, custom ? "Q" : "\t", 1) == 1);
+        CHECK(!expect_frame(screen, custom ? "ZQ" : "(●) \033[1mBeta", NULL));
+        CHECK(!expect_rejection_cleared(screen));
       }
       if (*scenario == 'm') {
         static const char start[] = "\033[A\033[200~prefix";
