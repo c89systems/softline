@@ -1322,7 +1322,9 @@ int sl_backend_pump(sl_t *self) {
         }
         (void)error(self, SL_ERROR_CONFLICT,
                     "saved draft changed before it could be approved");
-      } else if (entry->value.held) {
+      } else if (entry->value.held && !entry->withdrawal_id) {
+        /* A withdrawal owns this revision before REMOVE reaches the
+         * mirror. Releasing its request slot cannot revive Alt-Enter. */
         if (pending->deferred_approval && !ordinary_slot_available(backend)) {
           pending->seen = 1;
           continue;

@@ -57,6 +57,8 @@ the owned hold opens, then draws the edit immediately. Discarding an edit
 hides that revision from the preview while the owner processes the withdrawal.
 Rejection or an unknown outcome restores the preview. If the owner later
 confirms withdrawal, Softline hides the original revision until removal.
+An automatic approval waiting for capacity also skips that withdrawn
+revision, even if the withdrawal acknowledgement arrives before removal.
 A replacement revision stays visible independently of the old request.
 Alt-E and Alt-Enter skip withdrawn revisions when choosing the newest
 queue entry, even before the subscription delivers REMOVE.
