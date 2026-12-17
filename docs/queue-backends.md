@@ -58,6 +58,8 @@ hides that revision from the preview while the owner processes the withdrawal.
 Rejection or an unknown outcome restores the preview. If the owner later
 confirms withdrawal, Softline hides the original revision until removal.
 A replacement revision stays visible independently of the old request.
+Alt-E and Alt-Enter skip withdrawn revisions when choosing the newest
+queue entry, even before the subscription delivers REMOVE.
 Queue APIs and dispatch are immediate. Approvals, active edits, rejected/unknown
 outcomes and connection notices remain immediate. The editor's input wait wakes
 at the next display deadline; this adds no worker or recurring polling timer.
@@ -135,9 +137,11 @@ is sent, the reconnect snapshot determines whether to approve. Softline sends
 approval only if the held item still has the acknowledged revision and text.
 Otherwise it releases the pending request slot. The save is never resent.
 
-Alt-E requests an exact ID/revision hold; only an acknowledged owned hold opens
-the edit. A claim that wins leaves the editor untouched. Nonempty submission
-replaces that identity; empty submission or Alt-N withdraws it. The backend
+Alt-E on an offered approval requests a hold on that exact ID and revision,
+even when another offer is pending or rejected. Only an acknowledged owned
+hold opens the edit. A claim that wins leaves the editor untouched.
+Submitting text replaces the same entry. Empty submission or Alt-N
+withdraws it. The backend
 preserves position and approval hold, compares revisions and enforces
 FIFO approval decisions. Results never recreate removed mirror entries.
 An accepted native acquisition whose exact owned hold is missing requests one

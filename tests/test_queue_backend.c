@@ -872,6 +872,93 @@ static int submit_alt_enter(sl_t *sl, sl_key_t key, void *context,
   *action = SL_KEY_ACTION_SUBMIT;
   return SL_OK;
 }
+enum keyboard_target {
+  FOCUSED_PENDING,
+  FOCUSED_REJECTED,
+  EDIT_VISIBLE,
+  PROMOTE_VISIBLE,
+  EDIT_WITHDRAWN_ONLY,
+  PROMOTE_WITHDRAWN_ONLY
+};
+
+struct target_input {
+  struct bridge bridge;
+  const char *keys;
+};
+
+static void target_idle(sl_t *sl, void *context) {
+  struct target_input *input = context;
+  if (input->bridge.stage++ == 0) {
+    size_t len = strlen(input->keys);
+    if (write(input->bridge.master, input->keys, len) == (ssize_t)len)
+      return;
+    input->bridge.failed = 1;
+  }
+  (void)sl_suspend(sl);
+}
+
+static int keyboard_target(enum keyboard_target scenario) {
+  struct target_input input = {0};
+  struct bridge *bridge = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entries[2] = {0};
+  sl_queue_request_t request = {0};
+  sl_queue_result_t result = {0};
+  int focused = scenario == FOCUSED_PENDING || scenario == FOCUSED_REJECTED;
+  int promote =
+      scenario == PROMOTE_VISIBLE || scenario == PROMOTE_WITHDRAWN_ONLY;
+  int empty =
+      scenario == EDIT_WITHDRAWN_ONLY || scenario == PROMOTE_WITHDRAWN_ONLY;
+  int slave, ok;
+  sl_t *sl;
+  CHECK(!openpty(&bridge->master, &slave, NULL, NULL, &size));
+  sl = create(bridge, slave, slave, 4);
+  CHECK(sl && sl_set_prompt_queue_profile(
+                  sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  entries[0].id = "visible";
+  entries[0].revision = "v1";
+  entries[0].text = "Review this";
+  entries[0].held = focused;
+  entries[1].id = "newer";
+  entries[1].revision = "v2";
+  entries[1].text = "Unrelated";
+  CHECK(snapshot(sl, "q1", entries + empty, empty ? 1 : 2) == SL_OK);
+  if (focused) {
+    request.operation = SL_QUEUE_OFFER;
+    request.text = "Different draft";
+    result.status = SL_QUEUE_REJECTED;
+  } else {
+    request.operation = SL_QUEUE_WITHDRAW;
+    request.item_id = result.item_id = entries[1].id;
+    result.item_revision = "v3";
+    result.status = SL_QUEUE_ACCEPTED;
+  }
+  CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
+  if (scenario != FOCUSED_PENDING)
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  input.keys = focused ? "\033a\033e" : promote ? "\033\r" : "\033e";
+  CHECK(sl_set_idle_callback(sl, target_idle, &input) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") && !bridge->failed &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  ok = bridge->calls == (empty ? 1 : 2) && !*sl_buffer(sl) &&
+       (empty ||
+        (bridge->request.operation ==
+             (promote ? SL_QUEUE_SET_INTENT : SL_QUEUE_BEGIN_EDIT) &&
+         !strcmp(bridge->id, "visible") && !strcmp(bridge->revision, "v1")));
+  sl_destroy(sl);
+  close(bridge->master);
+  close(slave);
+  CHECK(ok);
+  return 0;
+}
+
+static int keyboard_targets(void) {
+  int i, failed = 0;
+  for (i = FOCUSED_PENDING; i <= PROMOTE_WITHDRAWN_ONLY; ++i)
+    failed += keyboard_target(i);
+  return failed;
+}
+
 static int native_edit(enum edit_case scenario) {
   struct bridge bridge;
   sl_queue_entry_t entry;
@@ -3092,7 +3179,7 @@ int main(int argc, char **argv) {
     return failures || delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
   }
-  return api() || failures() || fifo() || native() ||
+  return api() || failures() || fifo() || native() || keyboard_targets() ||
          native_edit(DISCARD_HOLD_REFUSED) || native_edit(DISCARD_ACK_FIRST) ||
          native_edit(DISCARD_REJECTED) || native_edit(DISCARD_REPLACED) ||
          native_edit(EDIT_SAVE) || native_edit(EDIT_STEER) ||

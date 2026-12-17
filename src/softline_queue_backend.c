@@ -922,8 +922,21 @@ int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
   return status;
 }
 
-int sl_backend_edit(sl_t *self, int index) {
+/* The subscription can still contain a withdrawn revision until REMOVE.
+ * Select from the same rows the editor can display. */
+static sl_prompt_id_t newest_visible(const sl_impl_t *impl) {
+  int index = impl->prompt_queue.len;
+  while (index) {
+    --index;
+    if (!sl_backend_withdrawing(impl, index))
+      return impl->prompt_queue.items[index].info.id;
+  }
+  return 0;
+}
+
+int sl_backend_edit_newest(sl_t *self) {
   sl_impl_t *impl = editor(self);
+  sl_prompt_id_t id;
   size_t pending_index;
   if (impl->len || impl->prompt_queue.editing.info.id)
     return SL_ERROR_NOT_READY;
@@ -941,14 +954,14 @@ int sl_backend_edit(sl_t *self, int index) {
       return SL_OK;
     }
   }
-  if (index < 0 || index >= impl->prompt_queue.len)
-    return SL_ERROR_INVALID;
-  return sl_backend_action(self, impl->prompt_queue.items[index].info.id,
-                           SL_QUEUE_BEGIN_EDIT);
+  id = newest_visible(impl);
+  return id ? sl_backend_action(self, id, SL_QUEUE_BEGIN_EDIT)
+            : SL_ERROR_INVALID;
 }
 
 int sl_backend_promote_newest(sl_t *self) {
   sl_impl_t *impl = editor(self);
+  sl_prompt_id_t id;
   size_t index = impl->backend->pending_count;
   if (!(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_SET_INTENT)))
     return sl_backend_unsupported(self);
@@ -959,12 +972,8 @@ int sl_backend_promote_newest(sl_t *self) {
       return SL_OK;
     }
   }
-  return impl->prompt_queue.len
-             ? sl_backend_action(
-                   self,
-                   impl->prompt_queue.items[impl->prompt_queue.len - 1].info.id,
-                   SL_QUEUE_SET_INTENT)
-             : SL_OK;
+  id = newest_visible(impl);
+  return id ? sl_backend_action(self, id, SL_QUEUE_SET_INTENT) : SL_OK;
 }
 
 int sl_backend_withdrawing(const sl_impl_t *impl, int index) {

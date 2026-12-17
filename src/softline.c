@@ -7996,8 +7996,11 @@ int sl_queue_cached_edit_begin(sl_t *self, int index) {
 }
 
 static int sl_prompt_queue_edit_at(sl_t *self, int index) {
-  return sl_impl(self)->backend ? sl_backend_edit(self, index)
-                                : sl_queue_cached_edit_begin(self, index);
+  sl_impl_t *impl = sl_impl(self);
+  if (impl->backend)
+    return sl_backend_action(self, impl->prompt_queue.items[index].info.id,
+                             SL_QUEUE_BEGIN_EDIT);
+  return sl_queue_cached_edit_begin(self, index);
 }
 
 static int sl_handle_prompt_queue_key(sl_t *self, int key, int queue_dispatch,
@@ -8051,7 +8054,7 @@ static int sl_handle_prompt_queue_key(sl_t *self, int key, int queue_dispatch,
     } else if (keys->edit_newest != SL_KEY_NONE &&
                key == (int)keys->edit_newest) {
       *handled = 1;
-      if (sl_backend_edit(self, impl->prompt_queue.len - 1) != SL_OK)
+      if (sl_backend_edit_newest(self) != SL_OK)
         sl_prompt_queue_bell(impl);
     }
     return SL_OK;
