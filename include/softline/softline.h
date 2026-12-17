@@ -1193,9 +1193,11 @@ struct sl {
    * boundary. */
   int (*set_cursor)(sl_t *self, size_t cursor);
   /* Submit the active buffer or reverse-search match through queue admission.
-   * Idle/watch submissions have ordinary queued intent. */
+   * Idle/watch submissions have ordinary queued intent. Submitting during
+   * a chat paste discards the remaining paste on the next read. */
   int (*submit)(sl_t *self);
-  /* Cancel the active readline() call from a callback or idle hook. */
+  /* Cancel the active readline() call from a callback or idle hook.
+   * The next read discards any unfinished chat paste through its end. */
   int (*cancel)(sl_t *self);
   /* Suspend the active editor from an owner-thread callback, preserving the
    * draft/undo and returning SL_READLINE_SUSPENDED without stopping backlog. */
@@ -2004,8 +2006,8 @@ size_t sl_cursor(const sl_t *self);
 int sl_set_cursor(sl_t *self, size_t cursor);
 
 /* Submit the active readline() buffer or reverse-search match from a callback.
- * Applies queue admission; idle/watch submissions have ordinary queued intent.
- */
+ * Queue admission applies. Idle/watch submissions have ordinary queued intent.
+ * The next read discards any unfinished chat paste through its end. */
 int sl_submit(sl_t *self);
 
 /* Enable or disable trimming of Unicode White_Space at both ends of a
@@ -2044,7 +2046,8 @@ int sl_simulate_prompt(sl_t *self, const char *text,
  * for an invalid editor. */
 int sl_cancel_prompt_simulation(sl_t *self);
 
-/* Cancel the active readline() operation from inside a callback. */
+/* Cancel the active readline() operation from inside a callback.
+ * The next read discards any unfinished chat paste through its end. */
 int sl_cancel(sl_t *self);
 
 /* Request the existing terminal-handoff suspension from an owner-thread idle

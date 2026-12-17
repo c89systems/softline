@@ -362,7 +362,9 @@ live scroll regions, status lines, and spinners are off; the theme is
   preserving text already typed.
 - `sl:cancel_prompt_simulation()` cancels automation and leaves visible text
   editable.
-- `sl:cancel()` cancels the active `readline()`.
+- `sl:cancel()` cancels the active `readline()`. If a callback cancels or
+  submits during a chat paste, the next read discards the remaining paste
+  before accepting fresh input or focusing a pending form.
 - `sl:bind_key(key, callback)` binds a decoded key to a callback. The callback
   receives the key code and returns a `softline.KEY_ACTION_*` value, or `nil`
   to mark the key handled. Passing `nil` as the callback removes the binding.

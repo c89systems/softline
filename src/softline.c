@@ -1303,8 +1303,8 @@ static int sl_enable_raw(sl_t *self) {
     return -1;
   }
   impl->raw_active = 1;
-  /* A form can still own a paste after cancellation. Never flush its
-   * closing delimiter while a decoder is waiting for it. */
+  /* A paste can outlive a read. Never flush its closing delimiter while
+   * a decoder is waiting for it. */
   preserve_input = impl->terminal_active || impl->terminal_recovery_pending ||
                    sl_paste_in_progress(impl);
   if (sl_tty_setattr(impl->input_fd, preserve_input ? TCSANOW : TCSAFLUSH,
@@ -9871,6 +9871,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!failed && (sl_render_apply(self, prompt) != 0 ||
                   sl_render_finish(self, queue_dispatch) != 0))
     failed = 1;
+  /* A callback may finish the draft before its paste ends. Keep the
+   * decoder (including a partial delimiter) but discard the suffix before
+   * accepting keys in another view. Cancellation also drops deferred keys. */
+  if (impl->bracketed_paste || (cancelled && sl_backend_reading_paste(impl)))
+    impl->form_paste = SL_FORM_PASTE_DISCARD;
   impl->bracketed_paste = 0;
   sl_disable_bracketed_paste(impl);
   /* The native session keeps terminal input ownership between prompts. */
