@@ -903,7 +903,9 @@ enum {
   REVIEW_NEXT,
   REVIEW_EDIT_REMOVED,
   REVIEW_EDIT_CHANGED,
-  REVIEW_LATE
+  REVIEW_LATE,
+  REVIEW_LIVE_NEXT,
+  REVIEW_LIVE_LATE
 };
 
 struct deferred_review {
@@ -1201,6 +1203,30 @@ static int start_review_mutation(sl_t *sl, struct deferred_review *review) {
   return SL_OK;
 }
 
+static int change_review_target(sl_t *sl, struct deferred_review *review) {
+  sl_queue_change_t change = {0};
+  sl_queue_entry_t entry = {0};
+  change.previous_revision = "q1";
+  change.revision = "q2";
+  if (review->modal == REVIEW_EDIT_REMOVED ||
+      review->modal == REVIEW_LIVE_NEXT) {
+    change.kind = SL_QUEUE_REMOVE;
+    change.item_id = "held";
+    change.total_count = 1;
+  } else {
+    entry.id = "held";
+    entry.revision = "v2";
+    entry.text = "Replacement";
+    entry.held = 1;
+    change.kind = SL_QUEUE_UPSERT;
+    change.entries = &entry;
+    change.count = 1;
+    change.total_count = 2;
+  }
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  return SL_OK;
+}
+
 static int review_mutation_watch(sl_t *sl, const sl_watch_event_t *event,
                                  void *context) {
   struct deferred_review *review = context;
@@ -1209,6 +1235,12 @@ static int review_mutation_watch(sl_t *sl, const sl_watch_event_t *event,
   const char *key = review->keys[0] == 'x' ? "\033n" : "x";
   char byte;
   CHECK(read(event->fd, &byte, 1) == 1);
+  if (byte == 'a') {
+    CHECK(change_review_target(sl, review) == SL_OK);
+    CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
+          (ssize_t)strlen(review->keys));
+    return SL_OK;
+  }
   if (byte == 's')
     return start_review_mutation(sl, review);
   CHECK(bridge->calls == 1 && bridge->request.operation == SL_QUEUE_SET_INTENT);
@@ -1365,6 +1397,27 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
 static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   struct bridge *bridge = &review->bridge;
   int late = review->modal == REVIEW_LATE;
+  if (review->modal == REVIEW_LIVE_NEXT || review->modal == REVIEW_LIVE_LATE) {
+    const char *draft = review->modal == REVIEW_LIVE_NEXT ? "draft" : "draftz";
+    switch (bridge->stage++) {
+    case 0:
+      CHECK(sl_set_buffer(sl, "draft") == SL_OK);
+      CHECK(write(bridge->signal[1], "a", 1) == 1);
+      return SL_OK;
+    case 1:
+      CHECK(!bridge->calls && !strcmp(sl_buffer(sl), draft));
+      CHECK(write(bridge->master, "!", 1) == 1);
+      return SL_OK;
+    case 2:
+      CHECK(!bridge->calls &&
+            !strcmp(sl_buffer(sl),
+                    review->modal == REVIEW_LIVE_NEXT ? "draft!" : "draftz!"));
+      bridge->stage = 6;
+      return sl_suspend(sl);
+    default:
+      CHECK(0);
+    }
+  }
   switch (bridge->stage++) {
   case 0:
     if (late)
@@ -1375,31 +1428,13 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   case 1:
     return start_review_mutation(sl, review);
   case 2: {
-    sl_queue_change_t change = {0};
-    sl_queue_entry_t entry = {0};
     sl_queue_result_t result = {0};
     /* Wait until Alt-A, the inserted character and Enter are all queued. */
     if (late && review->focus_deferred++ < 2) {
       --bridge->stage;
       break;
     }
-    change.previous_revision = "q1";
-    change.revision = "q2";
-    if (review->modal == REVIEW_EDIT_REMOVED) {
-      change.kind = SL_QUEUE_REMOVE;
-      change.item_id = "held";
-      change.total_count = 1;
-    } else {
-      entry.id = "held";
-      entry.revision = "v2";
-      entry.text = "Replacement";
-      entry.held = 1;
-      change.kind = SL_QUEUE_UPSERT;
-      change.entries = &entry;
-      change.count = 1;
-      change.total_count = 2;
-    }
-    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    CHECK(change_review_target(sl, review) == SL_OK);
     result.request_id = bridge->request.request_id;
     result.item_id = "held";
     result.item_revision = "v1";
@@ -1446,6 +1481,8 @@ static int deferred_review_keys(const char *keys, int modal) {
   sl_queue_entry_t entries[2] = {0};
   sl_watch_id_t watch;
   int slave;
+  int watched = modal == REVIEW_RACE || modal == REVIEW_WATCH_REMOVE ||
+                modal == REVIEW_LIVE_NEXT || modal == REVIEW_LIVE_LATE;
   review.keys = keys;
   review.modal = modal;
   CHECK(openpty(&bridge->master, &slave, NULL, NULL, &size) == 0);
@@ -1453,13 +1490,13 @@ static int deferred_review_keys(const char *keys, int modal) {
   entries[0].id = "held";
   entries[0].revision = "v1";
   entries[0].text = "Original";
-  entries[0].held = modal != REVIEW_LATE;
+  entries[0].held = modal != REVIEW_LATE && modal != REVIEW_LIVE_LATE;
   entries[1].id = "other";
   entries[1].revision = "other1";
   entries[1].text = "Other";
-  entries[1].held = modal == REVIEW_NEXT;
+  entries[1].held = modal == REVIEW_NEXT || modal == REVIEW_LIVE_NEXT;
   CHECK(snapshot(bridge->sl, "q1", entries, 2) == SL_OK);
-  if (modal == REVIEW_RACE || modal == REVIEW_WATCH_REMOVE) {
+  if (watched) {
     CHECK(!pipe(bridge->signal));
     CHECK(sl_watch_add(bridge->sl, bridge->signal[0], SL_WATCH_READ,
                        review_mutation_watch, &review, &watch) == SL_OK);
@@ -1470,7 +1507,7 @@ static int deferred_review_keys(const char *keys, int modal) {
   CHECK(!bridge->failed && bridge->stage == (modal ? 6 : 7));
   sl_form_close(review.form);
   sl_destroy(bridge->sl);
-  if (modal == REVIEW_RACE || modal == REVIEW_WATCH_REMOVE) {
+  if (watched) {
     close(bridge->signal[0]);
     close(bridge->signal[1]);
   }
@@ -2998,6 +3035,8 @@ int main(int argc, char **argv) {
     return delayed_edit(5);
   if (argc == 2 && !strcmp(argv[1], "controls")) {
     int failures = delayed_edit(6);
+    failures += deferred_review_keys("\033ax\r", REVIEW_LIVE_NEXT);
+    failures += deferred_review_keys("\033az", REVIEW_LIVE_LATE);
     failures += deferred_review_keys("\033e", REVIEW_EDIT_REMOVED);
     failures += deferred_review_keys("\033e", REVIEW_EDIT_CHANGED);
     failures += deferred_review_keys("\033az\r", REVIEW_LATE);

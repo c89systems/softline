@@ -168,8 +168,9 @@ host binds them in chat. Ctrl-C, Ctrl-L and a bound Ctrl-T remain available.
 Escape dismisses a pending Alt-A review over a draft immediately. Softline
 discards the opener and any dialog input queued behind it. Earlier queued
 keys retain their order, and subsequent typing edits the draft.
-If the original item is no longer first in line for approval when Alt-A
-replays over a draft, Softline discards the input queued behind Alt-A.
+If the original item loses its place at the head of the approval queue
+while Softline reads or replays Alt-A over a draft, Softline discards the
+dialog input buffered behind Alt-A. Fresh typing resumes at the draft cursor.
 If another deferred Alt-A cycles away from that review, Softline also
 discards the remaining dialog input, including any unfinished paste.
 A new keystroke is required to edit the draft or review another item.

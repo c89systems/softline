@@ -8670,6 +8670,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_review_target_t review;
     sl_prompt_id_t modal_target = 0;
+    int captured_draft = 0;
     int was_reviewing, was_in_form, in_transcript;
     unsigned long form_epoch;
     sl_completion_match_t completion;
@@ -8728,10 +8729,16 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (impl->backend && impl->len && !in_transcript && !was_reviewing &&
           !was_in_form) {
         int index = sl_prompt_review_index(impl, 0);
+        captured_draft = 1;
         if (index >= 0)
           modal_target = impl->prompt_queue.items[index].info.id;
       }
       key = sl_read_key(self, &idle_read, impl->draining_dialog);
+      /* Alt-A and its typeahead belong to the same FIFO head. If it
+       * vanished during the read, drain just as for an open dialog. */
+      if (key == SL_KEY_ALT_A && modal_target && !impl->forms &&
+          sl_prompt_review_index(impl, modal_target) < 0)
+        impl->draining_dialog = 1;
       /* Continuation-byte reads can dispatch watches too. */
       if ((was_in_form || was_reviewing || impl->draining_dialog) &&
           key >= 128 && key < 256)
@@ -9197,10 +9204,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           sl_prompt_queue_bell(impl);
         break;
       }
-      /* Only an opener that reserved a dialog before deferral may take
-       * ownership of a draft. A later arrival did not receive that key. */
-      if (key == SL_KEY_ALT_A && (!replayed || review.id || !impl->len)) {
-        int index = sl_prompt_review_index(impl, 0);
+      /* A later arrival cannot acquire the draft during a watch or replay. */
+      if (key == SL_KEY_ALT_A &&
+          (review.id || !impl->len || (!captured_draft && !replayed))) {
+        int index = sl_prompt_review_index(impl, review.id);
         if (index >= 0) {
           /* A deferred opener reserves its dialog even if earlier queued
            * editing keys have since emptied the draft. */
