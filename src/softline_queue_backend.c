@@ -1468,7 +1468,8 @@ const char *sl_backend_approval_notice(const sl_impl_t *impl) {
   size_t index;
   if (backend)
     for (index = 0; index < backend->count; ++index)
-      if (backend->entries[index].automatic_approval_failed)
+      if (backend->entries[index].automatic_approval_failed &&
+          !backend->entries[index].withdrawal_id)
         return "Edit saved. Approval failed. Alt+A to review.";
   return NULL;
 }

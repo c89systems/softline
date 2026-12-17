@@ -26,6 +26,7 @@
 enum approval_outcome {
   APPROVAL_ACCEPTED,
   APPROVAL_REFUSED,
+  APPROVAL_WITHDRAW_REJECTED,
   APPROVAL_REJECTED,
   APPROVAL_REPLACED,
   APPROVAL_SUPERSEDED,
@@ -129,7 +130,8 @@ static int request(void *context, const sl_queue_request_t *value) {
       bridge->edit_case == DISCARD_HOLD_REFUSED)
     return SL_ERROR_NOT_READY;
   if (value->operation == SL_QUEUE_APPROVE && bridge->calls == 4 &&
-      bridge->approval_outcome == APPROVAL_REFUSED) {
+      (bridge->approval_outcome == APPROVAL_REFUSED ||
+       bridge->approval_outcome == APPROVAL_WITHDRAW_REJECTED)) {
     CHECK(write(bridge->signal[1], "f", 1) == 1);
     return SL_ERROR_FULL;
   }
@@ -2150,6 +2152,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   sl_queue_result_t result = {0};
   int replaced = bridge->approval_outcome == APPROVAL_REPLACED;
   int withdrawn = bridge->approval_outcome == APPROVAL_WITHDRAWN;
+  int retry = bridge->approval_outcome == APPROVAL_WITHDRAW_REJECTED;
   int reheld = bridge->approval_outcome == APPROVAL_REHELD;
   int lifted = bridge->approval_outcome == APPROVAL_LIFTED || reheld;
   int superseded = bridge->approval_outcome == APPROVAL_SUPERSEDED || lifted;
@@ -2183,13 +2186,38 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     CHECK(sl_queue_backend_entry(sl, 0, &saved) == SL_OK && saved.held &&
           !strcmp(saved.revision, rejected ? "v4" : "v3") &&
           !strcmp(saved.text, "original!"));
-    if (replaced) {
+    if (retry) {
+      sl_queue_request_t request = {0};
+      request.operation = SL_QUEUE_WITHDRAW;
+      request.item_id = saved.id;
+      request.item_revision = saved.revision;
+      CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+      CHECK(sl_set_prompt_theme(sl, SL_PROMPT_THEME_PLAIN) == SL_OK);
+      CHECK(sl_set_status_message(sl, "Withdrawing edit") == SL_OK);
+    } else if (replaced) {
       CHECK(write(bridge->master, "\033e", 2) == 2);
     } else if (rejected) {
       CHECK(!strcmp(sl_buffer(sl), "new draft") && sl_cursor(sl) == 3);
       CHECK(write(bridge->master, "\033ax", 3) == 3);
     } else {
       CHECK(write(bridge->master, "\033a\033y", 4) == 4);
+    }
+    return SL_OK;
+  }
+  if (retry && bridge->calls == 5) {
+    drain[used] = '\0';
+    CHECK(bridge->request.operation == SL_QUEUE_WITHDRAW);
+    if (byte == 'r') {
+      CHECK(strstr(drain, "Withdrawing edit"));
+      CHECK(!strstr(drain, "Approval failed"));
+      result.request_id = bridge->request.request_id;
+      result.status = SL_QUEUE_REJECTED;
+      result.reason = "withdrawal refused";
+      CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      CHECK(write(bridge->signal[1], "u", 1) == 1);
+    } else {
+      CHECK(byte == 'u' && strstr(drain, "Approval failed. Alt+A to review."));
+      CHECK(write(bridge->master, "\004", 1) == 1);
     }
     return SL_OK;
   }
@@ -2554,7 +2582,8 @@ static int recover_saved_edit(int state_before_save,
   CHECK(sl_prompt_queue_info(bridge.sl, 0, &info) == SL_OK &&
         info.held ==
             (outcome == APPROVAL_REPLACED || outcome == APPROVAL_SUPERSEDED ||
-             outcome == APPROVAL_REHELD || outcome == APPROVAL_WITHDRAWN));
+             outcome == APPROVAL_REHELD || outcome == APPROVAL_WITHDRAWN ||
+             outcome == APPROVAL_WITHDRAW_REJECTED));
   if (outcome == APPROVAL_SUPERSEDED) {
     CHECK(sl_queue_backend_entry(bridge.sl, 0, &entry) == SL_OK);
     CHECK(!strcmp(entry.revision, "v4") &&
@@ -3531,6 +3560,7 @@ int main(int argc, char **argv) {
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(1, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REFUSED, SYNC_SNAPSHOT) ||
+         recover_saved_edit(0, APPROVAL_WITHDRAW_REJECTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REJECTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REPLACED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_REFUSED) ||

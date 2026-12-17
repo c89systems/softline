@@ -122,7 +122,9 @@ If the bridge refuses or the backend rejects the automatic approval, the queue
 panel reports that the edit was saved. Alt+A reviews the oldest held prompt
 while preserving any newer draft and its cursor.
 The notice follows the saved text through metadata updates and clears when
-that text is replaced or the hold is lifted.
+that text is replaced or the hold is lifted. Withdrawing that revision hides
+the notice along with the row. If withdrawal fails or its outcome becomes
+unknown, the notice returns with the held row.
 Late results never overwrite a newer draft. Rejected text can be recovered into
 an empty editor with Alt-E or `sl_queue_backend_recover()`, without resubmitting.
 If rejected text fills the last mutation slot, the unfocused queue shows
