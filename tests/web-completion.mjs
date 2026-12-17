@@ -718,6 +718,15 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       const row = ui.document.activeElement.closest('.answer-choice').getBoundingClientRect();
       if (restored.height + 40 < panel.clientHeight)
         assert(row.top >= panel.rect.top && row.top + 24 <= panel.rect.bottom, 'restored rejection hid the answer');
+      panel.fire('keydown', { key: 'ArrowDown', target: ui.document.activeElement });
+      assert(!notice.textContent, 'request rejection remained beside the previous choice');
+      visible();
+      const other = ui.get('request-fields').querySelector('textarea');
+      other.focus();
+      ui.event({ type: 'form_error', id, text: 'Change the answer' });
+      other.value = 'Updated answer';
+      other.fire('input');
+      assert(!notice.textContent, 'edited write-in retained the rejection');
     });
   }
   await check('requests queue without stealing focus and Enter sends an answer', ui => {

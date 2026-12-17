@@ -360,8 +360,12 @@ export class FormPanel {
       element.append(row);
       return radio;
     });
+    const changed = () => {
+      this.error.textContent = '';
+      this.fieldError(field, '');
+    };
     const select = (i, focus = true) => {
-      if (index !== i) this.fieldError(field, '');
+      if (index !== i) changed();
       index = i;
       buttons.forEach((radio, at) => { radio.checked = at === i; });
       text.tabIndex = i === other ? 0 : -1;
@@ -370,7 +374,7 @@ export class FormPanel {
       if (focus) this.focusRequest(this.active);
     };
     text.addEventListener('focus', () => { if (index !== other) select(other, false); });
-    text.addEventListener('input', () => this.fieldError(field, ''));
+    text.addEventListener('input', changed);
     field.move = step => select((index + step + buttons.length) % buttons.length);
     field.read = () => index === other ? text.value : labels[index];
     field.capture = () => ({ index, text: text.value });
