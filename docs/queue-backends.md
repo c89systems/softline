@@ -55,13 +55,18 @@ Pending notices for edit holds and withdrawals use the configured delay
 even when the queue is visible. Alt-E keeps the current row in place until
 the owned hold opens, then draws the edit immediately. Discarding an edit
 hides that revision from the preview while the owner processes the withdrawal.
-Rejection or an unknown outcome restores the preview. If the owner later
-confirms withdrawal, Softline hides the original revision until removal.
-Another withdrawal of that revision returns `SL_ERROR_NOT_READY` without
-calling the bridge, even when the first request fills the last slot or the
-subscription has yet to show the revision. This also applies after acceptance
-while removal is pending. A rejected withdrawal can be retried. Submitting
-an empty edit requests withdrawal without retaining an empty recovery draft.
+Rejection or an unknown outcome restores the preview. Retry a rejection or
+resolve an unknown outcome using its original request ID. Submitting an
+empty edit requests withdrawal without retaining an empty recovery draft.
+
+A duplicate withdrawal returns `SL_ERROR_NOT_READY` without calling the
+bridge while the request is outstanding, even if the row leaves the view
+or the first request fills the last slot. After acceptance, the row itself
+suppresses the withdrawn revision. Eviction drops that local record. If a
+stale revision reappears, the bridge can receive another request with a
+new request ID. The owner must check item ID and revision atomically and
+reject stale requests before applying any effects.
+
 An automatic approval waiting for capacity also skips that withdrawn
 revision, even if the withdrawal acknowledgement arrives before removal.
 If the owner withdraws a saved revision before the subscription delivers

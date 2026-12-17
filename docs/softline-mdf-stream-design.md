@@ -248,6 +248,16 @@ from released v0.23.0. See the
 [README](../README.md#build-and-test) for the current SONAME and consumer
 requirements.
 
+### Review exception: withdrawals after queue eviction
+
+The production executive chose to keep withdrawal suppression local to the
+pending request and the [bounded queue view](queue-backends.md#requests-and-observations).
+Once both are gone, the same revision can return under a new request ID.
+The owner checks the item ID and revision before removal. This keeps local
+memory bounded without blocking new withdrawals on rows outside the view.
+Revisit this boundary if the subscription gains a final removal signal
+for evicted items.
+
 ### Review exception: active-prompt right-edge continuation
 
 The production executive accepted this tradeoff on 2026-09-29 for generic

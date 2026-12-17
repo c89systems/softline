@@ -508,9 +508,15 @@ static int owner_cases(peer_t *p, unsigned short port) {
   CHECK(!call(p, &r) && p->status == SL_QUEUE_ACCEPTED &&
         !p->entries[0].edit_held);
   r.operation = SL_QUEUE_WITHDRAW;
-  r.item_revision = p->entries[0].revision;
+  copy(revision, sizeof(revision), p->entries[0].revision);
+  r.item_revision = revision;
   r.edit_token = NULL;
   CHECK(!call(p, &r) && p->status == SL_QUEUE_ACCEPTED && p->count == 1 &&
+        !strcmp(p->entries[0].id, second));
+  /* A frontend can see a stale row again after eviction. Even with a new
+   * request ID the owner must reject its withdrawal and preserve the next row.
+   */
+  CHECK(!call(p, &r) && p->status == SL_QUEUE_REJECTED && p->count == 1 &&
         !strcmp(p->entries[0].id, second));
   /* Programmatic approval offers use the same owner FIFO as native input. */
   memset(&r, 0, sizeof(r));

@@ -393,6 +393,62 @@ static int failures(void) {
   return 0;
 }
 
+enum withdrawal_ack { BEFORE_EVICTION, WHILE_EVICTED, AFTER_RETURN };
+
+static int withdrawal_window(enum withdrawal_ack when) {
+  struct bridge b = {0};
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_request_t withdrawal = {0};
+  sl_queue_result_t ack = {0};
+  int fds[2];
+  CHECK(!pipe(fds) && create(&b, fds[0], fds[1], 1));
+  entry.id = "a";
+  entry.revision = "v1";
+  entry.text = "first";
+  CHECK(snapshot(b.sl, "q1", &entry, 1) == SL_OK);
+  withdrawal.operation = SL_QUEUE_WITHDRAW;
+  withdrawal.item_id = ack.item_id = entry.id;
+  withdrawal.item_revision = ack.item_revision = entry.revision;
+  CHECK(sl_queue_backend_request(b.sl, &withdrawal, &ack.request_id) == SL_OK);
+  if (when == BEFORE_EVICTION)
+    CHECK(sl_queue_backend_result(b.sl, &ack) == SL_OK);
+  change.kind = SL_QUEUE_REMOVE;
+  change.previous_revision = "q1";
+  change.revision = "q2";
+  change.item_id = entry.id;
+  change.total_count = 1;
+  CHECK(sl_queue_backend_update(b.sl, &change) == SL_OK);
+  if (when != BEFORE_EVICTION)
+    CHECK(sl_queue_backend_request(b.sl, &withdrawal, NULL) ==
+          SL_ERROR_NOT_READY);
+  if (when == WHILE_EVICTED)
+    CHECK(sl_queue_backend_result(b.sl, &ack) == SL_OK);
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q2";
+  change.revision = "q3";
+  change.item_id = NULL;
+  change.entries = &entry;
+  change.count = 1;
+  CHECK(sl_queue_backend_update(b.sl, &change) == SL_OK);
+  if (when == AFTER_RETURN) {
+    CHECK(sl_queue_backend_request(b.sl, &withdrawal, NULL) ==
+          SL_ERROR_NOT_READY);
+    CHECK(sl_queue_backend_result(b.sl, &ack) == SL_OK);
+    CHECK(sl_queue_backend_request(b.sl, &withdrawal, NULL) ==
+              SL_ERROR_NOT_READY &&
+          b.calls == 1);
+  } else {
+    /* No pending request or continuous row. The owner checks this retry. */
+    CHECK(sl_queue_backend_request(b.sl, &withdrawal, NULL) == SL_OK &&
+          b.calls == 2 && !strcmp(b.id, "a") && !strcmp(b.revision, "v1"));
+  }
+  sl_destroy(b.sl);
+  close(fds[0]);
+  close(fds[1]);
+  return 0;
+}
+
 static int fifo(void) {
   struct bridge bridge;
   sl_queue_entry_t entries[2];
@@ -3879,13 +3935,14 @@ int main(int argc, char **argv) {
     return failures || delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
   }
-  return api() || failures() || fifo() || native(0) || keyboard_targets() ||
-         native_edit(DISCARD_HOLD_REFUSED) || native_edit(DISCARD_ACK_FIRST) ||
-         native_edit(DISCARD_REJECTED) || native_edit(DISCARD_REPLACED) ||
-         native_edit(EDIT_SAVE) || native_edit(EDIT_STEER) ||
-         native_edit(EDIT_BOUND) || native_edit(EDIT_SUPERSEDED) ||
-         delayed_edit(0) || delayed_edit(1) || delayed_edit(2) ||
-         delayed_edit(3) || delayed_edit(4) ||
+  return api() || failures() || fifo() || withdrawal_window(BEFORE_EVICTION) ||
+         withdrawal_window(WHILE_EVICTED) || withdrawal_window(AFTER_RETURN) ||
+         native(0) || keyboard_targets() || native_edit(DISCARD_HOLD_REFUSED) ||
+         native_edit(DISCARD_ACK_FIRST) || native_edit(DISCARD_REJECTED) ||
+         native_edit(DISCARD_REPLACED) || native_edit(EDIT_SAVE) ||
+         native_edit(EDIT_STEER) || native_edit(EDIT_BOUND) ||
+         native_edit(EDIT_SUPERSEDED) || delayed_edit(0) || delayed_edit(1) ||
+         delayed_edit(2) || delayed_edit(3) || delayed_edit(4) ||
          delayed_edit_case(3, SYNC_REFUSED) ||
          delayed_edit_case(4, SYNC_REJECTED) ||
          delayed_edit_case(3, SYNC_RECONNECT) ||

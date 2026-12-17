@@ -873,9 +873,11 @@ Response statuses are `softline.QUEUE_ACCEPTED`, `softline.QUEUE_REJECTED` and
 Enter/queue keys hand off offers and keep the native editor/watch loop active.
 Alt-E opens a queued edit only after its hold is acknowledged. Enter requeues
 under that same identity; empty submission/Alt-N requests withdrawal.
-While removal is pending, a duplicate withdrawal of the same revision
-returns `nil, softline.ERROR_NOT_READY` without calling the bridge. A rejected
-withdrawal can be retried, including after submitting an empty edit. Approval
+A duplicate withdrawal returns `nil, softline.ERROR_NOT_READY` while the
+request is outstanding or the row still records that withdrawn revision.
+Eviction drops the row's record. If the row returns, the backend must check
+the item ID and revision again before removing it. A rejected withdrawal can
+be retried, including after submitting an empty edit. Approval
 markers change only with backend observations. Backend entries cannot be taken
 as local model input. Legacy synchronous mutation methods report unsupported in
 backend mode; use typed requests for clear, auto-approval, policy and intent.
