@@ -215,7 +215,9 @@ even when the same item returns to the front in the same callback.
 Changes behind it leave the review intact. Fresh typing resumes at the
 draft cursor.
 The same rule applies when another deferred Alt-A cycles away from that
-review. Softline discards both deferred keys and bytes already waiting in
+review. The shortcut keeps its original form destination through replay.
+If the form closed or a new form arrived where there was none, a fresh
+Alt-A is required. Softline discards both deferred keys and bytes already waiting in
 the terminal. An unfinished paste is discarded through its closing delimiter.
 A new keystroke is required to edit the draft or review another item.
 A host focus request waits for deferred input and any unfinished paste, even
@@ -223,9 +225,10 @@ if the backend acknowledges the operation midway through the paste.
 Producer output continues directly to the terminal. Cancelling clears
 the deferred edit intent and releases a hold acknowledged after cancellation;
 it cannot reopen the cancelled editor. If synchronization fails before the
-hold arrives, Softline retains the acquisition for cleanup. An untagged
-removal from a partial window can be an eviction, so it does not settle
-an unseen acquisition. Softline still requests one fresh snapshot. A matching
+hold arrives, Softline retains the acquisition for cleanup. Removing an
+item from a partial window can hide an owned hold without releasing it,
+even if the editor already saw the hold before the acknowledgement.
+Softline still requests one fresh snapshot. A matching
 subscription update or reconnect snapshot releases the exact owned hold
 with `ABORT_EDIT`. A fresh snapshot without the hold ends cleanup. If the
 subscription shows the owned hold and then replaces it before acknowledgement,

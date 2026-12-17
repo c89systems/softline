@@ -349,6 +349,7 @@ typedef struct {
   unsigned long epoch;
   unsigned int focus_epoch;
   sl_prompt_id_t inline_id;
+  unsigned long next_form;
 } sl_review_target_t;
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
                         int binding_done, sl_review_target_t review);

@@ -5179,7 +5179,9 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     height = sl_terminal_height(impl);
     width = sl_terminal_columns(impl);
   }
-  if (render->width != sl_wrap_width(impl, width))
+  /* Even at a fixed wrap width, dialog padding reaches the physical edge. */
+  if (render->width != sl_wrap_width(impl, width) ||
+      (dialog && render->columns != width))
     return 1;
   /* Stream creation must page the frame before its surface exists. */
   if (impl->output_stream_active ||
@@ -5482,6 +5484,10 @@ retry:
   /* The configured wrap width can stay fixed while the terminal reflows
    * the full-width cells of a relative dialog. Track the painted margin. */
   columns = render.columns;
+  if (render.dialog && columns != sl_terminal_columns(impl)) {
+    sl_render_free(&render);
+    goto retry;
+  }
   width = render.width;
   resizing_width = impl->rendered_rows > 0 && impl->rendered_width != columns;
   if (impl->rendered_rows > 0 &&
@@ -8680,8 +8686,7 @@ static void sl_discard_review_input(sl_impl_t *impl) {
 }
 
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
-                               int replayed, sl_review_target_t review,
-                               unsigned long next_form) {
+                               int replayed, sl_review_target_t review) {
   sl_impl_t *impl = sl_impl(self);
   int result = SL_OK;
   if (*key == SL_KEY_NONE ||
@@ -8706,7 +8711,8 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
       return SL_OK;
     if (replayed)
       sl_discard_review_input(impl);
-    if (!sl_form_cycle(self, queue_index >= 0 ? 0 : next_form))
+    if ((replayed && !review.next_form && impl->forms) ||
+        !sl_form_cycle(self, queue_index >= 0 ? 0 : review.next_form))
       impl->draining_dialog = 1;
     else {
       impl->prompt_queue.approval_focused = 0;
@@ -8883,7 +8889,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_review_target_t review = {0};
     sl_prompt_id_t modal_target = 0;
-    unsigned long next_form;
     sl_prompt_id_t review_owner;
     int was_in_form, in_transcript;
     sl_completion_match_t completion;
@@ -8923,7 +8928,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     review.focus_epoch = impl->prompt_queue.rendered_focus_epoch;
     review_owner = sl_review_input_owner(impl, in_transcript);
     was_in_form = !in_transcript && impl->form;
-    next_form = sl_form_cycle_id(self);
     if (!impl->draining_dialog &&
         (!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
@@ -8959,6 +8963,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           review.inline_id = offered ? offered : sl_next_review_approval(impl);
       }
       cycle_target = review.inline_id ? review.inline_id : modal_target;
+      /* Keep the destination with the key across watch dispatch and replay. */
+      review.next_form = sl_form_cycle_id(self);
       key = sl_read_key(self, &idle_read);
       if (key == SL_KEY_ALT_E && offered)
         review.id = offered;
@@ -8969,7 +8975,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         if (cycle_target) {
           if (sl_review_target_changed(impl, cycle_target, before))
             impl->draining_dialog = 1;
-        } else if ((!next_form && impl->forms) || (next_form && !impl->forms) ||
+        } else if (!!review.next_form != !!impl->forms ||
                    (was_in_form && sl_next_review_approval(impl)))
           impl->draining_dialog = 1;
       }
@@ -9061,7 +9067,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       replaying_review_paste = 0;
     if ((!impl->acquiring_approval_edit || impl->form) &&
         sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
-                            review, next_form) != SL_OK) {
+                            review) != SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
       failed = 1;
       break;

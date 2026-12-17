@@ -1311,6 +1311,10 @@ static int dialog_resize_case(const char *example, const char *command,
   for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
     REQUIRE(coordinated_resize(&c, sizes[i][0], sizes[i][1], 1) == 0);
     REQUIRE(wait_dialog_width(&c, sizes[i][0]) == 0);
+    /* VTE can process the shortcut row before the remaining PTY writes.
+     * Wait for the answer and restored caret before comparing the frame. */
+    REQUIRE(wait_visible(&c, marker) == 0);
+    REQUIRE(wait_column(&c, caret) == 0);
     s = visible_frame(&c, frames->observed[0]);
     REQUIRE(strstr(s.text, marker));
     REQUIRE(strstr(s.text, "Hyperlink demo"));

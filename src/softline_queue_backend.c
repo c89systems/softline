@@ -592,6 +592,20 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   return SL_OK;
 }
 
+/* Until BEGIN_EDIT is acknowledged, only the observed hold identifies
+ * the acquisition. Afterwards the owner's result is authoritative. */
+static int matches_acquisition(const backend_pending_t *pending,
+                               const backend_entry_t *entry) {
+  int accepted = !pending->pending && pending->status == SL_QUEUE_ACCEPTED;
+  const char *revision =
+      accepted ? pending->result_revision : pending->observed_revision;
+  const char *edit_token =
+      accepted ? pending->result_token : pending->observed_token;
+  return entry && entry->value.edit_token &&
+         !strcmp(entry->value.revision, revision) &&
+         !strcmp(entry->value.edit_token, edit_token);
+}
+
 /* Prepare a complete replacement before changing the current editor/cache. */
 static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
                          char *revision, const sl_queue_change_t *change) {
@@ -707,6 +721,17 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     int acquisition = pending->value.operation == SL_QUEUE_BEGIN_EDIT;
     int same_item = changed_item && (acquisition || pending->want_approve) &&
                     !strcmp(changed_item, pending->value.item_id);
+    if (acquisition && same_item && change->kind == SL_QUEUE_REMOVE &&
+        count < change->total_count) {
+      /* Eviction hides a hold without releasing it. Forget only the
+       * evicted observation, preserving proof of a prior replacement. */
+      if (matches_acquisition(pending, find(backend, changed_item))) {
+        pending->seen = 0;
+        pending->observed_revision[0] = 0;
+        pending->observed_token[0] = 0;
+      }
+      continue;
+    }
     /* A save or acquisition can cause a queue-wide change before its
      * item delta arrives. Only the item can confirm the edit hold. */
     if (pending->value.request_id == change->request_id &&
@@ -721,16 +746,10 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
       continue;
     /* Untagged subscription updates can expose and then supersede the
      * acquired revision before the next pump. Record it while visible. */
-    if (acquisition && same_item) {
-      /* An untagged REMOVE from a partial window may just evict the row.
-       * Only a complete view proves absence. Otherwise the normal one-shot
-       * query must reconcile an unseen hold before we drop its cleanup. */
-      if (change->kind == SL_QUEUE_REMOVE) {
-        if (count == change->total_count)
-          pending->seen = 1;
-      } else if (!strcmp(change->entries[0].revision, pending->result_revision))
-        pending->seen = 1;
-    }
+    if (acquisition && same_item &&
+        (change->kind == SL_QUEUE_REMOVE ||
+         !strcmp(change->entries[0].revision, pending->result_revision)))
+      pending->seen = 1;
     if (change->kind == SL_QUEUE_SNAPSHOT &&
         (acquisition || pending->sync_requested ||
          pending->await_reconnect_snapshot))
@@ -1522,9 +1541,7 @@ pump:
         pending->value.operation != SL_QUEUE_BEGIN_EDIT)
       continue;
     entry = find(backend, pending->result_id);
-    if (!entry || strcmp(entry->value.revision, pending->result_revision) ||
-        !entry->value.edit_token ||
-        strcmp(entry->value.edit_token, pending->result_token)) {
+    if (!matches_acquisition(pending, entry)) {
       if (pending->seen) {
         (void)error(self, SL_ERROR_CONFLICT,
                     "backend item changed before editing could open");

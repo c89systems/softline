@@ -53,7 +53,9 @@ enum sync_outcome {
   SYNC_EARLY_SNAPSHOT,
   SYNC_EARLY_DELTA,
   SYNC_HOLD_BEFORE_ACK,
-  SYNC_EVICTED
+  SYNC_EVICTED,
+  SYNC_EVICT_BEFORE_ACK,
+  SYNC_EVICT_AFTER_ACK
 };
 
 enum edit_case {
@@ -1499,6 +1501,8 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
   struct bridge *bridge = &review->bridge;
   int split_paste = strstr(review->keys, "\033[200~") != NULL;
   int cycle = !strncmp(review->keys, "\033a\033a", 4);
+  int replaced = cycle && review->keys[4] == 'z';
+  int late = cycle && !replaced && review->keys[4] != 'x';
   int focus_form = cycle || split_paste || !strcmp(review->keys, "\033a");
   int paired = strlen(review->keys) == 4;
   const char *answer = review->keys + (paired ? 2 : 0);
@@ -1522,7 +1526,13 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
     if (cycle) {
       /* Announce a passive question either between the two Alt-A keys or
        * after both have been queued. The third key must reach neither draft. */
-      if (review->focus_deferred == (review->keys[4] == 'x' ? 0 : 1))
+      if (replaced && review->focus_deferred) {
+        /* Withdraw the second Alt-A's destination and reuse its public ID
+         * before replay. Neither the shortcut nor z belongs to the new form. */
+        sl_form_close(review->form);
+        review->form = NULL;
+      }
+      if (replaced || review->focus_deferred == late)
         CHECK(sl_form_open(sl, &question, review_response, NULL, review,
                            &review->form) == SL_OK);
       if (!review->focus_deferred++)
@@ -1580,6 +1590,14 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
       CHECK(write(bridge->master, answer, 2) == 2);
     break;
   case 6:
+    if ((replaced || late) && review->focus_deferred == 2) {
+      /* A form that arrived after both shortcuts also needs a fresh Alt-A. */
+      CHECK(!review->responses && bridge->calls == 1);
+      ++review->focus_deferred;
+      CHECK(write(bridge->master, "\033a\r", 3) == 3);
+      --bridge->stage;
+      break;
+    }
     if (paired && !focus_form && review->focus_deferred == 1) {
       /* Even a fresh answer cannot act until a new Alt-A explicitly
        * focuses the replacement that arrived while the opener waited. */
@@ -2295,6 +2313,7 @@ static int review_revision(void) {
   CHECK(!failures);
   CHECK(!deferred_review_keys("\033a\033a\r", 0));
   CHECK(!deferred_review_keys("\033a\033ax", 0));
+  CHECK(!deferred_review_keys("\033a\033az", 0));
   CHECK(!deferred_review_keys("\033a\033a\033[200~", 0));
   CHECK(!deferred_review_keys("\033y\025\033ax\r", REVIEW_CLEAR));
   CHECK(!deferred_review_keys("\033n", REVIEW_RACE));
@@ -2915,7 +2934,11 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
   memset(&entry, 0, sizeof(entry));
   entry.id = "delayed";
   entry.text = "original";
-  entry.revision = item_revision;
+  /* Re-entering the window does not advance the owned hold's revision. */
+  entry.revision = hold && (d->cleanup_sync == SYNC_EVICT_BEFORE_ACK ||
+                            d->cleanup_sync == SYNC_EVICT_AFTER_ACK)
+                       ? "v2"
+                       : item_revision;
   entry.held = 1;
   entry.edit_held = hold;
   entry.edit_token = hold ? "owned" : NULL;
@@ -2939,6 +2962,19 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
   result.edit_token = entry.edit_token;
   CHECK(sl_queue_backend_result(d->bridge.sl, &result) == SL_OK);
   return 0;
+}
+
+static int evict_delayed_hold(struct delayed *d) {
+  sl_queue_change_t eviction = {0};
+  char previous[32], revision[32];
+  snprintf(previous, sizeof(previous), "q%d", d->version);
+  snprintf(revision, sizeof(revision), "q%d", ++d->version);
+  eviction.kind = SL_QUEUE_REMOVE;
+  eviction.item_id = "delayed";
+  eviction.previous_revision = previous;
+  eviction.revision = revision;
+  eviction.total_count = 1; /* Out of view, still at the owner. */
+  return sl_queue_backend_update(d->bridge.sl, &eviction);
 }
 
 static int replace_delayed_hold(sl_t *sl) {
@@ -3275,6 +3311,10 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
         CHECK(!delayed_result(d, 0, 1));
         CHECK(!replace_delayed_hold(d->bridge.sl));
       }
+      if (cleanup_sync == SYNC_EVICT_BEFORE_ACK) {
+        CHECK(!delayed_result(d, 0, 1));
+        CHECK(evict_delayed_hold(d) == SL_OK);
+      }
       acquired.request_id = d->original;
       acquired.item_id = "delayed";
       acquired.item_revision =
@@ -3282,18 +3322,14 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
                                                                         : "v2";
       acquired.edit_token = "owned";
       CHECK(sl_queue_backend_result(d->bridge.sl, &acquired) == SL_OK);
-      if (cleanup_sync == SYNC_EVICTED) {
-        sl_queue_change_t eviction = {0};
-        eviction.kind = SL_QUEUE_REMOVE;
-        eviction.item_id = "delayed";
-        eviction.previous_revision = "q1";
-        eviction.revision = "q2";
-        eviction.total_count = 1; /* Out of view, still at the owner. */
-        CHECK(sl_queue_backend_update(d->bridge.sl, &eviction) == SL_OK);
-        ++d->version;
-      }
+      if (cleanup_sync == SYNC_EVICT_AFTER_ACK)
+        CHECK(!delayed_result(d, 0, 1));
+      if (cleanup_sync == SYNC_EVICTED || cleanup_sync == SYNC_EVICT_AFTER_ACK)
+        CHECK(evict_delayed_hold(d) == SL_OK);
       d->bridge.reject_sync = cleanup_sync == SYNC_REFUSED ||
                               cleanup_sync == SYNC_EVICTED ||
+                              cleanup_sync == SYNC_EVICT_BEFORE_ACK ||
+                              cleanup_sync == SYNC_EVICT_AFTER_ACK ||
                               cleanup_sync == SYNC_EARLY_DELTA ||
                               cleanup_sync == SYNC_HOLD_BEFORE_ACK;
       d->phase = cleanup_sync == SYNC_HOLD_BEFORE_ACK ? 4 : 11;
@@ -3970,6 +4006,8 @@ int main(int argc, char **argv) {
          delayed_edit_case(3, SYNC_EARLY_DELTA) ||
          delayed_edit_case(3, SYNC_HOLD_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_EVICTED) ||
+         delayed_edit_case(3, SYNC_EVICT_BEFORE_ACK) ||
+         delayed_edit_case(3, SYNC_EVICT_AFTER_ACK) ||
          recover_saved_edit(0, APPROVAL_AFTER_METADATA, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_AFTER_REPLACEMENT, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||

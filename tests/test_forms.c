@@ -1409,6 +1409,56 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
   return 0;
 }
 
+static int shrink_during_layout(void *context, const char *markdown, int width,
+                                sl_form_question_sink_t sink, void *target) {
+  struct focus_host *host = context;
+  struct winsize size = {18, 80, 0, 0};
+  CHECK(width == 36);
+  CHECK(!ioctl(host->master, TIOCSWINSZ, &size));
+  CHECK(write(host->master, "\025trunk\r\004", 8) == 8);
+  return sink(target, markdown, strlen(markdown));
+}
+
+static int fixed_width_dialog_resize(int pinned) {
+  struct focus_host host = {0};
+  struct winsize size = {18, 100, 0, 0};
+  sl_config_t config;
+  sl_t *editor;
+  int slave;
+  char output[8192], spaces[82];
+  size_t used = 0;
+  ssize_t n;
+  CHECK(!openpty(&host.master, &slave, NULL, NULL, &size));
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  config.live_scroll_region = pinned;
+  config.screen_width = 40;
+  host.responses = 2; /* focus_response expects the branch question next. */
+  editor = sl_create_with_config(&config);
+  CHECK(editor);
+  CHECK(sl_form_open(editor, &question, focus_response, shrink_during_layout,
+                     &host, &host.question) == SL_OK);
+  CHECK(sl_form_focus(host.question) == SL_OK);
+  CHECK(!sl_readline(editor, "> "));
+  CHECK(sl_last_readline_status(editor) == SL_READLINE_EOF);
+  CHECK(host.responses == 3);
+  sl_form_close(host.question);
+  sl_destroy(editor);
+  close(slave);
+  while ((n = read(host.master, output + used, sizeof(output) - used - 1)) > 0)
+    used += (size_t)n;
+  close(host.master);
+  output[used] = 0;
+  /* The blank separator fills the physical row. A stale 100-cell row
+   * wraps before the next row even if a later paint repairs the screen. */
+  memset(spaces, ' ', sizeof(spaces));
+  spaces[81] = 0;
+  CHECK(!strstr(output, spaces));
+  spaces[80] = 0;
+  CHECK(strstr(output, spaces) && strstr(output, "Which branch"));
+  return 0;
+}
+
 static int host_form_focus(int live_output) {
   int master, slave, commands[2], failed, status;
   struct form_screen screen;
@@ -1447,6 +1497,8 @@ static int host_form_focus(int live_output) {
 
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
+  failures += fixed_width_dialog_resize(1);
+  failures += fixed_width_dialog_resize(0);
   failures += form_input_boundary(WITHDRAW_NEXT_FORM);
   failures += form_input_boundary(APPEND_WHILE_CYCLING);
   failures += form_input_boundary(SUSPEND_PASTE);
