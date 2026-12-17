@@ -875,6 +875,8 @@ static int submit_alt_enter(sl_t *sl, sl_key_t key, void *context,
 enum keyboard_target {
   FOCUSED_PENDING,
   FOCUSED_REJECTED,
+  RECOVER_FULL,
+  UNFOCUS_RECOVER_FULL,
   EDIT_VISIBLE,
   PROMOTE_VISIBLE,
   EDIT_WITHDRAWN_ONLY,
@@ -884,11 +886,21 @@ enum keyboard_target {
 struct target_input {
   struct bridge bridge;
   const char *keys;
+  int recover;
 };
 
 static void target_idle(sl_t *sl, void *context) {
   struct target_input *input = context;
-  if (input->bridge.stage++ == 0) {
+  int stage = input->bridge.stage++;
+  if (stage == 1 && input->recover) {
+    sl_queue_backend_info_t info;
+    if (strcmp(sl_buffer(sl), "Different draft") || input->bridge.calls != 1 ||
+        sl_queue_backend_info(sl, &info) != SL_OK || info.pending_count)
+      input->bridge.failed = 1;
+    /* Clear the recovered draft, then acquire the original approval. */
+    input->keys = "\025\033a\033e";
+  }
+  if (!stage || (stage == 1 && input->recover)) {
     size_t len = strlen(input->keys);
     if (write(input->bridge.master, input->keys, len) == (ssize_t)len)
       return;
@@ -904,7 +916,7 @@ static int keyboard_target(enum keyboard_target scenario) {
   sl_queue_entry_t entries[2] = {0};
   sl_queue_request_t request = {0};
   sl_queue_result_t result = {0};
-  int focused = scenario == FOCUSED_PENDING || scenario == FOCUSED_REJECTED;
+  int held = scenario <= UNFOCUS_RECOVER_FULL;
   int promote =
       scenario == PROMOTE_VISIBLE || scenario == PROMOTE_WITHDRAWN_ONLY;
   int empty =
@@ -912,18 +924,19 @@ static int keyboard_target(enum keyboard_target scenario) {
   int slave, ok;
   sl_t *sl;
   CHECK(!openpty(&bridge->master, &slave, NULL, NULL, &size));
-  sl = create(bridge, slave, slave, 4);
+  input.recover = scenario == RECOVER_FULL || scenario == UNFOCUS_RECOVER_FULL;
+  sl = create(bridge, slave, slave, input.recover ? 1 : 4);
   CHECK(sl && sl_set_prompt_queue_profile(
                   sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
   entries[0].id = "visible";
   entries[0].revision = "v1";
   entries[0].text = "Review this";
-  entries[0].held = focused;
+  entries[0].held = held;
   entries[1].id = "newer";
   entries[1].revision = "v2";
   entries[1].text = "Unrelated";
   CHECK(snapshot(sl, "q1", entries + empty, empty ? 1 : 2) == SL_OK);
-  if (focused) {
+  if (held) {
     request.operation = SL_QUEUE_OFFER;
     request.text = "Different draft";
     result.status = SL_QUEUE_REJECTED;
@@ -936,7 +949,11 @@ static int keyboard_target(enum keyboard_target scenario) {
   CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
   if (scenario != FOCUSED_PENDING)
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-  input.keys = focused ? "\033a\033e" : promote ? "\033\r" : "\033e";
+  input.keys = scenario == RECOVER_FULL           ? "\033e"
+               : scenario == UNFOCUS_RECOVER_FULL ? "\033a\033a\033e"
+               : held                             ? "\033a\033e"
+               : promote                          ? "\033\r"
+                                                  : "\033e";
   CHECK(sl_set_idle_callback(sl, target_idle, &input) == SL_OK);
   CHECK(!sl_readline(sl, "> ") && !bridge->failed &&
         sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);

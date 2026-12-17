@@ -631,6 +631,8 @@ static sl_prompt_id_t sl_modal_review_id(const sl_prompt_queue_t *queue) {
 /* Offer inline approvals at an empty editing boundary. Explicit review can
  * keep a held item focused while the operator's draft is present. */
 static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
+  if (impl && sl_backend_required_recovery(impl))
+    return -1;
   if (impl && impl->len &&
       (!id || id != sl_modal_review_id(&impl->prompt_queue)))
     return -1;
@@ -4317,8 +4319,9 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
     held += queue->items[i].info.held && !sl_backend_withdrawing(impl, i);
   (void)snprintf(summary, sizeof(summary), "%d %s", held,
                  held == 1 ? "approval" : "awaiting approval");
-  approval =
-      queue->approval_id ? sl_prompt_held_index(impl, queue->approval_id) : -1;
+  approval = queue->approval_id && !sl_backend_required_recovery(impl)
+                 ? sl_prompt_held_index(impl, queue->approval_id)
+                 : -1;
   focused = queue->approval_focused &&
             sl_prompt_approval_index(impl, queue->approval_id) >= 0;
   if (queue->editing.info.id) {
@@ -8693,7 +8696,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int completion_committed = 0;
     int idle_read = 0;
     int review_key;
-    sl_review_target_t review;
+    sl_review_target_t review = {0};
     sl_prompt_id_t modal_target = 0;
     sl_prompt_id_t review_owner;
     int was_in_form, in_transcript;
@@ -8730,10 +8733,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     in_transcript = sl_transcript_visible(self);
     /* While acquiring a hold the old row is still painted, but typeahead
      * belongs to the edit, not to the formerly focused approval. */
-    review.id = 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
     review.focus_epoch = impl->prompt_queue.rendered_focus_epoch;
-    review.over_draft = 0;
     review_owner = sl_review_input_owner(impl, in_transcript);
     was_in_form = !in_transcript && impl->form;
     if (!impl->draining_dialog &&
@@ -8750,8 +8751,15 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         if (impl->prompt_queue.approval_focused)
           review.id = impl->prompt_queue.approval_id;
         if (!impl->len && !impl->history_search_active &&
-            !impl->prompt_queue.editing.info.id)
-          offered = impl->prompt_queue.approval_id;
+            !impl->prompt_queue.editing.info.id) {
+          /* Only replace the built-in approval shortcut. With no held
+           * item the host's normal bindings and edit key still apply. */
+          review.recovery = sl_backend_required_recovery(impl);
+          if (review.recovery && sl_prompt_held_index(impl, 0) < 0)
+            review.recovery = 0;
+          if (!review.recovery)
+            offered = impl->prompt_queue.approval_id;
+        }
       }
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
@@ -9066,6 +9074,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       break;
     default:
+      /* Pin recovery to the rejection seen before the read, even if a
+       * watch frees another slot or a deferred key changes focus. */
+      if (key == SL_KEY_ALT_E && review.recovery) {
+        if (impl->prompt_queue.approval_focused ||
+            sl_queue_backend_recover_impl(self, review.recovery) != SL_OK)
+          sl_prompt_queue_bell(impl);
+        break;
+      }
       /* Alt-Y/N answers require explicit focus. Alt-E edits an offered approval
        * in either focus state; all other keys retain ordinary editing. */
       if ((impl->prompt_queue.approval_id || key == SL_KEY_ALT_E) &&

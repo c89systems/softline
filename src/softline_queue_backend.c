@@ -890,17 +890,26 @@ int sl_queue_backend_recover_impl(sl_t *self, sl_queue_request_id_t id) {
   return SL_ERROR_INVALID;
 }
 
-int sl_backend_recover_newest(sl_t *self) {
-  sl_impl_t *impl = editor(self);
-  sl_backend_t *backend = impl->backend;
+static sl_queue_request_id_t newest_rejected(const sl_backend_t *backend) {
   size_t index = backend->pending_count;
   while (index) {
-    backend_pending_t *pending = backend->pending + --index;
+    const backend_pending_t *pending = backend->pending + --index;
     if (!pending->pending && pending->status == SL_QUEUE_REJECTED &&
         pending->value.text)
-      return sl_queue_backend_recover_impl(self, pending->value.request_id);
+      return pending->value.request_id;
   }
-  return SL_ERROR_NOT_READY;
+  return 0;
+}
+
+/* A rejected draft can occupy the last slot needed to acquire an edit.
+ * Keep recovery reachable without retargeting a focused approval. */
+sl_queue_request_id_t sl_backend_required_recovery(const sl_impl_t *impl) {
+  const sl_backend_t *backend = impl->backend;
+  if (!backend || impl->prompt_queue.approval_focused ||
+      backend->pending_count < backend->pending_limit ||
+      ordinary_slot_available(backend))
+    return 0;
+  return newest_rejected(backend);
 }
 
 int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
@@ -937,12 +946,14 @@ static sl_prompt_id_t newest_visible(const sl_impl_t *impl) {
 int sl_backend_edit_newest(sl_t *self) {
   sl_impl_t *impl = editor(self);
   sl_prompt_id_t id;
+  sl_queue_request_id_t rejected;
   size_t pending_index;
   if (impl->len || impl->prompt_queue.editing.info.id)
     return SL_ERROR_NOT_READY;
   impl->backend->reading_paste = 0;
-  if (sl_backend_recover_newest(self) == SL_OK)
-    return SL_OK;
+  rejected = newest_rejected(impl->backend);
+  if (rejected)
+    return sl_queue_backend_recover_impl(self, rejected);
   if (!(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_BEGIN_EDIT)))
     return sl_backend_unsupported(self);
   for (pending_index = impl->backend->pending_count; pending_index;) {
@@ -1438,11 +1449,15 @@ int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,
   *visible = pending != 0;
   if (!backend->synchronized || pending || rejected || unknown ||
       backend->total > backend->count) {
-    (void)snprintf(
-        text, size,
-        "P %lu pending / %lu rejected (Alt-E recover) / %lu unknown%s",
-        (unsigned long)pending, (unsigned long)rejected, (unsigned long)unknown,
-        backend->synchronized ? "" : " / disconnected or synchronizing");
+    (void)snprintf(text, size, "P %lu pending / %lu rejected%s / %lu unknown%s",
+                   (unsigned long)pending, (unsigned long)rejected,
+                   rejected && (!impl->prompt_queue.approval_id ||
+                                sl_backend_required_recovery(impl))
+                       ? " (Alt-E recover)"
+                       : "",
+                   (unsigned long)unknown,
+                   backend->synchronized ? ""
+                                         : " / disconnected or synchronizing");
     if (backend->total > backend->count) {
       size_t used = strlen(text);
       (void)snprintf(text + used, size > used ? size - used : 0,

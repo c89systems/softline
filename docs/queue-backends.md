@@ -117,6 +117,10 @@ The notice follows the saved text through metadata updates and clears when
 that text is replaced or the hold is lifted.
 Late results never overwrite a newer draft. Rejected text can be recovered into
 an empty editor with Alt-E or `sl_queue_backend_recover()`, without resubmitting.
+If rejected text fills the last mutation slot, the unfocused queue shows
+the approval count and reserves Alt-E for recovery. Recovering the draft
+frees its slot. If an approval has explicit focus, leave it with Escape
+before recovering text.
 If a deferred edit/promotion is accepted but its item has not appeared, native
 dispatch requests one fresh snapshot after acceptance. Absence in that view
 retires the intent and releases deferred input; consumed work is never recreated.

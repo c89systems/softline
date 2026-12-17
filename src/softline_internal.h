@@ -334,6 +334,7 @@ int sl_backend_has_keys(const sl_impl_t *impl);
 int sl_backend_review_pending(const sl_impl_t *impl);
 typedef struct {
   sl_prompt_id_t id;
+  sl_queue_request_id_t recovery;
   unsigned long epoch;
   unsigned int focus_epoch;
   int over_draft;
@@ -349,7 +350,7 @@ int sl_backend_dismiss_review(sl_impl_t *impl);
 void sl_backend_discard_keys(sl_impl_t *impl);
 void sl_backend_cancel_waiting(sl_impl_t *impl);
 int sl_backend_unsupported(sl_t *self);
-int sl_backend_recover_newest(sl_t *self);
+sl_queue_request_id_t sl_backend_required_recovery(const sl_impl_t *impl);
 int64_t sl_queue_display_now(void);
 int sl_prompt_simulation_options_valid(const sl_prompt_simulation_options_t *);
 int sl_quoted_prompt_text_valid(const char *);
