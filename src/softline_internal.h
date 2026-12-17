@@ -232,6 +232,7 @@ typedef struct sl_impl {
   int history_index;
   char *history_edit;
   int bracketed_paste;
+  size_t paste_end_prefix;
   int cursor_hidden;
   int rendered_rows;
   int rendered_dialog;

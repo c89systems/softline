@@ -104,7 +104,8 @@ The built-in editing keys are:
 - Bracketed paste mode is enabled while editing; pasted carriage returns become
   buffer content instead of submitting the prompt. When readline resumes during
   a paste, Softline keeps unread bytes and the closing delimiter even if it
-  must reacquire raw mode. Pending form focus waits until the paste finishes.
+  must reacquire raw mode or the watch interrupted the delimiter itself.
+  Pending form focus waits until the paste finishes.
 - Input is limited by `line_max_len`.
 - The editable input viewport occupies at most half the terminal rows (at least
   one row), independently of the complete draft length. Queue/status rows are

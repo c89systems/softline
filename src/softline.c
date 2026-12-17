@@ -7566,6 +7566,7 @@ static int sl_read_key(sl_t *self, int *idle_read) {
 static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
                                int *idle_read) {
   static const char paste_end[] = "\033[201~";
+  sl_impl_t *impl = sl_impl(self);
   char ch;
   ssize_t n;
   size_t i;
@@ -7573,25 +7574,35 @@ static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
   n = sl_read_key_start(self, &ch, idle_read);
   if (n <= 0)
     return SL_KEY_NONE;
-  if (!ch)
-    return SL_KEY_UNKNOWN;
-  if (ch == '\r')
-    ch = '\n';
-  buf[0] = ch;
-  *len = 1;
-  if (ch != '\033') {
-    if (((unsigned char)ch & 0x80) != 0)
-      (void)sl_read_utf8_input(self, ch, buf, len);
+  i = impl->paste_end_prefix;
+  if (i) {
+    /* A watch suspended the decoder. Only bytes matching paste_end
+     * were consumed, so the prefix length identifies them exactly. */
+    impl->paste_end_prefix = 0;
+    memcpy(buf, paste_end, i);
+    *len = i;
+  } else if (ch != '\033') {
+    if (ch)
+      (void)sl_read_utf8_input(self, ch == '\r' ? '\n' : ch, buf, len);
     return SL_KEY_UNKNOWN;
   }
-  for (i = 1; i < sizeof(paste_end) - 1; i++) {
-    n = sl_read_escape_byte(self, &ch);
-    if (n != 1 || !ch)
+  for (;;) {
+    if (!ch)
       return SL_KEY_UNKNOWN;
     buf[i] = ch;
     *len = i + 1;
     if (ch != paste_end[i])
       return SL_KEY_UNKNOWN;
+    if (++i == sizeof(paste_end) - 1)
+      break;
+    n = sl_read_escape_byte(self, &ch);
+    if (n != 1) {
+      if (!impl->request_suspend)
+        return SL_KEY_UNKNOWN;
+      impl->paste_end_prefix = i;
+      *len = 0;
+      return SL_KEY_NONE;
+    }
   }
   *len = 0;
   return SL_KEY_PASTE_END;
@@ -8667,6 +8678,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
     impl->bracketed_paste = 0;
+    impl->paste_end_prefix = 0;
     impl->acquiring_approval_edit = 0;
   }
   if (source)

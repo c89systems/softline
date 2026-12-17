@@ -729,6 +729,7 @@ enum boundary_kind {
   WITHDRAW_IDLE,
   SUSPEND_PASTE,
   SUSPEND_PASTE_REACQUIRE,
+  SUSPEND_PASTE_DELIMITER,
   WITHDRAW_BETWEEN_READS,
   WITHDRAW_PASTE_BETWEEN_READS
 };
@@ -736,7 +737,7 @@ enum boundary_kind {
 struct input_boundary {
   struct focus_host host;
   enum boundary_kind kind;
-  int signal, phase, failed;
+  int signal, slave, phase, failed;
 };
 
 static int suspend_paste(sl_t *editor, const sl_watch_event_t *event,
@@ -744,15 +745,22 @@ static int suspend_paste(sl_t *editor, const sl_watch_event_t *event,
   struct input_boundary *input = context;
   char ch;
   CHECK(read(event->fd, &ch, 1) == 1);
+  if (ch == '.')
+    return SL_OK;
   CHECK(!strcmp(sl_buffer(editor), "start"));
   CHECK(sl_form_focus(input->host.provider) == SL_OK);
   return sl_suspend(editor);
 }
 
+static int boundary_paste(enum boundary_kind kind) {
+  return kind == SUSPEND_PASTE || kind == SUSPEND_PASTE_REACQUIRE ||
+         kind == SUSPEND_PASTE_DELIMITER;
+}
+
 static int boundary_step(sl_t *editor, struct input_boundary *input) {
   struct focus_host *host = &input->host;
-  int paste =
-      input->kind == SUSPEND_PASTE || input->kind == SUSPEND_PASTE_REACQUIRE;
+  int paste = boundary_paste(input->kind);
+  int split = input->kind == SUSPEND_PASTE_DELIMITER;
   const char *keys;
   switch (input->phase++) {
   case 0:
@@ -760,6 +768,14 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     break;
   case 1:
     if (paste) {
+      if (split) {
+        /* Dispatch one watch event per prefix byte, then suspend while
+         * waiting for the fifth byte of the closing delimiter. */
+        struct pollfd ready = {input->slave, POLLIN, 0};
+        CHECK(write(host->master, "\033[20", 4) == 4);
+        CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+        CHECK(write(input->signal, "....", 4) == 4);
+      }
       CHECK(write(input->signal, "s", 1) == 1);
       return 0;
     }
@@ -777,12 +793,12 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
   case 2:
     if (input->kind == SUSPEND_PASTE_REACQUIRE)
       return 0;
-    /* Let the resumed editor poll once before delivering the suffix. */
-    keys = paste ? "lx\rend\033[201~" : "!\r";
+    /* Supply the suffix after the watch requested suspension. */
+    keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
     break;
   case 3:
     CHECK(paste && !host->responses &&
-          !strcmp(sl_buffer(editor), "startlx\nend"));
+          !strcmp(sl_buffer(editor), split ? "start" : "startlx\nend"));
     keys = "lx!\r";
     break;
   default:
@@ -806,13 +822,15 @@ static int form_input_boundary(enum boundary_kind kind) {
   sl_config_t config;
   sl_watch_id_t watch;
   int reacquire = kind == SUSPEND_PASTE_REACQUIRE;
-  int slave, signal[2], paste = kind == SUSPEND_PASTE || reacquire;
-  const char *expected = paste                   ? "startlx\nend!"
-                         : kind == WITHDRAW_IDLE ? "draft!"
-                                                 : "!";
+  int slave, signal[2], paste = boundary_paste(kind);
+  const char *expected = kind == SUSPEND_PASTE_DELIMITER ? "start!"
+                         : paste                         ? "startlx\nend!"
+                         : kind == WITHDRAW_IDLE         ? "draft!"
+                                                         : "!";
   sl_t *editor;
   char *line;
   CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
+  input.slave = slave;
   CHECK(!pipe(signal));
   input.signal = signal[1];
   input.kind = kind;
@@ -1202,6 +1220,7 @@ int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
   failures += form_input_boundary(SUSPEND_PASTE);
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
+  failures += form_input_boundary(SUSPEND_PASTE_DELIMITER);
   failures += form_input_boundary(WITHDRAW_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_BETWEEN_READS);
   return failures || web_forms() || native_forms(0) || native_forms(1) ||
