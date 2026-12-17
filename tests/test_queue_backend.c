@@ -53,6 +53,8 @@ enum edit_case {
   DISCARD_ACK_FIRST,
   DISCARD_REJECTED,
   DISCARD_REPLACED,
+  DISCARD_RESOLVED,
+  DISCARD_RESOLVED_REPLACED,
   DISCARD_HOLD_REFUSED
 };
 
@@ -601,6 +603,22 @@ static int edit_watch(sl_t *sl, const sl_watch_event_t *event, void *context) {
   return SL_OK;
 }
 
+static int replace_discard(sl_t *sl, struct bridge *bridge) {
+  sl_queue_entry_t replacement = {0};
+  sl_queue_change_t change = {0};
+  replacement.id = bridge->id;
+  replacement.revision = "v3";
+  replacement.text = "replacement";
+  replacement.held = 1;
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q2";
+  change.revision = "q3";
+  change.entries = &replacement;
+  change.count = change.total_count = 1;
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  return SL_OK;
+}
+
 static int edit_step(sl_t *sl, struct bridge *bridge) {
   sl_prompt_queue_entry_info_t draft, info;
   int steer = bridge->edit_case == EDIT_STEER ||
@@ -656,19 +674,17 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
       CHECK(!strstr(frame, "original") && !strstr(frame, "P 1 pending"));
       /* The ordered mirror still owns the original until REMOVE. */
       CHECK(sl_prompt_queue_count(sl) == 1);
+      if (bridge->edit_case == DISCARD_RESOLVED ||
+          bridge->edit_case == DISCARD_RESOLVED_REPLACED) {
+        sl_queue_result_t unknown = {0};
+        unknown.request_id = bridge->request.request_id;
+        unknown.status = SL_QUEUE_UNKNOWN;
+        CHECK(sl_queue_backend_result(sl, &unknown) == SL_OK);
+        bridge->stage = 21;
+        break;
+      }
       if (bridge->edit_case == DISCARD_REPLACED) {
-        sl_queue_entry_t replacement = {0};
-        sl_queue_change_t change = {0};
-        replacement.id = bridge->id;
-        replacement.revision = "v3";
-        replacement.text = "replacement";
-        replacement.held = 1;
-        change.kind = SL_QUEUE_UPSERT;
-        change.previous_revision = "q2";
-        change.revision = "q3";
-        change.entries = &replacement;
-        change.count = change.total_count = 1;
-        CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+        CHECK(replace_discard(sl, bridge) == SL_OK);
       } else {
         sl_queue_result_t result = {0};
         result.request_id = bridge->request.request_id;
@@ -801,8 +817,23 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
     CHECK(write(bridge->master, "\033n\004", 3) == 3);
     bridge->stage = 18;
     break;
+  case 21: {
+    sl_queue_result_t accepted = {0};
+    CHECK(strstr(frame, "original"));
+    if (bridge->edit_case == DISCARD_RESOLVED_REPLACED)
+      CHECK(replace_discard(sl, bridge) == SL_OK);
+    accepted.request_id = bridge->request.request_id;
+    accepted.item_id = bridge->id;
+    accepted.item_revision = "v3";
+    CHECK(sl_queue_backend_result(sl, &accepted) == SL_OK);
+    /* Inspect a fresh frame, not just the incremental removal of the notice. */
+    CHECK(write(bridge->master, "\014", 1) == 1);
+    bridge->stage = 20;
+    break;
+  }
   case 20:
-    if (bridge->edit_case == DISCARD_ACK_FIRST) {
+    if (bridge->edit_case == DISCARD_ACK_FIRST ||
+        bridge->edit_case == DISCARD_RESOLVED) {
       CHECK(!strstr(frame, "original"));
       bridge->stage = 15;
       CHECK(write(bridge->signal[1], "x", 1) == 1);
@@ -904,6 +935,7 @@ enum {
   REVIEW_EDIT_REMOVED,
   REVIEW_EDIT_CHANGED,
   REVIEW_LATE,
+  REVIEW_LATE_CLEAR,
   REVIEW_LIVE_NEXT,
   REVIEW_LIVE_LATE
 };
@@ -1397,6 +1429,7 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
 static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   struct bridge *bridge = &review->bridge;
   int late = review->modal == REVIEW_LATE;
+  int clear = review->modal == REVIEW_LATE_CLEAR;
   if (review->modal == REVIEW_LIVE_NEXT || review->modal == REVIEW_LIVE_LATE) {
     const char *draft = review->modal == REVIEW_LIVE_NEXT ? "draft" : "draftz";
     switch (bridge->stage++) {
@@ -1420,7 +1453,7 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   }
   switch (bridge->stage++) {
   case 0:
-    if (late)
+    if (late || clear)
       CHECK(sl_set_buffer(sl, "draft") == SL_OK);
     else
       CHECK(write(bridge->master, "\033a", 2) == 2);
@@ -1429,8 +1462,8 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     return start_review_mutation(sl, review);
   case 2: {
     sl_queue_result_t result = {0};
-    /* Wait until Alt-A, the inserted character and Enter are all queued. */
-    if (late && review->focus_deferred++ < 2) {
+    /* Wait for all three keys, including any edits preceding Alt-A. */
+    if ((late || clear) && review->focus_deferred++ < 2) {
       --bridge->stage;
       break;
     }
@@ -1442,7 +1475,10 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     break;
   }
   case 3:
-    if (late) {
+    if (clear) {
+      CHECK(!*sl_buffer(sl) && bridge->calls == 1);
+      CHECK(write(bridge->master, "\033y", 2) == 2);
+    } else if (late) {
       CHECK(bridge->calls == 2 && bridge->request.operation == SL_QUEUE_OFFER &&
             !strcmp(bridge->text, "draftz"));
     } else {
@@ -1451,7 +1487,9 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     }
     break;
   case 4:
-    if (!late)
+    if (clear)
+      CHECK(bridge->calls == 1);
+    else if (!late)
       CHECK(bridge->calls == 2 &&
             bridge->request.operation == SL_QUEUE_BEGIN_EDIT &&
             !strcmp(bridge->revision,
@@ -1490,7 +1528,8 @@ static int deferred_review_keys(const char *keys, int modal) {
   entries[0].id = "held";
   entries[0].revision = "v1";
   entries[0].text = "Original";
-  entries[0].held = modal != REVIEW_LATE && modal != REVIEW_LIVE_LATE;
+  entries[0].held = modal != REVIEW_LATE && modal != REVIEW_LATE_CLEAR &&
+                    modal != REVIEW_LIVE_LATE;
   entries[1].id = "other";
   entries[1].revision = "other1";
   entries[1].text = "Other";
@@ -3040,15 +3079,19 @@ int main(int argc, char **argv) {
     failures += deferred_review_keys("\033e", REVIEW_EDIT_REMOVED);
     failures += deferred_review_keys("\033e", REVIEW_EDIT_CHANGED);
     failures += deferred_review_keys("\033az\r", REVIEW_LATE);
+    failures += deferred_review_keys("\033y\025\033a", REVIEW_LATE_CLEAR);
     failures += dialog_transition(1, "\033a\033a\033eZ");
     failures += deferred_review_keys("\033a\033e\r", 1);
     failures += dialog_transition(0, "xyz\r");
     failures += dialog_transition(0, "\033[200~xyz\r\033[201~\r");
     return failures;
   }
-  if (argc == 2 && !strcmp(argv[1], "reconcile"))
-    return delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
+  if (argc == 2 && !strcmp(argv[1], "reconcile")) {
+    int failures = native_edit(DISCARD_RESOLVED);
+    failures += native_edit(DISCARD_RESOLVED_REPLACED);
+    return failures || delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
+  }
   return api() || failures() || fifo() || native() ||
          native_edit(DISCARD_HOLD_REFUSED) || native_edit(DISCARD_ACK_FIRST) ||
          native_edit(DISCARD_REJECTED) || native_edit(DISCARD_REPLACED) ||

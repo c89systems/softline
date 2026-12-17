@@ -334,6 +334,7 @@ int sl_backend_review_pending(const sl_impl_t *impl);
 typedef struct {
   sl_prompt_id_t id;
   unsigned long epoch;
+  int over_draft;
 } sl_review_target_t;
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
                         int binding_done, sl_review_target_t review);

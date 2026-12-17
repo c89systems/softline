@@ -294,6 +294,14 @@ static int ordinary_slot_available(const sl_backend_t *backend) {
   return ordinary < backend->pending_limit;
 }
 
+/* An accepted withdrawal can precede REMOVE. Both the initial handoff
+ * and a later resolution suppress only the requested revision. */
+static void mark_withdrawal(backend_entry_t *entry,
+                            const sl_queue_request_t *request) {
+  if (entry && !strcmp(entry->value.revision, request->item_revision))
+    entry->withdrawal_id = request->request_id;
+}
+
 int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
                                   sl_queue_request_id_t *out) {
   sl_impl_t *impl = editor(self);
@@ -411,9 +419,8 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   if (out)
     *out = pending.value.request_id;
   backend->pending[backend->pending_count++] = pending;
-  if (input->operation == SL_QUEUE_WITHDRAW &&
-      !strcmp(entry->value.revision, pending.value.item_revision))
-    entry->withdrawal_id = pending.value.request_id;
+  if (input->operation == SL_QUEUE_WITHDRAW)
+    mark_withdrawal(entry, &pending.value);
   if (input->operation == SL_QUEUE_SYNCHRONIZE) {
     size_t index;
     backend->sync_pending = 1;
@@ -426,8 +433,6 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   return SL_OK;
 }
 
-/* An accepted withdrawal can precede REMOVE. Keep the exact revision out
- * of the preview until then, without changing the authoritative queue. */
 static void clear_withdrawal(sl_backend_t *backend,
                              const backend_pending_t *p) {
   if (p->value.operation == SL_QUEUE_WITHDRAW) {
@@ -497,6 +502,8 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   pending->status = result->status;
   if (result->status != SL_QUEUE_ACCEPTED)
     clear_withdrawal(backend, pending);
+  else if (pending->value.operation == SL_QUEUE_WITHDRAW)
+    mark_withdrawal(find(backend, pending->value.item_id), &pending->value);
   if (awaiting_approval(pending) &&
       !strcmp(pending->observed_revision, pending->result_revision))
     pending->seen = 1;

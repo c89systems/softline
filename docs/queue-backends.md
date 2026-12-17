@@ -55,8 +55,9 @@ Pending notices for edit holds and withdrawals use the configured delay
 even when the queue is visible. Alt-E keeps the current row in place until
 the owned hold opens, then draws the edit immediately. Discarding an edit
 hides that revision from the preview while the owner processes the withdrawal.
-Rejection or an unknown outcome restores the preview. A replacement revision
-is visible independently of the old request.
+Rejection or an unknown outcome restores the preview. If the owner later
+confirms withdrawal, Softline hides the original revision until removal.
+A replacement revision stays visible independently of the old request.
 Queue APIs and dispatch are immediate. Approvals, active edits, rejected/unknown
 outcomes and connection notices remain immediate. The editor's input wait wakes
 at the next display deadline; this adds no worker or recurring polling timer.
@@ -160,7 +161,8 @@ the selection moves while the operation finishes.
 Decisions keep their input order when a backend acknowledgement arrives
 during a later keypress. Alt-A over a draft reserves the current approval
 even if earlier queued edits clear the draft before replay. If no approval
-was available, a later arrival cannot take focus from that draft.
+was available, a later arrival cannot take focus even if a queued Ctrl-U
+has since cleared the draft.
 If Alt-A and the decision both wait for replay, choose again once the approval
 has focus. Replayed Enter cannot submit the draft behind the dialog.
 While a modal review is waiting to open, dialog keys also wait, even if the

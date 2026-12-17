@@ -8669,7 +8669,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_review_target_t review;
     sl_prompt_id_t modal_target = 0;
-    int captured_draft = 0;
     int was_reviewing, was_in_form, in_transcript;
     sl_completion_match_t completion;
     sl_key_action_t action;
@@ -8709,6 +8708,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
                     ? impl->prompt_queue.approval_id
                     : 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
+    review.over_draft = 0;
     was_reviewing = !in_transcript && !impl->acquiring_approval_edit &&
                     sl_queue_reviewing(impl);
     was_in_form = !in_transcript && impl->form;
@@ -8726,7 +8726,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (impl->backend && impl->len && !in_transcript && !was_reviewing &&
           !was_in_form) {
         int index = sl_prompt_review_index(impl, 0);
-        captured_draft = 1;
+        review.over_draft = 1;
         if (index >= 0)
           modal_target = impl->prompt_queue.items[index].info.id;
       }
@@ -9202,9 +9202,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           sl_prompt_queue_bell(impl);
         break;
       }
-      /* A later arrival cannot acquire the draft during a watch or replay. */
+      /* No target over a draft is a no-op, even when a queued editing
+       * command has since emptied the buffer. Only an inline opener can
+       * look up the current head while replaying at an empty prompt. */
       if (key == SL_KEY_ALT_A &&
-          (review.id || !impl->len || (!captured_draft && !replayed))) {
+          (review.id || (!review.over_draft && (!replayed || !impl->len)))) {
         int index = sl_prompt_review_index(impl, review.id);
         if (index >= 0) {
           /* A deferred opener reserves its dialog even if earlier queued
