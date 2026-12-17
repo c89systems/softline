@@ -34,6 +34,8 @@ enum approval_outcome {
   APPROVAL_REHELD,
   APPROVAL_EXPLICIT,
   APPROVAL_EXPLICIT_REJECTED,
+  APPROVAL_AFTER_METADATA,
+  APPROVAL_AFTER_REPLACEMENT,
   APPROVAL_BEFORE_DELTA,
   APPROVAL_REJECTED_BEFORE_DELTA,
   WITHDRAW_BEFORE_DELTA,
@@ -2347,8 +2349,11 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       bridge->approval_outcome == APPROVAL_REJECTED_BEFORE_DELTA ||
       early_withdrawal;
   int ahead = bridge->approval_outcome == APPROVAL_BEFORE_DELTA || result_first;
+  int changed_text = bridge->approval_outcome == APPROVAL_AFTER_REPLACEMENT;
+  int advanced =
+      bridge->approval_outcome == APPROVAL_AFTER_METADATA || changed_text;
   int manual_rejected =
-      bridge->approval_outcome == APPROVAL_EXPLICIT_REJECTED ||
+      bridge->approval_outcome == APPROVAL_EXPLICIT_REJECTED || advanced ||
       (ahead && !withdrawn);
   int manual = bridge->approval_outcome == APPROVAL_EXPLICIT || manual_rejected;
   int retry = bridge->approval_outcome == APPROVAL_WITHDRAW_REJECTED;
@@ -2457,7 +2462,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
           !info.pending_count);
     drain[used] = '\0';
     CHECK((strstr(drain, "Approval failed. Alt+A to review.") != NULL) ==
-          manual_rejected);
+          (manual_rejected && !changed_text));
     CHECK(write(bridge->master, "\004", 1) == 1);
     return SL_OK;
   }
@@ -2655,6 +2660,20 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       sl_queue_backend_info_t info;
       request.operation = manual ? SL_QUEUE_APPROVE : SL_QUEUE_WITHDRAW;
       request.item_id = "remote/edit";
+      if (advanced) {
+        /* The host still targets the acknowledged save, but the ordered
+         * subscription has already moved past it in this callback. */
+        entry.id = request.item_id;
+        entry.revision = "v4";
+        entry.stopped = 1;
+        if (changed_text)
+          entry.text = "replacement";
+        change.previous_revision = saved_queue_revision;
+        change.revision = advanced_queue_revision;
+        change.request_id = 0;
+        CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+        request.item_revision = "v3";
+      }
       CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
       if (manual)
         CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
@@ -2815,6 +2834,8 @@ static int recover_saved_edit(int state_before_save,
   sl_watch_id_t watch;
   int slave;
   int explicit_decision = outcome == APPROVAL_EXPLICIT ||
+                          outcome == APPROVAL_AFTER_METADATA ||
+                          outcome == APPROVAL_AFTER_REPLACEMENT ||
                           outcome == WITHDRAW_BEFORE_DELTA ||
                           outcome == APPROVAL_EXPLICIT_REJECTED ||
                           outcome == APPROVAL_BEFORE_DELTA ||
@@ -3949,6 +3970,8 @@ int main(int argc, char **argv) {
          delayed_edit_case(3, SYNC_EARLY_DELTA) ||
          delayed_edit_case(3, SYNC_HOLD_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_EVICTED) ||
+         recover_saved_edit(0, APPROVAL_AFTER_METADATA, SYNC_REJECTED) ||
+         recover_saved_edit(0, APPROVAL_AFTER_REPLACEMENT, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(1, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REFUSED, SYNC_SNAPSHOT) ||

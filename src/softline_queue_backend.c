@@ -316,17 +316,15 @@ static void update_withdrawal(backend_entry_t *entry,
 }
 
 static void track_approval(backend_entry_t *entry,
-                           const sl_queue_request_t *request) {
+                           sl_queue_request_id_t request_id,
+                           const char *waiting_revision) {
   saved_approval_t *approval = &entry->approval;
   memset(approval, 0, sizeof(*approval));
-  if (!request) {
-    approval->failed = 1;
-    return;
-  }
-  approval->request_id = request->request_id;
-  if (strcmp(entry->value.revision, request->item_revision))
-    memcpy(approval->waiting_revision, request->item_revision,
-           strlen(request->item_revision) + 1);
+  approval->request_id = request_id;
+  approval->failed = !request_id;
+  if (waiting_revision && strcmp(entry->value.revision, waiting_revision))
+    memcpy(approval->waiting_revision, waiting_revision,
+           strlen(waiting_revision) + 1);
 }
 
 int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
@@ -465,7 +463,11 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
       if (awaiting_approval(save) &&
           !strcmp(save->result_id, pending.value.item_id) &&
           !strcmp(save->result_revision, pending.value.item_revision)) {
-        track_approval(entry, &pending.value);
+        /* Once the subscription has shown the save, follow its text
+         * through metadata changes. Never wait for an old revision again. */
+        if (!save->seen || !strcmp(entry->value.text, save->value.text))
+          track_approval(entry, pending.value.request_id,
+                         save->seen ? NULL : save->result_revision);
         request_remove(backend, index);
         break;
       }
@@ -1474,12 +1476,14 @@ pump:
       request_remove(backend, index--);
       if (approve &&
           sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
-        track_approval(entry,
-                       &backend->pending[backend->pending_count - 1].value);
+        track_approval(
+            entry,
+            backend->pending[backend->pending_count - 1].value.request_id,
+            NULL);
         continue;
       }
       if (approve)
-        track_approval(entry, NULL);
+        track_approval(entry, 0, NULL);
       redraw = 1;
       continue;
     }
