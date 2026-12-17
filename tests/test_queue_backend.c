@@ -50,7 +50,8 @@ enum sync_outcome {
   SYNC_GAP_BEFORE_ACK,
   SYNC_EARLY_SNAPSHOT,
   SYNC_EARLY_DELTA,
-  SYNC_HOLD_BEFORE_ACK
+  SYNC_HOLD_BEFORE_ACK,
+  SYNC_EVICTED
 };
 
 enum edit_case {
@@ -3199,10 +3200,23 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
       }
       acquired.request_id = d->original;
       acquired.item_id = "delayed";
-      acquired.item_revision = cleanup_sync == SYNC_REJECTED ? "v3" : "v2";
+      acquired.item_revision =
+          cleanup_sync == SYNC_REJECTED || cleanup_sync == SYNC_EVICTED ? "v3"
+                                                                        : "v2";
       acquired.edit_token = "owned";
       CHECK(sl_queue_backend_result(d->bridge.sl, &acquired) == SL_OK);
+      if (cleanup_sync == SYNC_EVICTED) {
+        sl_queue_change_t eviction = {0};
+        eviction.kind = SL_QUEUE_REMOVE;
+        eviction.item_id = "delayed";
+        eviction.previous_revision = "q1";
+        eviction.revision = "q2";
+        eviction.total_count = 1; /* Out of view, still at the owner. */
+        CHECK(sl_queue_backend_update(d->bridge.sl, &eviction) == SL_OK);
+        ++d->version;
+      }
       d->bridge.reject_sync = cleanup_sync == SYNC_REFUSED ||
+                              cleanup_sync == SYNC_EVICTED ||
                               cleanup_sync == SYNC_EARLY_DELTA ||
                               cleanup_sync == SYNC_HOLD_BEFORE_ACK;
       d->phase = cleanup_sync == SYNC_HOLD_BEFORE_ACK ? 4 : 11;
@@ -3877,6 +3891,7 @@ int main(int argc, char **argv) {
          delayed_edit_case(3, SYNC_RECONNECT) ||
          delayed_edit_case(3, SYNC_EARLY_DELTA) ||
          delayed_edit_case(3, SYNC_HOLD_BEFORE_ACK) ||
+         delayed_edit_case(3, SYNC_EVICTED) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(1, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REFUSED, SYNC_SNAPSHOT) ||

@@ -218,7 +218,9 @@ if the backend acknowledges the operation midway through the paste.
 Producer output continues directly to the terminal. Cancelling clears
 the deferred edit intent and releases a hold acknowledged after cancellation;
 it cannot reopen the cancelled editor. If synchronization fails before the
-hold arrives, Softline retains the acquisition for cleanup. A matching
+hold arrives, Softline retains the acquisition for cleanup. An untagged
+removal from a partial window can be an eviction, so it does not settle
+an unseen acquisition. Softline still requests one fresh snapshot. A matching
 subscription update or reconnect snapshot releases the exact owned hold
 with `ABORT_EDIT`. A fresh snapshot without the hold ends cleanup. If the
 subscription shows the owned hold and then replaces it before acknowledgement,

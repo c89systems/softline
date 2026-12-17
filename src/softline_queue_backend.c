@@ -751,10 +751,16 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
       continue;
     /* Untagged subscription updates can expose and then supersede the
      * acquired revision before the next pump. Record it while visible. */
-    if (acquisition && same_item &&
-        (change->kind == SL_QUEUE_REMOVE ||
-         !strcmp(change->entries[0].revision, pending->result_revision)))
-      pending->seen = 1;
+    if (acquisition && same_item) {
+      /* An untagged REMOVE from a partial window may just evict the row.
+       * Only a complete view proves absence. Otherwise the normal one-shot
+       * query must reconcile an unseen hold before we drop its cleanup. */
+      if (change->kind == SL_QUEUE_REMOVE) {
+        if (count == change->total_count)
+          pending->seen = 1;
+      } else if (!strcmp(change->entries[0].revision, pending->result_revision))
+        pending->seen = 1;
+    }
     if (change->kind == SL_QUEUE_SNAPSHOT &&
         (acquisition || pending->sync_requested ||
          pending->await_reconnect_snapshot))
