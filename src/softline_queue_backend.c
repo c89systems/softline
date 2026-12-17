@@ -340,6 +340,14 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
       return error(self, SL_ERROR_INVALID,
                    "RESOLVE needs an original unknown request identity");
   }
+  entry = find(backend, input->item_id);
+  /* Acceptance retires the request before the mirror necessarily sees
+   * REMOVE. A duplicate must not replace the original suppression ID. */
+  if (input->operation == SL_QUEUE_WITHDRAW && entry && entry->withdrawal_id &&
+      (!input->item_revision ||
+       !strcmp(input->item_revision, entry->value.revision)))
+    return error(self, SL_ERROR_NOT_READY,
+                 "backend withdrawal already requested for this revision");
   if (reserved_operation(input->operation)) {
     size_t index;
     for (index = 0; index < backend->pending_count; ++index)
@@ -350,18 +358,10 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
     return error(self, SL_ERROR_FULL, "backend request retention is full");
   if (backend->serial == ULONG_MAX)
     return error(self, SL_ERROR_FULL, "backend request identities exhausted");
-  entry = find(backend, input->item_id);
   if (input->operation >= SL_QUEUE_BEGIN_EDIT &&
       input->operation <= SL_QUEUE_SET_INTENT && !entry)
     return error(self, SL_ERROR_CONFLICT,
                  "backend queue item is not in the view");
-  /* Acceptance retires the request before the mirror necessarily sees
-   * REMOVE. A duplicate must not replace the original suppression ID. */
-  if (input->operation == SL_QUEUE_WITHDRAW && entry->withdrawal_id &&
-      (!input->item_revision ||
-       !strcmp(input->item_revision, entry->value.revision)))
-    return error(self, SL_ERROR_NOT_READY,
-                 "backend withdrawal already requested for this revision");
   if (entry && entry->value.held &&
       (input->operation == SL_QUEUE_BEGIN_EDIT ||
        input->operation == SL_QUEUE_APPROVE ||

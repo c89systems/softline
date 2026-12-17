@@ -271,8 +271,10 @@ partial draft. A passive request leaves prompt simulation running.
 An approval or rejection applies to the displayed revision.
 When an edit changes a held prompt that exceeds the dialog height,
 the next review prints the revised text in scrollback before approval.
-If the entry changes while a decision key is being read, Softline redraws the
-review and waits for another decision. If a watch or idle callback removes
+When a focused dialog changes revision, Softline discards the buffered
+dialog input and keeps focus on the revised item for a fresh decision.
+An inline Alt-Y or Alt-N interrupted by a revision change also discards
+the remaining burst of input. If a watch or idle callback removes
 or releases the reviewed item, Softline discards all available dialog input,
 including the rest of any bracketed paste. Ctrl-C outside a paste still
 reaches the host binding or interrupts the read.

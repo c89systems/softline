@@ -660,10 +660,12 @@ static sl_prompt_id_t sl_review_input_owner(const sl_impl_t *impl,
   return sl_modal_review_id(&impl->prompt_queue);
 }
 
-/* A host callback can release the modal's item during a read or after
- * polling. In either case its buffered input still belongs to that item. */
-static void sl_check_review_owner(sl_impl_t *impl, sl_prompt_id_t owner) {
-  if (owner && (owner != sl_modal_review_id(&impl->prompt_queue) ||
+/* A host callback can replace or release the modal's item during a read
+ * or after polling. Buffered input still belongs to the original revision. */
+static void sl_check_review_owner(sl_impl_t *impl, sl_prompt_id_t owner,
+                                  unsigned long epoch) {
+  if (owner && (epoch != impl->prompt_queue.approval_epoch ||
+                owner != sl_modal_review_id(&impl->prompt_queue) ||
                 sl_prompt_review_index(impl, owner) < 0))
     impl->draining_dialog = 1;
 }
@@ -8830,7 +8832,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     /* A host may withdraw a dialog in the middle of a burst of input.
      * Poll without waiting until its typeahead is exhausted. Decode whole
      * keys and pastes, keeping Ctrl-C available outside pasted text. */
-    sl_check_review_owner(impl, review_owner);
+    if (!replayed)
+      sl_check_review_owner(impl, review_owner, review.epoch);
     if (impl->draining_dialog) {
       /* Only an exhausted input poll ends the drain. A live stream can
        * keep dialog typeahead buffered across separate readline calls. */
@@ -8889,6 +8892,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         (!sl_same_approval(impl, review) ||
          review.focus_epoch != impl->prompt_queue.focus_epoch ||
          !impl->prompt_queue.approval_focused)) {
+      /* Inline decisions also arrive in bursts. A redraw between two
+       * buffered Alt-Y/N keys cannot make the second decision fresh. */
+      if (!replayed && review.epoch != impl->prompt_queue.approval_epoch)
+        impl->draining_dialog = 1;
       key = SL_KEY_NONE;
       errno = 0;
     }
@@ -9088,8 +9095,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         if (!review_key && impl->idle_callback) {
           sl_prompt_id_t owner =
               sl_review_input_owner(impl, sl_transcript_visible(self));
+          unsigned long epoch = impl->prompt_queue.approval_epoch;
           impl->idle_callback(self, impl->idle_userdata);
-          sl_check_review_owner(impl, owner);
+          sl_check_review_owner(impl, owner, epoch);
         }
         if (impl->request_submit) {
           sl_history_search_accept(self, &search);
