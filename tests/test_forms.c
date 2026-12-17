@@ -732,6 +732,7 @@ enum boundary_kind {
   SUSPEND_PASTE_REACQUIRE,
   SUSPEND_PASTE_DELIMITER,
   WITHDRAW_BETWEEN_READS,
+  WITHDRAW_PASTE_TIMEOUT,
   WITHDRAW_PASTE_BETWEEN_READS
 };
 
@@ -792,9 +793,12 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     }
     /* A live stream retains the buffered answer even if the host ends
      * this read and only then withdraws the visible form. */
-    keys = input->kind == WITHDRAW_PASTE_BETWEEN_READS
-               ? "\033[200~x\r\033[201~\r"
-               : "x\r";
+    if (input->kind == WITHDRAW_PASTE_TIMEOUT)
+      keys = "\033[200~lost\033[20";
+    else if (input->kind == WITHDRAW_PASTE_BETWEEN_READS)
+      keys = "\033[200~x\r\033[20\033[201~\r";
+    else
+      keys = "x\r";
     CHECK(write(host->master, keys, strlen(keys)) == (ssize_t)strlen(keys));
     if (input->kind != WITHDRAW_IDLE)
       return sl_cancel(editor);
@@ -802,6 +806,10 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     host->provider = NULL;
     return 0;
   case 2:
+    if (input->kind == WITHDRAW_PASTE_TIMEOUT) {
+      /* Wait for another idle tick after the escape deadline. */
+      return 0;
+    }
     if (input->kind == WITHDRAW_NEXT_FORM) {
       /* No preset should have been answered. Fresh keys still address
        * the original provider dialog and then the preserved draft. */
@@ -815,6 +823,10 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
     break;
   case 3:
+    if (input->kind == WITHDRAW_PASTE_TIMEOUT) {
+      keys = "1~!\r";
+      break;
+    }
     CHECK(paste && !host->responses &&
           !strcmp(sl_buffer(editor), split ? "start" : "startlx\nend"));
     keys = "lx!\r";
@@ -868,6 +880,10 @@ static int form_input_boundary(enum boundary_kind kind) {
   CHECK(sl_watch_add(editor, signal[0], SL_WATCH_READ, boundary_watch, &input,
                      &watch) == SL_OK);
   CHECK(sl_set_idle_callback(editor, boundary_idle, &input) == SL_OK);
+  /* The live stream already owns the TTY. Seed the first burst directly
+   * instead of waiting for an idle callback before every scenario. */
+  if (!reacquire)
+    CHECK(!boundary_step(editor, &input));
   if (paste) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_SUSPENDED);
@@ -1250,6 +1266,7 @@ int main(void) {
   failures += form_input_boundary(SUSPEND_PASTE_DELIMITER);
   failures += form_input_boundary(WITHDRAW_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_BETWEEN_READS);
+  failures += form_input_boundary(WITHDRAW_PASTE_TIMEOUT);
   return failures || web_forms() || native_forms(0) || native_forms(1) ||
          host_form_focus(1) || host_form_focus(0);
 }

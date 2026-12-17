@@ -7576,8 +7576,8 @@ static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
     return SL_KEY_NONE;
   i = impl->paste_end_prefix;
   if (i) {
-    /* A watch suspended the decoder. Only bytes matching paste_end
-     * were consumed, so the prefix length identifies them exactly. */
+    /* A watch or timeout interrupted a delimiter. Only bytes matching
+     * paste_end were consumed, so the length identifies them exactly. */
     impl->paste_end_prefix = 0;
     memcpy(buf, paste_end, i);
     *len = i;
@@ -7589,6 +7589,11 @@ static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
   for (;;) {
     if (!ch)
       return SL_KEY_UNKNOWN;
+    if (i && ch == '\033') {
+      /* A literal prefix can run directly into the real terminator. */
+      impl->input_lookahead = (unsigned char)ch + 1;
+      return SL_KEY_UNKNOWN;
+    }
     buf[i] = ch;
     *len = i + 1;
     if (ch != paste_end[i])
@@ -7597,8 +7602,6 @@ static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
       break;
     n = sl_read_escape_byte(self, &ch);
     if (n != 1) {
-      if (!impl->request_suspend)
-        return SL_KEY_UNKNOWN;
       impl->paste_end_prefix = i;
       *len = 0;
       return SL_KEY_NONE;
@@ -8676,7 +8679,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
     impl->bracketed_paste = 0;
-    impl->paste_end_prefix = 0;
+    if (!impl->form_paste)
+      impl->paste_end_prefix = 0;
     impl->acquiring_approval_edit = 0;
   }
   if (source)
