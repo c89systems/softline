@@ -8603,11 +8603,9 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
       sl_discard_review_input(impl);
     impl->prompt_queue.approval_focused = 0;
     impl->prompt_queue.approval_review = 0;
-    sl_form_cycle(self);
-    if (!impl->form && queue_index >= 0)
+    sl_form_cycle(self, queue_index >= 0);
+    if (queue_index >= 0)
       sl_focus_approval(&impl->prompt_queue, queue_index, 1);
-    else if (!impl->form)
-      sl_form_cycle(self);
   } else if (sl_queue_reviewing(impl)) {
     if (*key == 'x' || sl_approval_answer_key(*key)) {
       sl_prompt_id_t id = impl->prompt_queue.approval_id;
@@ -8826,6 +8824,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     else {
       sl_prompt_id_t offered = 0;
       sl_prompt_id_t cycle_target;
+      unsigned long next_form;
       unsigned long before = impl->prompt_queue.approval_epoch;
       if (!in_transcript && !was_in_form && !impl->acquiring_approval_edit) {
         if (impl->prompt_queue.approval_focused)
@@ -8850,15 +8849,21 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           review.inline_id = offered ? offered : sl_next_review_approval(impl);
       }
       cycle_target = review.inline_id ? review.inline_id : modal_target;
+      next_form = sl_form_cycle_id(self);
       key = sl_read_key(self, &idle_read);
       if (key == SL_KEY_ALT_E && offered)
         review.id = offered;
       /* Neither an inline offer nor a form cycle may redirect typeahead
        * to a new approval, even if it has the same item ID. */
-      if (key == SL_KEY_ALT_A && (was_in_form || cycle_target) &&
-          (cycle_target != sl_next_review_approval(impl) ||
-           (cycle_target && before != impl->prompt_queue.approval_epoch)))
-        impl->draining_dialog = 1;
+      if (key == SL_KEY_ALT_A && !in_transcript &&
+          !impl->acquiring_approval_edit) {
+        if ((was_in_form || cycle_target) &&
+            cycle_target != sl_next_review_approval(impl))
+          impl->draining_dialog = 1;
+        else if (cycle_target ? before != impl->prompt_queue.approval_epoch
+                              : next_form != sl_form_cycle_id(self))
+          impl->draining_dialog = 1;
+      }
       /* Continuation-byte reads can dispatch watches too. */
       if ((was_in_form || review_owner || impl->draining_dialog) &&
           key >= 128 && key < 256)

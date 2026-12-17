@@ -263,6 +263,9 @@ from the last form or focusing an inline offer. If the approval disappears
 or changes revision during the read, Softline discards the shortcut and
 its buffered input. If no approval was present when the read began,
 a newly arrived one requires a fresh Alt-A, even at an empty prompt.
+Form navigation also targets the specific request that was next when the
+read began. If the host closes it, Softline discards Alt-A and its buffered
+input, even if the host reuses the same request ID.
 In the dialog, use h/l or Left/Right to select Approve or
 Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.
 Enter neither answers nor submits the draft. Escape restores the draft.

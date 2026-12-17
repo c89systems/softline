@@ -207,7 +207,8 @@ int sl_form_focus(sl_form_t *self);
 
 /* Dismiss a native form without an operator decision and free the handle.
  * Withdrawing the visible form discards its buffered input, including
- * the remainder of an unfinished bracketed paste.
+ * the remainder of an unfinished bracketed paste. Closing the destination
+ * of an in-flight Alt-A discards that shortcut and its buffered input.
  * Call on the editor owner thread. NULL and calls inside the form's callback
  * are ignored. A completed form still needs to be closed by the host. */
 void sl_form_close(sl_form_t *self);

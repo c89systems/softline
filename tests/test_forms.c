@@ -727,6 +727,7 @@ static int focus_response(void *context, const sl_form_result_t *result) {
 
 enum boundary_kind {
   WITHDRAW_IDLE,
+  WITHDRAW_NEXT_FORM,
   SUSPEND_PASTE,
   SUSPEND_PASTE_REACQUIRE,
   SUSPEND_PASTE_DELIMITER,
@@ -740,11 +741,17 @@ struct input_boundary {
   int signal, slave, phase, failed;
 };
 
-static int suspend_paste(sl_t *editor, const sl_watch_event_t *event,
-                         void *context) {
+static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
+                          void *context) {
   struct input_boundary *input = context;
   char ch;
   CHECK(read(event->fd, &ch, 1) == 1);
+  if (ch == 'c') {
+    sl_form_close(input->host.question);
+    input->host.question = NULL;
+    CHECK(write(input->host.master, "\033a\r", 3) == 3);
+    return SL_OK;
+  }
   if (ch == '.')
     return SL_OK;
   CHECK(!strcmp(sl_buffer(editor), "start"));
@@ -767,6 +774,10 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     keys = paste ? "\033[200~start" : "draft\033a";
     break;
   case 1:
+    if (input->kind == WITHDRAW_NEXT_FORM) {
+      CHECK(write(input->signal, "c", 1) == 1);
+      return 0;
+    }
     if (paste) {
       if (split) {
         /* Dispatch one watch event per prefix byte, then suspend while
@@ -791,6 +802,13 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     host->provider = NULL;
     return 0;
   case 2:
+    if (input->kind == WITHDRAW_NEXT_FORM) {
+      /* No preset should have been answered. Fresh keys still address
+       * the original provider dialog and then the preserved draft. */
+      CHECK(!host->responses && !strcmp(sl_buffer(editor), "draft"));
+      keys = "lx!\r";
+      break;
+    }
     if (input->kind == SUSPEND_PASTE_REACQUIRE)
       return 0;
     /* Supply the suffix after the watch requested suspension. */
@@ -822,11 +840,12 @@ static int form_input_boundary(enum boundary_kind kind) {
   sl_config_t config;
   sl_watch_id_t watch;
   int reacquire = kind == SUSPEND_PASTE_REACQUIRE;
+  int cycle = kind == WITHDRAW_NEXT_FORM;
   int slave, signal[2], paste = boundary_paste(kind);
-  const char *expected = kind == SUSPEND_PASTE_DELIMITER ? "start!"
-                         : paste                         ? "startlx\nend!"
-                         : kind == WITHDRAW_IDLE         ? "draft!"
-                                                         : "!";
+  const char *expected = kind == SUSPEND_PASTE_DELIMITER  ? "start!"
+                         : paste                          ? "startlx\nend!"
+                         : kind == WITHDRAW_IDLE || cycle ? "draft!"
+                                                          : "!";
   sl_t *editor;
   char *line;
   CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
@@ -840,7 +859,13 @@ static int form_input_boundary(enum boundary_kind kind) {
   CHECK(editor && (reacquire || sl_output_stream_begin(editor) == SL_OK));
   CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
                      &input.host.provider) == SL_OK);
-  CHECK(sl_watch_add(editor, signal[0], SL_WATCH_READ, suspend_paste, &input,
+  if (cycle) {
+    CHECK(sl_form_open(editor, &question, focus_response, NULL, &input.host,
+                       &input.host.question) == SL_OK);
+    CHECK(sl_form_open(editor, &preset_question, focus_response, NULL,
+                       &input.host, &input.host.preset) == SL_OK);
+  }
+  CHECK(sl_watch_add(editor, signal[0], SL_WATCH_READ, boundary_watch, &input,
                      &watch) == SL_OK);
   CHECK(sl_set_idle_callback(editor, boundary_idle, &input) == SL_OK);
   if (paste) {
@@ -856,7 +881,7 @@ static int form_input_boundary(enum boundary_kind kind) {
       CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
       input.phase = 3;
     }
-  } else if (kind != WITHDRAW_IDLE) {
+  } else if (kind != WITHDRAW_IDLE && !cycle) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_CANCELLED);
     sl_form_close(input.host.provider);
@@ -864,8 +889,9 @@ static int form_input_boundary(enum boundary_kind kind) {
   }
   line = sl_readline(editor, "> ");
   CHECK(!input.failed && line && !strcmp(line, expected) &&
-        input.host.responses == paste);
+        input.host.responses == (paste || cycle));
   sl_free_string(editor, line);
+  sl_form_close(input.host.preset);
   sl_form_close(input.host.provider);
   if (!reacquire)
     CHECK(sl_output_stream_end(editor) == SL_OK);
@@ -1218,6 +1244,7 @@ static int host_form_focus(int live_output) {
 
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
+  failures += form_input_boundary(WITHDRAW_NEXT_FORM);
   failures += form_input_boundary(SUSPEND_PASTE);
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
   failures += form_input_boundary(SUSPEND_PASTE_DELIMITER);

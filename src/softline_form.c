@@ -72,9 +72,18 @@ static void sl_form_set_active(sl_impl_t *impl, sl_form_live_t *form) {
     sl_form_select_focus(form, 1);
 }
 
-void sl_form_cycle(sl_t *editor) {
+static sl_form_live_t *cycle_target(sl_t *editor) {
   sl_impl_t *impl = editor->impl;
-  sl_form_set_active(impl, impl->form ? impl->form->next : impl->forms);
+  return impl->form && impl->form->next ? impl->form->next : impl->forms;
+}
+
+unsigned long sl_form_cycle_id(sl_t *editor) {
+  sl_form_live_t *target = cycle_target(editor);
+  return target ? target->serial : 0;
+}
+
+void sl_form_cycle(sl_t *editor, int to_queue) {
+  sl_form_set_active(editor->impl, to_queue ? NULL : cycle_target(editor));
 }
 
 void sl_form_apply_pending_focus(sl_t *editor) {
@@ -721,6 +730,10 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
     }
   }
   form->editor = editor;
+  /* A watch may close and reopen a request with the same public ID. */
+  if (!++impl->form_serial)
+    ++impl->form_serial;
+  form->serial = impl->form_serial;
   *slot = form;
   *out = self;
   return SL_OK;
