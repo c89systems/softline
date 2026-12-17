@@ -335,6 +335,7 @@ current pending requests only after authenticating the connection again.
 The browser labels pending approvals, questions, and forms above the prompt
 queue. Open a review with its button or use Alt+A to cycle and Escape to
 return to chat without responding. With focus inside the panel, Alt+C
+(Option+C on macOS, including layouts that produce `ç`)
 sends the action whose kind is `cancel`, using its host-defined ID and
 omitting all field values. Without that action, Alt+C has no effect on
 the request. Each question keeps its draft and selection while cycling.

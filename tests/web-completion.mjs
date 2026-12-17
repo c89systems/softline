@@ -462,13 +462,13 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(panel.hidden && ui.prompt.value === 'unsent' &&
       ui.prompt.selectionStart === 1 && ui.prompt.selectionEnd === 3, 'draft or selection changed');
   });
-  for (const kind of ['approval', 'form', 'question', 'preset', 'no cancel']) {
-    await check('Alt+C respects the host cancel action for ' + kind, async ui => {
+  async function checkCancellation(kind, shortcut) {
+    await check((shortcut.code ? 'Option+C' : 'Alt+C') + ' respects the host cancel action for ' + kind, async ui => {
       const id = 'pending', panel = ui.get('request-form');
       const answer = kind === 'question' || kind === 'preset';
       const results = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
       const cancel = (extra = {}) => panel.fire('keydown', {
-        key: 'c', altKey: true, target: ui.document.activeElement, ...extra
+        ...shortcut, altKey: true, target: ui.document.activeElement, ...extra
       });
       await ui.type('unsent');
       ui.event({ type: 'form_begin', id, source: 'Service' });
@@ -485,7 +485,8 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       panel.fire('keydown', { key: 'Escape', target: ui.document.activeElement });
       assert(panel.hidden && !results().length, 'Escape responded to the host');
       open();
-      for (const extra of [{ repeat: true }, { ctrlKey: true }, { isComposing: true }, { altKey: false }])
+      for (const extra of [{ repeat: true }, { ctrlKey: true }, { isComposing: true }, { altKey: false },
+                           { shiftKey: true }, { metaKey: true }, { key: 'ç', code: 'KeyQ' }])
         cancel(extra);
       assert(!results().length, 'an unrelated key cancelled the form');
       if (kind === 'no cancel') {
@@ -499,6 +500,10 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         sent[0].get('f_name') === undefined && ui.prompt.value === 'unsent', 'wrong cancellation result');
       assert(ui.get('request-actions').children[1]['aria-keyshortcuts'].includes('Alt+C'), 'cancel shortcut missing');
     });
+  }
+  for (const kind of ['approval', 'form', 'question', 'preset', 'no cancel']) {
+    await checkCancellation(kind, { key: 'c' });
+    await checkCancellation(kind, { key: 'ç', code: 'KeyC' });
   }
   await check('a restored form is published only after replay finishes', ui => {
     const id = 'restored-form';

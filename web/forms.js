@@ -34,7 +34,7 @@ export class FormPanel {
     this.panel.addEventListener('keydown', event => {
       if (event.isComposing) return;
       if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-          event.key.toLowerCase() === 'c') {
+          (event.key.toLowerCase() === 'c' || event.code === 'KeyC')) {
         const cancel = this.active?.actions.find(action => action.kind === 'cancel');
         if (!cancel || !this.isReady()) return;
         event.preventDefault();
