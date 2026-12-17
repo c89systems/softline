@@ -266,8 +266,10 @@ draft and cursor. Both local and remote queues use the approval that was
 first when Softline began reading Alt-A. This also applies when cycling
 from the last form or focusing an inline offer. A form announced during the
 read joins the cycle without intercepting that shortcut. If the approval disappears
-or changes revision during the read, Softline discards the shortcut and
-its buffered input. If no approval was present when the read began,
+or changes revision during the read or its key binding, Softline discards
+the shortcut and its buffered input. Returning `SL_KEY_ACTION_PASS` after
+replacing the item does not transfer focus to the replacement.
+If no approval was present when the read began,
 a newly arrived one requires a fresh Alt-A, even at an empty prompt.
 Form navigation also targets the specific request that was next when the
 read began. If the host closes it, Softline discards Alt-A and its buffered
@@ -290,7 +292,7 @@ Buffered input for a replaced, released or removed approval cannot
 answer the new revision or submit the preserved chat draft.
 For a focused inline approval, Softline ignores buffered Alt-Y and Alt-N
 across the change, even through a Ctrl-L redraw. Ordinary typing still
-goes to chat. If a watch or idle callback removes
+goes to chat. If a watch, idle callback or key binding removes
 or releases the reviewed item, Softline discards all available dialog input,
 including the rest of any bracketed paste. Ctrl-C outside a paste still
 reaches the host binding or interrupts the read.

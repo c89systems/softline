@@ -5,11 +5,11 @@ struct editor {
   pid_t child;
   unsigned long serial;
 };
-static int rendered(struct editor *e) {
+static int render_barrier(struct editor *e, const char *keys) {
   char expected[64];
   double deadline = now() + 3;
   snprintf(expected, sizeof(expected), "rendered-%lu", ++e->serial);
-  v.send(e->screen.terminal, "\033m", 2);
+  v.send(e->screen.terminal, keys, (long)strlen(keys));
   do {
     const char *title = v.title(e->screen.terminal);
     if (title && !strcmp(title, expected))
@@ -19,6 +19,7 @@ static int rendered(struct editor *e) {
   fprintf(stderr, "Editor render barrier timed out: %s\n", expected);
   return 1;
 }
+static int rendered(struct editor *e) { return render_barrier(e, "\033m"); }
 static void stop_editor(struct editor *e) {
   int status;
   if (e->child > 0) {
@@ -499,6 +500,45 @@ cleanup:
   return failed || errors;
 }
 
+static int relative_dialog(const char *fixture) {
+  struct editor e;
+  struct snapshot current;
+  static const int widths[] = {80, 40, 80};
+  size_t i;
+  int failed = 1;
+  if (start_editor(&e, fixture, 80, "before dialog\r\n", "draft", "",
+                   "--dialog"))
+    goto cleanup;
+  for (i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+    const char *message;
+    resize(&e.screen, widths[i], 20);
+    /* Ctrl-T reaches the host while the dialog owns the editor. */
+    if (render_barrier(&e, i ? "\024" : "\033a\024"))
+      goto cleanup;
+    current = transcript(&e.screen, frames->probe);
+    message = strstr(current.text, "Queued prompt");
+    if (!message || strstr(message + 1, "Queued prompt") ||
+        !strstr(current.text, "Review this request") ||
+        !strstr(current.text, "before dialog") || strstr(current.text, "draft"))
+      goto mismatch;
+  }
+  if (render_barrier(&e, "\033a\033m"))
+    goto cleanup;
+  current = transcript(&e.screen, frames->probe);
+  if (!strstr(current.text, "before dialog") ||
+      !strstr(current.text, "softline> draft") ||
+      strstr(current.text, "Queued prompt"))
+    goto mismatch;
+  failed = 0;
+  goto cleanup;
+mismatch:
+  fprintf(stderr, "Relative dialog resize step %lu:\n%s\n", (unsigned long)i,
+          current.text);
+cleanup:
+  stop_editor(&e);
+  return failed || errors;
+}
+
 int main(int argc, char **argv) {
   const char *sources[] = {
       "one two three four", "alpha beta gamma delta epsilon zeta eta",
@@ -520,6 +560,8 @@ int main(int argc, char **argv) {
         return 1;
     return case_themes(argv[1], "abc", "\001\033[C") || errors != 0;
   }
+  if (relative_dialog(argv[1]))
+    return 1;
   for (source = 0; source < sizeof(sources) / sizeof(sources[0]); ++source)
     for (position = 0; position < 3; ++position) {
       struct snapshot expected_frames[3];

@@ -678,6 +678,12 @@ static void sl_check_review_owner(sl_impl_t *impl, sl_prompt_id_t owner,
     impl->draining_dialog = 1;
 }
 
+static int sl_review_target_changed(const sl_impl_t *impl, sl_prompt_id_t id,
+                                    unsigned long epoch) {
+  return id && (epoch != impl->prompt_queue.approval_epoch ||
+                sl_prompt_review_index(impl, id) < 0);
+}
+
 static void sl_focus_approval(sl_prompt_queue_t *queue, int index, int modal) {
   /* Refocusing invalidates decisions, but Alt-E can edit the same revision
    * before or after focus. */
@@ -5463,9 +5469,11 @@ retry:
     return rc;
   }
   impl->native_cursor_valid = 0;
-  columns = sl_terminal_columns(impl);
-  width = sl_wrap_width(impl, columns);
-  resizing_width = impl->rendered_rows > 0 && impl->rendered_width != width;
+  /* The configured wrap width can stay fixed while the terminal reflows
+   * the full-width cells of a relative dialog. Track the painted margin. */
+  columns = render.columns;
+  width = render.width;
+  resizing_width = impl->rendered_rows > 0 && impl->rendered_width != columns;
   if (impl->rendered_rows > 0 &&
       (resizing_width || impl->rendered_height != sl_terminal_height(impl))) {
     int height = sl_terminal_height(impl);
@@ -5484,7 +5492,7 @@ retry:
   }
   if (sl_render_visible_equal(impl, &render, 0, render.count, render.cursor_row,
                               render.cursor_col, -1)) {
-    impl->rendered_width = width;
+    impl->rendered_width = columns;
     impl->rendered_height = sl_terminal_height(impl);
     sl_queue_rendered(&impl->prompt_queue, &render);
     sl_render_free(&render);
@@ -5502,6 +5510,11 @@ retry:
   for (i = 0; rc == 0 && i < max_rows; i++) {
     if (i >= render.count || !sl_row_equal(impl, &render, i, i)) {
       if (sl_wchar(fd, '\r') != 0)
+        rc = -1;
+      /* Break old soft wraps before painting independent full-width rows.
+       * Otherwise the terminal can join them again on the next growth. */
+      if (rc == 0 && resizing_width && impl->rendered_dialog && i < old_rows &&
+          i < render.count && sl_clear_prompt_row(impl) != 0)
         rc = -1;
       if (rc == 0 && i < render.count && render.rows[i].len > 0 &&
           sl_write_all(fd, render.rows[i].text, render.rows[i].len) != 0)
@@ -5534,7 +5547,7 @@ retry:
     rc = -1;
   }
   if (rc == 0) {
-    impl->rendered_width = width;
+    impl->rendered_width = columns;
     impl->rendered_height = sl_terminal_height(impl);
     sl_queue_rendered(&impl->prompt_queue, &render);
   }
@@ -8604,7 +8617,8 @@ static int sl_same_approval(const sl_impl_t *impl, sl_review_target_t review) {
 static void sl_discard_review_input(sl_impl_t *impl) {
   if (sl_backend_reading_paste(impl))
     impl->form_paste = SL_FORM_PASTE_DISCARD;
-  sl_backend_discard_keys(impl);
+  if (impl->backend)
+    sl_backend_discard_keys(impl);
   impl->draining_dialog = 1;
 }
 
@@ -8892,8 +8906,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (key == SL_KEY_ALT_A && !in_transcript &&
           !impl->acquiring_approval_edit) {
         if (cycle_target) {
-          if (before != impl->prompt_queue.approval_epoch ||
-              sl_prompt_review_index(impl, cycle_target) < 0)
+          if (sl_review_target_changed(impl, cycle_target, before))
             impl->draining_dialog = 1;
         } else if (next_form != sl_form_cycle_id(self) ||
                    (was_in_form && sl_next_review_approval(impl)))
@@ -8952,8 +8965,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       sl_prompt_id_t target = review.id ? review.id : review.inline_id;
       if (!replayed)
         review.id = modal_target;
-      else if (target && (review.epoch != impl->prompt_queue.approval_epoch ||
-                          sl_prompt_review_index(impl, target) < 0)) {
+      else if (sl_review_target_changed(impl, target, review.epoch)) {
         sl_discard_review_input(impl);
         key = SL_KEY_NONE;
         errno = 0;
@@ -9270,6 +9282,20 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         failed = 1;
         done = 1;
         break;
+      }
+      /* PASS can still mutate the target of an opener. A handled control
+       * binding can also replace the open dialog before its next repaint.
+       * In both cases the remaining burst belongs to the old revision. */
+      if (review_owner || key == SL_KEY_ALT_A) {
+        sl_prompt_id_t target = review.id ? review.id : review.inline_id;
+        sl_check_review_owner(impl, review_owner, review.epoch);
+        if (impl->draining_dialog ||
+            (key == SL_KEY_ALT_A &&
+             sl_review_target_changed(impl, target, review.epoch))) {
+          sl_discard_review_input(impl);
+          if (action == SL_KEY_ACTION_PASS && key == SL_KEY_ALT_A)
+            action = SL_KEY_ACTION_HANDLED;
+        }
       }
       if (impl->request_submit)
         action = SL_KEY_ACTION_SUBMIT;

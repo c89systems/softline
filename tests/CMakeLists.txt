@@ -434,13 +434,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   softline_local_runtime(test_queue_backend)
   add_test(NAME softline_queue_backend COMMAND test_queue_backend)
   add_test(NAME softline_queue_backend_review COMMAND test_queue_backend review-revision)
+  # Both aggregate many ordered PTY scenarios with real idle intervals.
+  # Serial Debug runs spend about 14-15 seconds in each even without load.
   set_tests_properties(softline_queue_backend_review PROPERTIES
-    LABELS "integration;queue;editing;memcheck" TIMEOUT 15)
+    LABELS "integration;queue;editing;memcheck" TIMEOUT 30)
   add_test(NAME softline_queue_backend_history COMMAND test_queue_backend history)
   set_tests_properties(softline_queue_backend_history PROPERTIES
     LABELS "integration;queue;history;memcheck" TIMEOUT 5)
   set_tests_properties(softline_queue_backend PROPERTIES
-    LABELS "unit;queue;editing;memcheck" TIMEOUT 15)
+    LABELS "unit;queue;editing;memcheck" TIMEOUT 30)
   add_test(NAME softline_queue_backend_large_edit COMMAND test_queue_backend large-edit)
   set_tests_properties(softline_queue_backend_large_edit PROPERTIES
     LABELS "integration;queue;editing;memcheck" TIMEOUT 15)

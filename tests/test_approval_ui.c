@@ -697,13 +697,30 @@ static int without_watch(int queued, sl_prompt_theme_t theme,
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   return 0;
 }
-enum release_time { BEFORE_ALT_A, IDLE_APPROVE, IDLE_REJECT };
+enum release_time {
+  BEFORE_ALT_A,
+  IDLE_APPROVE,
+  IDLE_REJECT,
+  BOUND_OPEN,
+  BOUND_REVIEW
+};
 
 struct local_review {
   struct ui ui;
   enum release_time when;
   int wake;
+  int replaced;
 };
+
+static int replace_from_binding(sl_t *sl, sl_key_t key, void *data,
+                                sl_key_action_t *action) {
+  struct local_review *review = data;
+  *action = key == SL_KEY_ALT_A ? SL_KEY_ACTION_PASS : SL_KEY_ACTION_HANDLED;
+  if (review->replaced)
+    return SL_OK;
+  review->replaced = 1;
+  return sl_prompt_queue_replace(sl, 0, "replacement");
+}
 
 static int release_before_focus(sl_t *sl, const sl_watch_event_t *event,
                                 void *context) {
@@ -717,6 +734,7 @@ static int release_before_focus(sl_t *sl, const sl_watch_event_t *event,
 
 static int local_review_step(sl_t *sl, struct local_review *review) {
   struct ui *state = &review->ui;
+  sl_prompt_queue_entry_info_t info;
   switch (state->phase++) {
   case 0:
     REQUIRE(sl_set_buffer(sl, "draft") == SL_OK);
@@ -724,16 +742,32 @@ static int local_review_step(sl_t *sl, struct local_review *review) {
     if (review->when == BEFORE_ALT_A) {
       REQUIRE(write(review->wake, "a", 1) == 1);
       ++state->phase;
+    } else if (review->when == BOUND_OPEN || review->when == BOUND_REVIEW) {
+      /* Replace during Alt-A itself, or during a control binding in
+       * the open dialog. The rest of the same burst is stale. */
+      REQUIRE(send_keys(state,
+                        review->when == BOUND_OPEN ? "\033ax" : "\033a\024x"));
     } else
       REQUIRE(send_keys(state, "\033a"));
     break;
   case 1:
+    if (review->when == BOUND_OPEN || review->when == BOUND_REVIEW) {
+      REQUIRE(review->replaced);
+      REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+              info.id == state->id && info.held);
+      REQUIRE(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+      REQUIRE(send_keys(state, review->when == BOUND_OPEN ? "\033ax" : "x"));
+      break;
+    }
     REQUIRE(send_keys(state, "x\r"));
     REQUIRE((review->when == IDLE_APPROVE
                  ? sl_prompt_queue_approve(sl, state->id)
                  : sl_prompt_queue_reject(sl, state->id)) == SL_OK);
     break;
   case 2:
+    if (review->replaced)
+      REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+              info.id == state->id && !info.held);
     REQUIRE(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
     REQUIRE(send_keys(state, "!\r"));
     break;
@@ -771,6 +805,9 @@ static int local_review_release(enum release_time when, int native) {
   CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, release_before_focus, state,
                      &watch) == SL_OK);
   CHECK(sl_set_idle_callback(sl, local_review_idle, &review) == SL_OK);
+  if (when == BOUND_OPEN || when == BOUND_REVIEW)
+    CHECK(sl_bind_key(sl, when == BOUND_OPEN ? SL_KEY_ALT_A : SL_KEY_CTRL_T,
+                      replace_from_binding, &review) == SL_OK);
   if (native)
     CHECK(sl_output_stream_begin(sl) == SL_OK);
   line = sl_readline(sl, "> ");
@@ -815,7 +852,7 @@ int main(int argc, char **argv) {
   {
     int failures = 0;
     for (native = 0; native < 2; native++)
-      for (kind = BEFORE_ALT_A; kind <= IDLE_REJECT; kind++)
+      for (kind = BEFORE_ALT_A; kind <= BOUND_REVIEW; kind++)
         failures += local_review_release(kind, native);
     CHECK(!failures);
   }

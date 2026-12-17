@@ -69,6 +69,14 @@ int main(int argc, char **argv) {
   if (!sl || sl_set_prompt_theme(sl, SL_PROMPT_THEME_PLAIN) != SL_OK ||
       sl_bind_key(sl, SL_KEY_ALT_M, barrier, &serial) != SL_OK)
     return 1;
+  if (argc == 2 && !strcmp(argv[1], "--dialog")) {
+    sl_prompt_id_t id;
+    if (sl_set_screen_width(sl, 30) != SL_OK ||
+        sl_set_prompt_queue(sl, 1, 4, 1) != SL_OK ||
+        sl_prompt_queue_append(sl, "Review this request", 1, &id) != SL_OK ||
+        sl_bind_key(sl, SL_KEY_CTRL_T, barrier, &serial) != SL_OK)
+      return 1;
+  }
   if (argc == 2 && !strcmp(argv[1], "--completion")) {
     static const struct completion_item item = {
         "hello world and a very long suggestion", SL_COMPLETION_START};
