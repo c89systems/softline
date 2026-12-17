@@ -2815,6 +2815,7 @@ static int recover_saved_edit(int state_before_save,
 
 struct delayed {
   struct bridge bridge;
+  enum sync_outcome cleanup_sync;
   int kind, phase, ticks, version;
   sl_queue_request_id_t original;
   int slave;
@@ -2846,7 +2847,12 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
   change.entries = &entry;
   change.count = change.total_count = 1;
   change.request_id = id;
-  CHECK(sl_queue_backend_update(d->bridge.sl, &change) == SL_OK);
+  if (hold && d->cleanup_sync == SYNC_RECONNECT)
+    CHECK(snapshot(d->bridge.sl, revision, &entry, 1) == SL_OK);
+  else
+    CHECK(sl_queue_backend_update(d->bridge.sl, &change) == SL_OK);
+  if (hold && d->cleanup_sync != SYNC_SNAPSHOT)
+    return 0; /* The cancelled acquisition was already acknowledged. */
   memset(&result, 0, sizeof(result));
   result.request_id = id;
   result.item_id = entry.id;
@@ -3003,13 +3009,61 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
       CHECK(draft.id && draft.held && b->calls == 2);
     CHECK(sl_suspend(sl) == SL_OK);
     d->phase = 7;
+  } else if (d->phase == 11) {
+    CHECK(!draft.id && !*sl_buffer(sl) && b->calls == 4 &&
+          b->request.operation == SL_QUEUE_SYNCHRONIZE);
+    if (d->cleanup_sync == SYNC_REJECTED) {
+      sl_queue_result_t result = {0};
+      sl_queue_change_t state = {0};
+      result.request_id = b->request.request_id;
+      result.status = SL_QUEUE_REJECTED;
+      CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      state.kind = SL_QUEUE_STATE;
+      state.request_id = d->original;
+      state.previous_revision = "q1";
+      state.revision = "q2";
+      state.total_count = 1;
+      CHECK(sl_queue_backend_update(sl, &state) == SL_OK);
+      ++d->version;
+    } else if (d->cleanup_sync == SYNC_RECONNECT) {
+      sl_queue_change_t lost = {0};
+      lost.kind = SL_QUEUE_DISCONNECTED;
+      CHECK(sl_queue_backend_update(sl, &lost) == SL_OK);
+    }
+    d->phase = 12;
+  } else if (d->phase == 12) {
+    sl_queue_backend_info_t info;
+    CHECK(sl_queue_backend_info(sl, &info) == SL_OK && info.pending_count == 1);
+    CHECK(!delayed_result(d, 0, 1));
+    if (d->cleanup_sync == SYNC_EARLY_DELTA) {
+      /* Ownership changed again in the same watch. Never release a
+       * replacement hold or retain the completed acquisition. */
+      sl_queue_entry_t entry = {0};
+      sl_queue_change_t change = {0};
+      entry.id = "delayed";
+      entry.revision = "v3";
+      entry.text = "replacement";
+      entry.edit_held = entry.held = 1;
+      entry.edit_token = "new-owner";
+      change.kind = SL_QUEUE_UPSERT;
+      change.previous_revision = "q2";
+      change.revision = "q3";
+      change.entries = &entry;
+      change.count = change.total_count = 1;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    }
+    d->phase = 4;
   } else if (d->phase == 4) {
     CHECK(!draft.id && !*sl_buffer(sl));
-    if (d->kind >= 3) {
+    if (d->cleanup_sync == SYNC_EARLY_DELTA) {
+      sl_queue_backend_info_t info;
+      CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count &&
+            !b->aborts);
+    } else if (d->kind >= 3) {
       sl_queue_result_t result;
-      if (b->request.operation != SL_QUEUE_ABORT_EDIT)
-        return 0;
-      CHECK(b->calls == 4 && b->stops == 1 && !strcmp(b->token, "owned"));
+      CHECK(b->request.operation == SL_QUEUE_ABORT_EDIT);
+      CHECK(b->calls == 4 + (d->cleanup_sync != SYNC_SNAPSHOT) &&
+            b->stops == 1 && !strcmp(b->token, "owned"));
       memset(&result, 0, sizeof(result));
       result.request_id = b->request.request_id;
       CHECK(delayed_result(d, result.request_id, 0) == 0);
@@ -3044,7 +3098,7 @@ static int deferred_control(sl_t *sl, sl_key_t key, void *context,
       key == SL_KEY_ALT_BASE + 'q' ? SL_KEY_ACTION_SUSPEND : SL_KEY_ACTION_PASS;
   return SL_OK;
 }
-static int delayed_edit(int kind) {
+static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
   struct delayed *d = calloc(1, sizeof(*d));
   sl_prompt_source_t source;
   struct winsize size;
@@ -3052,6 +3106,7 @@ static int delayed_edit(int kind) {
   pid_t drainer = -1;
   CHECK(d);
   d->kind = kind;
+  d->cleanup_sync = cleanup_sync;
   if (kind >= 7)
     fprintf(stderr, "Deferred edit reconciliation case %d\n", kind);
   if (kind == 5) {
@@ -3122,8 +3177,20 @@ static int delayed_edit(int kind) {
     memset(&stopped, 0, sizeof(stopped));
     stopped.request_id = d->bridge.stop_id;
     CHECK(sl_queue_backend_result(d->bridge.sl, &stopped) == SL_OK);
-    CHECK(delayed_result(d, d->original, kind >= 3) == 0);
-    d->phase = 4;
+    if (cleanup_sync != SYNC_SNAPSHOT) {
+      sl_queue_result_t acquired = {0};
+      acquired.request_id = d->original;
+      acquired.item_id = "delayed";
+      acquired.item_revision = cleanup_sync == SYNC_REJECTED ? "v3" : "v2";
+      acquired.edit_token = "owned";
+      CHECK(sl_queue_backend_result(d->bridge.sl, &acquired) == SL_OK);
+      d->bridge.reject_sync =
+          cleanup_sync == SYNC_REFUSED || cleanup_sync == SYNC_EARLY_DELTA;
+      d->phase = 11;
+    } else {
+      CHECK(delayed_result(d, d->original, kind >= 3) == 0);
+      d->phase = 4;
+    }
     CHECK(!sl_next_prompt(d->bridge.sl, "> ", &source) && !d->bridge.failed);
     CHECK(d->phase == 5 &&
           sl_last_readline_status(d->bridge.sl) == SL_READLINE_EOF);
@@ -3711,6 +3778,10 @@ static int native_history(void) {
   return 0;
 }
 
+static int delayed_edit(int kind) {
+  return delayed_edit_case(kind, SYNC_SNAPSHOT);
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "review-revision"))
     return review_revision();
@@ -3782,6 +3853,10 @@ int main(int argc, char **argv) {
          native_edit(EDIT_BOUND) || native_edit(EDIT_SUPERSEDED) ||
          delayed_edit(0) || delayed_edit(1) || delayed_edit(2) ||
          delayed_edit(3) || delayed_edit(4) ||
+         delayed_edit_case(3, SYNC_REFUSED) ||
+         delayed_edit_case(4, SYNC_REJECTED) ||
+         delayed_edit_case(3, SYNC_RECONNECT) ||
+         delayed_edit_case(3, SYNC_EARLY_DELTA) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(1, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REFUSED, SYNC_SNAPSHOT) ||

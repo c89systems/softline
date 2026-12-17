@@ -82,8 +82,19 @@ unsigned long sl_form_cycle_id(sl_t *editor) {
   return target ? target->serial : 0;
 }
 
-void sl_form_cycle(sl_t *editor, int to_queue) {
-  sl_form_set_active(editor->impl, to_queue ? NULL : cycle_target(editor));
+int sl_form_cycle(sl_t *editor, unsigned long serial) {
+  sl_impl_t *impl = editor->impl;
+  sl_form_live_t *form = NULL;
+  /* A watch can extend the list while Alt-A is wrapping to its head.
+   * Resolve the original destination, even if it is no longer next. */
+  if (serial) {
+    for (form = impl->forms; form && form->serial != serial; form = form->next)
+      ;
+    if (!form)
+      return 0;
+  }
+  sl_form_set_active(impl, form);
+  return 1;
 }
 
 void sl_form_apply_pending_focus(sl_t *editor) {

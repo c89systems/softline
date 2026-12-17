@@ -272,7 +272,9 @@ replacing the item does not transfer focus to the replacement.
 If no approval was present when the read began,
 a newly arrived one requires a fresh Alt-A, even at an empty prompt.
 Form navigation also targets the specific request that was next when the
-read began. If the host closes it, Softline discards Alt-A and its buffered
+read began. When Alt-A wraps from the last form to the first, appending
+a form during that read keeps the first form as the destination.
+If the host closes the destination, Softline discards Alt-A and its buffered
 input, even if the host reuses the same request ID.
 In the dialog, use h/l or Left/Right to select Approve or
 Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.

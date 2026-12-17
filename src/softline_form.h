@@ -37,7 +37,7 @@ void sl_form_detach(sl_form_live_t *form);
 int sl_form_editing(const sl_form_live_t *form);
 const sl_form_action_t *sl_form_answer_action(const sl_form_request_t *request);
 unsigned long sl_form_cycle_id(sl_t *editor);
-void sl_form_cycle(sl_t *editor, int to_queue);
+int sl_form_cycle(sl_t *editor, unsigned long serial);
 void sl_form_apply_pending_focus(sl_t *editor);
 void sl_form_prepare_question(sl_form_live_t *form, int width);
 int sl_form_key(sl_t *editor, int key, char *bytes, size_t length);

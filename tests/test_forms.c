@@ -732,6 +732,7 @@ static int focus_response(void *context, const sl_form_result_t *result) {
 enum boundary_kind {
   WITHDRAW_IDLE,
   WITHDRAW_NEXT_FORM,
+  APPEND_WHILE_CYCLING,
   SUSPEND_PASTE,
   SUSPEND_PASTE_REACQUIRE,
   CANCEL_PASTE_REACQUIRE,
@@ -777,6 +778,12 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
   CHECK(read(event->fd, &ch, 1) == 1);
   if (ch == 'k')
     return sl_cancel(editor);
+  if (ch == 'a') {
+    CHECK(sl_form_open(editor, &preset_question, focus_response, NULL,
+                       &input->host, &input->host.preset) == SL_OK);
+    CHECK(write(input->host.master, "\033alx", 4) == 4);
+    return SL_OK;
+  }
   if (ch == 'c') {
     sl_form_close(input->host.question);
     input->host.question = NULL;
@@ -807,11 +814,16 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
   const char *keys;
   switch (input->phase++) {
   case 0:
-    keys = input->kind == CANCEL_PASTE_REACQUIRE ? "draft\033a\033[200~lost"
-           : paste                               ? "\033[200~start"
-                                                 : "draft\033a";
+    keys = input->kind == APPEND_WHILE_CYCLING     ? "draft\033a\033a"
+           : input->kind == CANCEL_PASTE_REACQUIRE ? "draft\033a\033[200~lost"
+           : paste                                 ? "\033[200~start"
+                                                   : "draft\033a";
     break;
   case 1:
+    if (input->kind == APPEND_WHILE_CYCLING) {
+      CHECK(write(input->signal, "a", 1) == 1);
+      return 0;
+    }
     if (input->kind == CANCEL_PASTE_REACQUIRE) {
       CHECK(write(input->signal, "k", 1) == 1);
       return 0;
@@ -847,6 +859,13 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     host->provider = NULL;
     return 0;
   case 2:
+    if (input->kind == APPEND_WHILE_CYCLING) {
+      /* Alt-A from the last question targeted the first confirmation
+       * before the watch extended the list. Keep the following answer. */
+      CHECK(host->responses == 1 && !strcmp(sl_buffer(editor), "draft"));
+      keys = "!\r";
+      break;
+    }
     if (input->kind == WITHDRAW_PASTE_TIMEOUT) {
       /* Wait for another idle tick after the escape deadline. */
       return 0;
@@ -902,7 +921,7 @@ static int form_input_boundary(enum boundary_kind kind) {
   sl_watch_id_t watch;
   int reacquire =
       kind == SUSPEND_PASTE_REACQUIRE || kind == CANCEL_PASTE_REACQUIRE;
-  int cycle = kind == WITHDRAW_NEXT_FORM;
+  int cycle = kind == WITHDRAW_NEXT_FORM || kind == APPEND_WHILE_CYCLING;
   int slave, signal[2], paste = boundary_paste(kind);
   const char *expected = cancel_chat_paste(kind) || submit_chat_paste(kind)
                              ? "!"
@@ -930,8 +949,9 @@ static int form_input_boundary(enum boundary_kind kind) {
   if (cycle) {
     CHECK(sl_form_open(editor, &question, focus_response, NULL, &input.host,
                        &input.host.question) == SL_OK);
-    CHECK(sl_form_open(editor, &preset_question, focus_response, NULL,
-                       &input.host, &input.host.preset) == SL_OK);
+    if (kind == WITHDRAW_NEXT_FORM)
+      CHECK(sl_form_open(editor, &preset_question, focus_response, NULL,
+                         &input.host, &input.host.preset) == SL_OK);
   }
   CHECK(sl_watch_add(editor, signal[0], SL_WATCH_READ, boundary_watch, &input,
                      &watch) == SL_OK);
@@ -976,6 +996,7 @@ static int form_input_boundary(enum boundary_kind kind) {
     sl_free_string(editor, line);
   }
   sl_form_close(input.host.preset);
+  sl_form_close(input.host.question);
   sl_form_close(input.host.provider);
   if (!reacquire)
     CHECK(sl_output_stream_end(editor) == SL_OK);
@@ -1364,6 +1385,7 @@ static int host_form_focus(int live_output) {
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
   failures += form_input_boundary(WITHDRAW_NEXT_FORM);
+  failures += form_input_boundary(APPEND_WHILE_CYCLING);
   failures += form_input_boundary(SUSPEND_PASTE);
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
   failures += form_input_boundary(CANCEL_PASTE_REACQUIRE);

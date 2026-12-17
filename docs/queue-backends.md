@@ -217,7 +217,10 @@ A host focus request waits for deferred input and any unfinished paste, even
 if the backend acknowledges the operation midway through the paste.
 Producer output continues directly to the terminal. Cancelling clears
 the deferred edit intent and releases a hold acknowledged after cancellation;
-it cannot reopen the cancelled editor.
+it cannot reopen the cancelled editor. If synchronization fails before the
+hold arrives, Softline retains the acquisition for cleanup. A matching
+subscription update or reconnect snapshot releases the exact owned hold
+with `ABORT_EDIT`. A fresh snapshot without the hold ends cleanup.
 
 Custom control bindings still run while a hold is pending, so a host can
 suspend or leave the frontend without waiting for an acknowledgement. A

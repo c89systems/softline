@@ -729,20 +729,30 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     changed_item = change->item_id;
   for (index = 0; index < backend->pending_count; ++index) {
     backend_pending_t *pending = backend->pending + index;
-    /* A save can cause a queue-wide change before its item delta arrives. */
+    int acquisition = pending->value.operation == SL_QUEUE_BEGIN_EDIT;
+    int same_item = changed_item && (acquisition || pending->want_approve) &&
+                    !strcmp(changed_item, pending->value.item_id);
+    /* A save or acquisition can cause a queue-wide change before its
+     * item delta arrives. Only the item can confirm the edit hold. */
     if (pending->value.request_id == change->request_id &&
-        (!pending->want_approve ||
-         (changed_item && !strcmp(changed_item, pending->value.item_id)))) {
+        ((!pending->want_approve && !acquisition) || same_item)) {
       pending->seen = 1;
       if (pending->value.operation == SL_QUEUE_OFFER &&
           change->kind == SL_QUEUE_UPSERT && count > backend->count &&
           !pending->offered_id)
         pending->offered_id = entries[change->index].local_id;
     }
-    if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
-        pending->status == SL_QUEUE_ACCEPTED &&
-        (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
-         pending->sync_requested || pending->await_reconnect_snapshot))
+    if (pending->pending || pending->status != SL_QUEUE_ACCEPTED)
+      continue;
+    /* Untagged subscription updates can expose and then supersede the
+     * acquired revision before the next pump. Record it while visible. */
+    if (acquisition && same_item &&
+        (change->kind == SL_QUEUE_REMOVE ||
+         !strcmp(change->entries[0].revision, pending->result_revision)))
+      pending->seen = 1;
+    if (change->kind == SL_QUEUE_SNAPSHOT &&
+        (acquisition || pending->sync_requested ||
+         pending->await_reconnect_snapshot))
       pending->seen = 1;
   }
   entries_free(backend->entries, backend->count);
@@ -826,9 +836,12 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
         request_remove(backend, index--);
         continue;
       }
-      /* The save already succeeded. Reconcile only the remaining approval. */
+      /* Accepted saves and cancelled acquisitions have known outcomes.
+       * The reconnect snapshot settles the remaining approval or release. */
       pending->await_reconnect_snapshot = awaiting_approval(pending);
-      if (pending->await_reconnect_snapshot)
+      if (pending->await_reconnect_snapshot ||
+          (pending->abandoned && !pending->pending &&
+           pending->status == SL_QUEUE_ACCEPTED))
         continue;
       if (pending->pending || pending->status == SL_QUEUE_ACCEPTED) {
         pending->pending = 0;
@@ -1513,6 +1526,12 @@ pump:
         (void)error(self, SL_ERROR_CONFLICT,
                     "backend item changed before editing could open");
         request_remove(backend, index--);
+        redraw = 1;
+      } else if (pending->abandoned) {
+        /* Cancellation owes the owner an ABORT_EDIT. A failed query
+         * cannot disprove a hold still in flight on the subscription. */
+        if (!pending->sync_requested)
+          (void)wait_for_snapshot(self, pending);
       } else if (!wait_for_snapshot(self, pending))
         request_remove(backend, index--);
       continue;
