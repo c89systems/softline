@@ -89,6 +89,8 @@ typedef struct sl_prompt_queue {
   void *policy_userdata;
 } sl_prompt_queue_t;
 
+sl_prompt_id_t sl_prompt_queue_approval_head(const sl_prompt_queue_t *queue);
+
 typedef struct sl_backend sl_backend_t;
 typedef struct sl_image sl_image_t;
 

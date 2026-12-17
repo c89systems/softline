@@ -429,7 +429,7 @@ static void sl_invalidate_approval(sl_prompt_queue_t *queue,
                                    sl_prompt_id_t id) {
   if (queue->approval_preview_id == id)
     queue->approval_preview_id = 0;
-  if (queue->approval_id == id)
+  if (queue->approval_id == id || sl_prompt_queue_approval_head(queue) == id)
     ++queue->approval_epoch;
 }
 
@@ -568,8 +568,7 @@ static void sl_prompt_queue_schedule(sl_impl_t *impl) {
 
 /* Approval order follows arrival identity, including an entry temporarily
  * removed for editing. Requeueing or inserting cannot bypass that decision. */
-static sl_prompt_id_t
-sl_prompt_queue_approval_head(const sl_prompt_queue_t *queue) {
+sl_prompt_id_t sl_prompt_queue_approval_head(const sl_prompt_queue_t *queue) {
   sl_prompt_id_t id = queue->editing.info.held ? queue->editing.info.id : 0;
   int i;
   if (queue->remote) {
@@ -619,6 +618,16 @@ static int sl_prompt_review_index(const sl_impl_t *impl, sl_prompt_id_t id) {
       impl->history_search_active || impl->bracketed_paste)
     return -1;
   return sl_prompt_held_index(impl, id);
+}
+
+/* Alt-A visits the queue only after the last form. Zero means the next
+ * view is not a queue approval, even if a watch later supplies one. */
+static sl_prompt_id_t sl_next_review_approval(const sl_impl_t *impl) {
+  int index;
+  if (impl->forms && (!impl->form || impl->form->next))
+    return 0;
+  index = sl_prompt_review_index(impl, 0);
+  return index < 0 ? 0 : impl->prompt_queue.items[index].info.id;
 }
 
 /* Zero asks the FIFO lookup for its next candidate. It can never identify
@@ -8521,8 +8530,8 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
              sl_transcript_visible(self))
     return SL_OK;
   else if (*key == SL_KEY_ALT_A && (impl->forms || sl_queue_reviewing(impl))) {
-    int after_last = impl->form && !impl->form->next;
-    int queue_index = after_last ? sl_prompt_review_index(impl, 0) : -1;
+    int queue_index =
+        impl->form && review.id ? sl_prompt_review_index(impl, review.id) : -1;
     /* A newly announced form must not intercept a second Alt-A before
      * the queued opener. After cycling, require fresh input in that view. */
     if (!replayed && sl_backend_review_pending(impl))
@@ -8747,6 +8756,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       key = sl_read_paste_input(self, paste_bytes, &paste_len, &idle_read);
     else {
       sl_prompt_id_t offered = 0;
+      sl_prompt_id_t cycle_target;
+      unsigned long before = impl->prompt_queue.approval_epoch;
       if (!in_transcript && !was_in_form && !impl->acquiring_approval_edit) {
         if (impl->prompt_queue.approval_focused)
           review.id = impl->prompt_queue.approval_id;
@@ -8763,19 +8774,20 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
-      if (impl->len && !in_transcript && !review_owner && !was_in_form) {
-        int index = sl_prompt_review_index(impl, 0);
-        review.over_draft = 1;
-        if (index >= 0)
-          modal_target = impl->prompt_queue.items[index].info.id;
+      if (!in_transcript && !review_owner && (was_in_form || impl->len)) {
+        review.over_draft = !was_in_form;
+        modal_target = sl_next_review_approval(impl);
       }
+      cycle_target =
+          offered && !impl->forms && !review_owner ? offered : modal_target;
       key = sl_read_key(self, &idle_read);
       if (key == SL_KEY_ALT_E && offered)
         review.id = offered;
-      /* Alt-A and its typeahead belong to the same FIFO head. If it
-       * vanished during the read, drain just as for an open dialog. */
-      if (key == SL_KEY_ALT_A && modal_target && !impl->forms &&
-          sl_prompt_review_index(impl, modal_target) < 0)
+      /* Neither an inline offer nor a form cycle may redirect typeahead
+       * to a new approval, even if it has the same item ID. */
+      if (key == SL_KEY_ALT_A && (was_in_form || cycle_target) &&
+          (cycle_target != sl_next_review_approval(impl) ||
+           (cycle_target && before != impl->prompt_queue.approval_epoch)))
         impl->draining_dialog = 1;
       /* Continuation-byte reads can dispatch watches too. */
       if ((was_in_form || review_owner || impl->draining_dialog) &&

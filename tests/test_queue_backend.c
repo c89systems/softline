@@ -1044,7 +1044,11 @@ enum {
   REVIEW_LATE,
   REVIEW_LATE_CLEAR,
   REVIEW_LIVE_NEXT,
-  REVIEW_LIVE_LATE
+  REVIEW_LIVE_LATE,
+  CYCLE_NEXT,
+  CYCLE_CHANGED,
+  CYCLE_LATE,
+  INLINE_NEXT
 };
 
 struct deferred_review {
@@ -1349,7 +1353,8 @@ static int change_review_target(sl_t *sl, struct deferred_review *review) {
   change.revision = "q2";
   if (review->modal == REVIEW_EDIT_REMOVED ||
       review->modal == OFFER_EDIT_REMOVED ||
-      review->modal == REVIEW_LIVE_NEXT) {
+      review->modal == REVIEW_LIVE_NEXT || review->modal == CYCLE_NEXT ||
+      review->modal == INLINE_NEXT) {
     change.kind = SL_QUEUE_REMOVE;
     change.item_id = "held";
     change.total_count = 1;
@@ -1541,6 +1546,43 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   int offered = review->modal == OFFER_EDIT_REMOVED ||
                 review->modal == OFFER_EDIT_CHANGED ||
                 review->modal == OFFER_EDIT_SAME;
+  if (review->modal >= CYCLE_NEXT) {
+    static const sl_form_request_t form = {
+        "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
+    int replaced = review->modal == CYCLE_NEXT || review->modal == INLINE_NEXT;
+    int inline_offer = review->modal == INLINE_NEXT;
+    switch (bridge->stage++) {
+    case 0:
+      if (inline_offer)
+        return SL_OK;
+      if (!replaced)
+        CHECK(sl_set_buffer(sl, "draft") == SL_OK);
+      CHECK(sl_form_open(sl, &form, review_response, NULL, review,
+                         &review->form) == SL_OK);
+      CHECK(write(bridge->master, "\033a", 2) == 2);
+      return SL_OK;
+    case 1:
+      CHECK(write(bridge->signal[1], "a", 1) == 1);
+      return SL_OK;
+    case 2:
+      CHECK(!bridge->calls && !review->responses);
+      CHECK(!strcmp(sl_buffer(sl), replaced ? "" : "draft"));
+      /* Fresh keys can cycle to the replacement and approve it. */
+      if (inline_offer)
+        CHECK(write(bridge->master, "\033a\033y", 4) == 4);
+      else
+        CHECK(write(bridge->master, "\033ax", 3) == 3);
+      return SL_OK;
+    case 3:
+      CHECK(!review->responses && bridge->calls == 1 &&
+            bridge->request.operation == SL_QUEUE_APPROVE &&
+            !strcmp(bridge->revision, replaced ? "other1" : "v2"));
+      bridge->stage = 6;
+      return sl_suspend(sl);
+    default:
+      CHECK(0);
+    }
+  }
   if (review->modal == REVIEW_LIVE_NEXT || review->modal == REVIEW_LIVE_LATE) {
     const char *draft = review->modal == REVIEW_LIVE_NEXT ? "draft" : "draftz";
     switch (bridge->stage++) {
@@ -1642,7 +1684,7 @@ static int deferred_review_keys(const char *keys, int modal) {
   sl_watch_id_t watch;
   int slave;
   int watched = modal == REVIEW_RACE || modal == REVIEW_WATCH_REMOVE ||
-                modal == REVIEW_LIVE_NEXT || modal == REVIEW_LIVE_LATE;
+                modal >= REVIEW_LIVE_NEXT;
   review.keys = keys;
   review.modal = modal;
   CHECK(openpty(&bridge->master, &slave, NULL, NULL, &size) == 0);
@@ -1651,12 +1693,13 @@ static int deferred_review_keys(const char *keys, int modal) {
   entries[0].revision = "v1";
   entries[0].text = "Original";
   entries[0].held = modal != REVIEW_LATE && modal != REVIEW_LATE_CLEAR &&
-                    modal != REVIEW_LIVE_LATE;
+                    modal != REVIEW_LIVE_LATE && modal != CYCLE_LATE;
   entries[1].id = "other";
   entries[1].revision = "other1";
   entries[1].text = "Other";
   entries[1].held = modal == REVIEW_NEXT || modal == REVIEW_LIVE_NEXT ||
-                    modal == OFFER_EDIT_REMOVED;
+                    modal == OFFER_EDIT_REMOVED || modal == CYCLE_NEXT ||
+                    modal == INLINE_NEXT;
   CHECK(snapshot(bridge->sl, "q1", entries, 2) == SL_OK);
   if (watched) {
     CHECK(!pipe(bridge->signal));
@@ -1840,6 +1883,11 @@ static int review_change(const char *keys, int remove) {
 
 static int review_revision(void) {
   int remove;
+  int failures = deferred_review_keys("\033ax", CYCLE_NEXT);
+  failures += deferred_review_keys("\033a\033y", CYCLE_CHANGED);
+  failures += deferred_review_keys("\033ax", CYCLE_LATE);
+  failures += deferred_review_keys("\033a\033y", INLINE_NEXT);
+  CHECK(!failures);
   CHECK(!deferred_review_keys("\033a\033a\r", 0));
   CHECK(!deferred_review_keys("\033a\033ax", 0));
   CHECK(!deferred_review_keys("\033a\033a\033[200~", 0));

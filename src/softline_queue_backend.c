@@ -550,6 +550,8 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   sl_prompt_queue_entry_t *items, edited;
   const char *changed_item = NULL;
   sl_prompt_id_t serial = queue->serial;
+  /* The next Alt-A target may be hidden behind a form or draft. */
+  sl_prompt_id_t head = sl_prompt_queue_approval_head(queue);
   size_t index, other, used = 0;
   int editing_index = -1;
   int preview_changed = 0;
@@ -576,13 +578,14 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
         entries[index].automatic_approval_failed =
             before->automatic_approval_failed;
       }
-      if (before->local_id == queue->approval_id ||
+      if (before->local_id == head || before->local_id == queue->approval_id ||
           before->local_id == queue->approval_preview_id) {
         int changed = strcmp(before->value.text, entries[index].value.text) ||
                       before->value.mode != entries[index].value.mode;
         if (before->local_id == queue->approval_preview_id && changed)
           preview_changed = 1;
-        if (before->local_id == queue->approval_id &&
+        if ((before->local_id == head ||
+             before->local_id == queue->approval_id) &&
             (changed ||
              strcmp(before->value.revision, entries[index].value.revision)))
           approval_changed = 1;
