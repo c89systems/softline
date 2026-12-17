@@ -1247,6 +1247,9 @@ enum {
   CYCLE_NEXT,
   CYCLE_CHANGED,
   CYCLE_LATE,
+  CYCLE_FORM_ARRIVAL,
+  DRAFT_FORM_ARRIVAL,
+  INLINE_FORM_ARRIVAL,
   INLINE_NEXT,
   INLINE_LATE
 };
@@ -1255,6 +1258,7 @@ struct deferred_review {
   struct bridge bridge;
   const char *keys;
   sl_form_t *form;
+  sl_form_t *arrival;
   int responses;
   int focus_deferred;
   int typed_after_escape;
@@ -1590,7 +1594,15 @@ static int review_mutation_watch(sl_t *sl, const sl_watch_event_t *event,
   char byte;
   CHECK(read(event->fd, &byte, 1) == 1);
   if (byte == 'a') {
-    CHECK(change_review_target(sl, review) == SL_OK);
+    if (review->modal == CYCLE_FORM_ARRIVAL ||
+        review->modal == DRAFT_FORM_ARRIVAL ||
+        review->modal == INLINE_FORM_ARRIVAL) {
+      static const sl_form_request_t next = {
+          "later", "Service", "Another confirmation?", NULL, 0, NULL, 0};
+      CHECK(sl_form_open(sl, &next, review_response, NULL, review,
+                         &review->arrival) == SL_OK);
+    } else
+      CHECK(change_review_target(sl, review) == SL_OK);
     CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
           (ssize_t)strlen(review->keys));
     return SL_OK;
@@ -1814,14 +1826,17 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     static const sl_form_request_t form = {
         "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
     int replaced = review->modal == CYCLE_NEXT || review->modal == INLINE_NEXT;
-    int inline_offer =
-        review->modal == INLINE_NEXT || review->modal == INLINE_LATE;
+    int inline_offer = review->modal == INLINE_NEXT ||
+                       review->modal == INLINE_LATE ||
+                       review->modal == INLINE_FORM_ARRIVAL;
     switch (bridge->stage++) {
     case 0:
       if (inline_offer)
         return SL_OK;
       if (!replaced)
         CHECK(sl_set_buffer(sl, "draft") == SL_OK);
+      if (review->modal == DRAFT_FORM_ARRIVAL)
+        return SL_OK;
       CHECK(sl_form_open(sl, &form, review_response, NULL, review,
                          &review->form) == SL_OK);
       CHECK(write(bridge->master, "\033a", 2) == 2);
@@ -1830,6 +1845,14 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
       CHECK(write(bridge->signal[1], "a", 1) == 1);
       return SL_OK;
     case 2:
+      if (review->arrival) {
+        CHECK(!review->responses && bridge->calls == 1 &&
+              bridge->request.operation == SL_QUEUE_APPROVE &&
+              !strcmp(bridge->id, "held") && !strcmp(bridge->revision, "v1"));
+        CHECK(!strcmp(sl_buffer(sl), inline_offer ? "" : "draft"));
+        bridge->stage = 6;
+        return sl_suspend(sl);
+      }
       CHECK(!bridge->calls && !review->responses);
       CHECK(!strcmp(sl_buffer(sl), replaced || inline_offer ? "" : "draft"));
       /* Fresh keys can cycle to the replacement and approve it. */
@@ -1976,6 +1999,7 @@ static int deferred_review_keys(const char *keys, int modal) {
         SL_OK);
   CHECK(!sl_readline(bridge->sl, "> "));
   CHECK(!bridge->failed && bridge->stage == (modal ? 6 : 7));
+  sl_form_close(review.arrival);
   sl_form_close(review.form);
   sl_destroy(bridge->sl);
   if (watched) {
@@ -2201,6 +2225,9 @@ static int review_revision(void) {
   int failures = deferred_review_keys("\033ax", CYCLE_NEXT);
   failures += deferred_review_keys("\033a\033y", CYCLE_CHANGED);
   failures += deferred_review_keys("\033ax", CYCLE_LATE);
+  failures += deferred_review_keys("\033ax", CYCLE_FORM_ARRIVAL);
+  failures += deferred_review_keys("\033ax", DRAFT_FORM_ARRIVAL);
+  failures += deferred_review_keys("\033a\033y", INLINE_FORM_ARRIVAL);
   failures += deferred_review_keys("\033a\033y", INLINE_NEXT);
   failures += deferred_review_keys("\033a\033y", INLINE_LATE);
   failures += deferred_review_keys("\033a\033", INLINE_ESCAPE);

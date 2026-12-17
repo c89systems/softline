@@ -8607,9 +8607,10 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
   else if (*key == SL_KEY_ALT_A && (impl->forms || sl_queue_reviewing(impl))) {
     int queue_index =
         impl->form && review.id ? sl_prompt_review_index(impl, review.id) : -1;
-    /* A newly announced form must not intercept a second Alt-A before
-     * the queued opener. After cycling, require fresh input in that view. */
-    if (!replayed && sl_backend_review_pending(impl))
+    /* A form announced during the read cannot intercept a shortcut that
+     * targeted the queue from chat. Keep its normal deferral and bindings. */
+    if (!replayed && ((!impl->form && (review.id || review.inline_id)) ||
+                      sl_backend_review_pending(impl)))
       return SL_OK;
     if (replayed)
       sl_discard_review_input(impl);
@@ -8870,11 +8871,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
        * to a new approval, even if it has the same item ID. */
       if (key == SL_KEY_ALT_A && !in_transcript &&
           !impl->acquiring_approval_edit) {
-        if ((was_in_form || cycle_target) &&
-            cycle_target != sl_next_review_approval(impl))
-          impl->draining_dialog = 1;
-        else if (cycle_target ? before != impl->prompt_queue.approval_epoch
-                              : next_form != sl_form_cycle_id(self))
+        if (cycle_target) {
+          if (before != impl->prompt_queue.approval_epoch ||
+              sl_prompt_review_index(impl, cycle_target) < 0)
+            impl->draining_dialog = 1;
+        } else if (next_form != sl_form_cycle_id(self) ||
+                   (was_in_form && sl_next_review_approval(impl)))
           impl->draining_dialog = 1;
       }
       /* Continuation-byte reads can dispatch watches too. */

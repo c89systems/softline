@@ -264,7 +264,8 @@ A nonempty draft defers new inline questions and shows a passive pending count.
 Alt-A can open the oldest held entry in the review dialog while preserving the
 draft and cursor. Both local and remote queues use the approval that was
 first when Softline began reading Alt-A. This also applies when cycling
-from the last form or focusing an inline offer. If the approval disappears
+from the last form or focusing an inline offer. A form announced during the
+read joins the cycle without intercepting that shortcut. If the approval disappears
 or changes revision during the read, Softline discards the shortcut and
 its buffered input. If no approval was present when the read began,
 a newly arrived one requires a fresh Alt-A, even at an empty prompt.
