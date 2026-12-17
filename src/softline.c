@@ -8774,12 +8774,13 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
-      if (!in_transcript && !review_owner && (was_in_form || impl->len)) {
-        review.over_draft = !was_in_form;
-        modal_target = sl_next_review_approval(impl);
+      if (!in_transcript && !review_owner && !impl->acquiring_approval_edit) {
+        if (was_in_form || impl->len)
+          modal_target = sl_next_review_approval(impl);
+        else if (!impl->forms)
+          review.inline_id = offered ? offered : sl_next_review_approval(impl);
       }
-      cycle_target =
-          offered && !impl->forms && !review_owner ? offered : modal_target;
+      cycle_target = review.inline_id ? review.inline_id : modal_target;
       key = sl_read_key(self, &idle_read);
       if (key == SL_KEY_ALT_E && offered)
         review.id = offered;
@@ -9274,12 +9275,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           sl_prompt_queue_bell(impl);
         break;
       }
-      /* No target over a draft is a no-op, even when a queued editing
-       * command has since emptied the buffer. Only an inline opener can
-       * look up the current head while replaying at an empty prompt. */
+      /* Zero is an absent target, never permission to pick a later arrival.
+       * An inline opener cannot take over a draft created during replay. */
       if (key == SL_KEY_ALT_A &&
-          (review.id || (!review.over_draft && (!replayed || !impl->len)))) {
-        int index = sl_prompt_review_index(impl, review.id);
+          (review.id || (review.inline_id && (!replayed || !impl->len)))) {
+        int index = sl_prompt_review_index(impl, review.id ? review.id
+                                                           : review.inline_id);
         if (index >= 0) {
           /* A deferred opener reserves its dialog even if earlier queued
            * editing keys have since emptied the draft. */

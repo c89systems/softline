@@ -1048,7 +1048,8 @@ enum {
   CYCLE_NEXT,
   CYCLE_CHANGED,
   CYCLE_LATE,
-  INLINE_NEXT
+  INLINE_NEXT,
+  INLINE_LATE
 };
 
 struct deferred_review {
@@ -1550,7 +1551,8 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     static const sl_form_request_t form = {
         "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
     int replaced = review->modal == CYCLE_NEXT || review->modal == INLINE_NEXT;
-    int inline_offer = review->modal == INLINE_NEXT;
+    int inline_offer =
+        review->modal == INLINE_NEXT || review->modal == INLINE_LATE;
     switch (bridge->stage++) {
     case 0:
       if (inline_offer)
@@ -1566,7 +1568,7 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
       return SL_OK;
     case 2:
       CHECK(!bridge->calls && !review->responses);
-      CHECK(!strcmp(sl_buffer(sl), replaced ? "" : "draft"));
+      CHECK(!strcmp(sl_buffer(sl), replaced || inline_offer ? "" : "draft"));
       /* Fresh keys can cycle to the replacement and approve it. */
       if (inline_offer)
         CHECK(write(bridge->master, "\033a\033y", 4) == 4);
@@ -1693,7 +1695,8 @@ static int deferred_review_keys(const char *keys, int modal) {
   entries[0].revision = "v1";
   entries[0].text = "Original";
   entries[0].held = modal != REVIEW_LATE && modal != REVIEW_LATE_CLEAR &&
-                    modal != REVIEW_LIVE_LATE && modal != CYCLE_LATE;
+                    modal != REVIEW_LIVE_LATE && modal != CYCLE_LATE &&
+                    modal != INLINE_LATE;
   entries[1].id = "other";
   entries[1].revision = "other1";
   entries[1].text = "Other";
@@ -1887,6 +1890,7 @@ static int review_revision(void) {
   failures += deferred_review_keys("\033a\033y", CYCLE_CHANGED);
   failures += deferred_review_keys("\033ax", CYCLE_LATE);
   failures += deferred_review_keys("\033a\033y", INLINE_NEXT);
+  failures += deferred_review_keys("\033a\033y", INLINE_LATE);
   CHECK(!failures);
   CHECK(!deferred_review_keys("\033a\033a\r", 0));
   CHECK(!deferred_review_keys("\033a\033ax", 0));

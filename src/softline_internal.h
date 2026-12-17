@@ -339,7 +339,7 @@ typedef struct {
   sl_queue_request_id_t recovery;
   unsigned long epoch;
   unsigned int focus_epoch;
-  int over_draft;
+  sl_prompt_id_t inline_id;
 } sl_review_target_t;
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
                         int binding_done, sl_review_target_t review);

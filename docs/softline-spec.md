@@ -258,8 +258,8 @@ draft and cursor. Both local and remote queues use the approval that was
 first when Softline began reading Alt-A. This also applies when cycling
 from the last form or focusing an inline offer. If the approval disappears
 or changes revision during the read, Softline discards the shortcut and
-its buffered input. An approval that arrives during a form cycle also
-requires a fresh Alt-A.
+its buffered input. If no approval was present when the read began,
+a newly arrived one requires a fresh Alt-A, even at an empty prompt.
 In the dialog, use h/l or Left/Right to select Approve or
 Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.
 Enter neither answers nor submits the draft. Escape restores the draft.
