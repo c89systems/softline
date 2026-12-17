@@ -3161,6 +3161,12 @@ int main(int argc, char **argv) {
     return delayed_edit(5);
   if (argc == 2 && !strcmp(argv[1], "controls")) {
     int failures = delayed_edit(6);
+    /* Only the first two keys (three when cycling) reach the deferred
+     * queue before acknowledgement. The rest are still in the PTY. */
+    failures += deferred_review_keys("\033a\rz\r", REVIEW_NEXT);
+    failures += deferred_review_keys("\033a\033axz\r", 0);
+    failures +=
+        deferred_review_keys("\033a\033[200~lost\033[201~\r", REVIEW_NEXT);
     failures += deferred_review_keys("\033ax\r", REVIEW_LIVE_NEXT);
     failures += deferred_review_keys("\033az", REVIEW_LIVE_LATE);
     failures += deferred_review_keys("\033e", REVIEW_EDIT_REMOVED);

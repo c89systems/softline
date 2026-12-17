@@ -177,8 +177,9 @@ keys retain their order, and subsequent typing edits the draft.
 If the original item loses its place at the head of the approval queue
 while Softline reads or replays Alt-A over a draft, Softline discards the
 dialog input buffered behind Alt-A. Fresh typing resumes at the draft cursor.
-If another deferred Alt-A cycles away from that review, Softline also
-discards the remaining dialog input, including any unfinished paste.
+The same rule applies when another deferred Alt-A cycles away from that
+review. Softline discards both deferred keys and bytes already waiting in
+the terminal. An unfinished paste is discarded through its closing delimiter.
 A new keystroke is required to edit the draft or review another item.
 A host focus request waits for deferred input and any unfinished paste, even
 if the backend acknowledges the operation midway through the paste.

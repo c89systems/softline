@@ -7348,18 +7348,20 @@ static int sl_read_utf8_input(sl_t *self, char first, char *buf, size_t *len) {
   return 0;
 }
 
-static int sl_read_key(sl_t *self, int *idle_read, int drain) {
-  sl_impl_t *impl;
-  char ch;
-  ssize_t n;
-  impl = sl_impl(self);
-  if (!impl)
-    return SL_KEY_NONE;
-  errno = 0;
-  n = sl_read_input_byte(self, &ch, drain ? 0 : -1);
+/* Both keys and paste bytes can straddle the deferred queue and the TTY.
+ * A quiet terminal ends the drain, but only the paste delimiter ends paste. */
+static ssize_t sl_read_key_start(sl_t *self, char *ch, int *idle_read) {
+  sl_impl_t *impl = sl_impl(self);
+  ssize_t n = sl_read_input_byte(self, ch, impl->draining_dialog ? 0 : -1);
   /* A watch can end this read before checking the terminal for input. */
   *idle_read = n == 0 && !impl->request_submit && !impl->request_cancel &&
                !impl->request_suspend;
+  return n;
+}
+
+static int sl_read_key(sl_t *self, int *idle_read) {
+  char ch;
+  ssize_t n = sl_read_key_start(self, &ch, idle_read);
   if (n <= 0)
     return SL_KEY_NONE;
   if (ch != '\033')
@@ -7480,18 +7482,14 @@ static int sl_read_key(sl_t *self, int *idle_read, int drain) {
   return SL_KEY_UNKNOWN;
 }
 
-static int sl_read_paste_input(sl_t *self, char *buf, size_t *len) {
-  sl_impl_t *impl;
+static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
+                               int *idle_read) {
   static const char paste_end[] = "\033[201~";
   char ch;
   ssize_t n;
   size_t i;
-  impl = sl_impl(self);
-  if (!impl || !buf || !len)
-    return SL_KEY_NONE;
   *len = 0;
-  errno = 0;
-  n = sl_read_input_byte(self, &ch, -1);
+  n = sl_read_key_start(self, &ch, idle_read);
   if (n <= 0)
     return SL_KEY_NONE;
   if (!ch)
@@ -8476,6 +8474,7 @@ static void sl_discard_review_input(sl_impl_t *impl) {
   if (sl_backend_reading_paste(impl))
     impl->form_paste = SL_FORM_PASTE_DISCARD;
   sl_backend_discard_keys(impl);
+  impl->draining_dialog = 1;
 }
 
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
@@ -8722,7 +8721,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       replayed = 1;
     else if (impl->form_paste || impl->bracketed_paste ||
              (waiting_edit && sl_backend_reading_paste(impl)))
-      key = sl_read_paste_input(self, paste_bytes, &paste_len);
+      key = sl_read_paste_input(self, paste_bytes, &paste_len, &idle_read);
     else {
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
@@ -8733,7 +8732,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         if (index >= 0)
           modal_target = impl->prompt_queue.items[index].info.id;
       }
-      key = sl_read_key(self, &idle_read, impl->draining_dialog);
+      key = sl_read_key(self, &idle_read);
       /* Alt-A and its typeahead belong to the same FIFO head. If it
        * vanished during the read, drain just as for an open dialog. */
       if (key == SL_KEY_ALT_A && modal_target && !impl->forms &&
