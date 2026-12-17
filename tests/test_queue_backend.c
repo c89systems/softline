@@ -49,7 +49,8 @@ enum sync_outcome {
   SYNC_GAP_SKIPPED_SAVE,
   SYNC_GAP_BEFORE_ACK,
   SYNC_EARLY_SNAPSHOT,
-  SYNC_EARLY_DELTA
+  SYNC_EARLY_DELTA,
+  SYNC_HOLD_BEFORE_ACK
 };
 
 enum edit_case {
@@ -2862,6 +2863,25 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
   return 0;
 }
 
+static int replace_delayed_hold(sl_t *sl) {
+  /* Ownership changed again in the same watch. Never release a
+   * replacement hold or retain the completed acquisition. */
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  entry.id = "delayed";
+  entry.revision = "v3";
+  entry.text = "replacement";
+  entry.edit_held = entry.held = 1;
+  entry.edit_token = "new-owner";
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q2";
+  change.revision = "q3";
+  change.entries = &entry;
+  change.count = change.total_count = 1;
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  return 0;
+}
+
 static const char *delayed_expected(const struct delayed *d) {
   if (d->kind == 5)
     return d->paste + 6;
@@ -3036,29 +3056,23 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
     CHECK(sl_queue_backend_info(sl, &info) == SL_OK && info.pending_count == 1);
     CHECK(!delayed_result(d, 0, 1));
     if (d->cleanup_sync == SYNC_EARLY_DELTA) {
-      /* Ownership changed again in the same watch. Never release a
-       * replacement hold or retain the completed acquisition. */
-      sl_queue_entry_t entry = {0};
-      sl_queue_change_t change = {0};
-      entry.id = "delayed";
-      entry.revision = "v3";
-      entry.text = "replacement";
-      entry.edit_held = entry.held = 1;
-      entry.edit_token = "new-owner";
-      change.kind = SL_QUEUE_UPSERT;
-      change.previous_revision = "q2";
-      change.revision = "q3";
-      change.entries = &entry;
-      change.count = change.total_count = 1;
-      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      CHECK(!replace_delayed_hold(sl));
     }
     d->phase = 4;
   } else if (d->phase == 4) {
     CHECK(!draft.id && !*sl_buffer(sl));
-    if (d->cleanup_sync == SYNC_EARLY_DELTA) {
+    if (d->cleanup_sync == SYNC_EARLY_DELTA ||
+        d->cleanup_sync == SYNC_HOLD_BEFORE_ACK) {
+      sl_queue_request_t offer = {0};
       sl_queue_backend_info_t info;
       CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count &&
             !b->aborts);
+      if (d->cleanup_sync == SYNC_HOLD_BEFORE_ACK)
+        CHECK(b->calls ==
+              3); /* The ordered updates already settled the hold. */
+      offer.operation = SL_QUEUE_OFFER;
+      offer.text = "next prompt";
+      CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
     } else if (d->kind >= 3) {
       sl_queue_result_t result;
       CHECK(b->request.operation == SL_QUEUE_ABORT_EDIT);
@@ -3179,14 +3193,19 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
     CHECK(sl_queue_backend_result(d->bridge.sl, &stopped) == SL_OK);
     if (cleanup_sync != SYNC_SNAPSHOT) {
       sl_queue_result_t acquired = {0};
+      if (cleanup_sync == SYNC_HOLD_BEFORE_ACK) {
+        CHECK(!delayed_result(d, 0, 1));
+        CHECK(!replace_delayed_hold(d->bridge.sl));
+      }
       acquired.request_id = d->original;
       acquired.item_id = "delayed";
       acquired.item_revision = cleanup_sync == SYNC_REJECTED ? "v3" : "v2";
       acquired.edit_token = "owned";
       CHECK(sl_queue_backend_result(d->bridge.sl, &acquired) == SL_OK);
-      d->bridge.reject_sync =
-          cleanup_sync == SYNC_REFUSED || cleanup_sync == SYNC_EARLY_DELTA;
-      d->phase = 11;
+      d->bridge.reject_sync = cleanup_sync == SYNC_REFUSED ||
+                              cleanup_sync == SYNC_EARLY_DELTA ||
+                              cleanup_sync == SYNC_HOLD_BEFORE_ACK;
+      d->phase = cleanup_sync == SYNC_HOLD_BEFORE_ACK ? 4 : 11;
     } else {
       CHECK(delayed_result(d, d->original, kind >= 3) == 0);
       d->phase = 4;
@@ -3857,6 +3876,7 @@ int main(int argc, char **argv) {
          delayed_edit_case(4, SYNC_REJECTED) ||
          delayed_edit_case(3, SYNC_RECONNECT) ||
          delayed_edit_case(3, SYNC_EARLY_DELTA) ||
+         delayed_edit_case(3, SYNC_HOLD_BEFORE_ACK) ||
          recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(1, APPROVAL_ACCEPTED, SYNC_SNAPSHOT) ||
          recover_saved_edit(0, APPROVAL_REFUSED, SYNC_SNAPSHOT) ||

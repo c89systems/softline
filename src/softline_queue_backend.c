@@ -28,7 +28,7 @@ typedef struct {
   int sync_requested, await_reconnect_snapshot;
   int deferred_approval;
   sl_prompt_id_t offered_id;
-  char observed_revision[TOKEN_CAP];
+  char observed_revision[TOKEN_CAP], observed_token[TOKEN_CAP];
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
 } backend_pending_t;
@@ -578,6 +578,11 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   if (awaiting_approval(pending) &&
       !strcmp(pending->observed_revision, pending->result_revision))
     pending->seen = 1;
+  if (result->status == SL_QUEUE_ACCEPTED &&
+      pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
+      !strcmp(pending->observed_revision, revision) &&
+      !strcmp(pending->observed_token, edit_token))
+    pending->seen = 1;
   if (pending->value.operation == SL_QUEUE_SYNCHRONIZE &&
       result->status != SL_QUEUE_ACCEPTED) {
     backend->sync_pending = 0;
@@ -766,9 +771,9 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     backend->needs_sync = 0;
     backend->sync_pending = 0;
   }
-  /* Ordered item observations and END_EDIT results arrive independently.
-   * Keep the first unlocked revision of the submitted text until the result
-   * identifies it. Later updates may supersede it before the next pump. */
+  /* Ordered item updates can precede their independent edit results.
+   * Keep the first owned hold or unlocked save until the result identifies
+   * it, even if a later update supersedes it before the next pump. */
   if (change->kind != SL_QUEUE_STATE) {
     for (index = 0; index < backend->pending_count; ++index) {
       backend_pending_t *pending = backend->pending + index;
@@ -778,6 +783,20 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
       if (pending->pending && pending->value.operation == SL_QUEUE_WITHDRAW)
         mark_withdrawal(find(backend, pending->value.item_id), &pending->value,
                         0);
+      if (pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
+          (pending->pending || pending->status == SL_QUEUE_UNKNOWN) &&
+          !pending->observed_revision[0] && change->kind != SL_QUEUE_REMOVE) {
+        item = change->kind == SL_QUEUE_UPSERT
+                   ? entries + change->index
+                   : find(backend, pending->value.item_id);
+        if (item && item->value.edit_token &&
+            !strcmp(item->value.id, pending->value.item_id)) {
+          memcpy(pending->observed_revision, item->value.revision,
+                 strlen(item->value.revision) + 1);
+          memcpy(pending->observed_token, item->value.edit_token,
+                 strlen(item->value.edit_token) + 1);
+        }
+      }
       if (!pending->want_approve)
         continue;
       item = find(backend, pending->value.item_id);
@@ -831,6 +850,12 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
       backend_pending_t *pending = backend->pending + index;
       pending->sync_requested = 0;
       pending->seen = 0;
+      /* Edit ownership is attachment-specific. An earlier subscription's
+       * observation cannot settle a hold after reconnect. */
+      if (pending->value.operation == SL_QUEUE_BEGIN_EDIT) {
+        pending->observed_revision[0] = 0;
+        pending->observed_token[0] = 0;
+      }
       if (pending->value.operation == SL_QUEUE_SYNCHRONIZE ||
           pending->value.operation == SL_QUEUE_RESOLVE) {
         request_remove(backend, index--);

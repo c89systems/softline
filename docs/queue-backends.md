@@ -220,7 +220,11 @@ the deferred edit intent and releases a hold acknowledged after cancellation;
 it cannot reopen the cancelled editor. If synchronization fails before the
 hold arrives, Softline retains the acquisition for cleanup. A matching
 subscription update or reconnect snapshot releases the exact owned hold
-with `ABORT_EDIT`. A fresh snapshot without the hold ends cleanup.
+with `ABORT_EDIT`. A fresh snapshot without the hold ends cleanup. If the
+subscription shows the owned hold and then replaces it before acknowledgement,
+Softline matches the recorded revision and token against the result and
+frees the request slot without releasing the replacement hold. Disconnecting
+invalidates those observations because edit ownership is attachment-specific.
 
 Custom control bindings still run while a hold is pending, so a host can
 suspend or leave the frontend without waiting for an acknowledgement. A
