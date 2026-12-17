@@ -1266,6 +1266,7 @@ static tcflag_t sl_native_output_flags(tcflag_t flags) {
 static int sl_enable_raw(sl_t *self) {
   sl_impl_t *impl;
   struct termios raw, output;
+  int resume_paste;
   impl = sl_impl(self);
   if (!impl)
     return -1;
@@ -1297,8 +1298,14 @@ static int sl_enable_raw(sl_t *self) {
     return -1;
   }
   impl->raw_active = 1;
+  /* A suspended paste still owns the unread suffix, including its closing
+   * delimiter. Flushing here would leave the editor in paste mode. */
+  resume_paste =
+      impl->readline_suspended && (impl->bracketed_paste || impl->form_paste ||
+                                   sl_backend_reading_paste(impl));
   if (sl_tty_setattr(impl->input_fd,
-                     impl->terminal_active || impl->terminal_recovery_pending
+                     impl->terminal_active || impl->terminal_recovery_pending ||
+                             resume_paste
                          ? TCSANOW
                          : TCSAFLUSH,
                      &raw) != 0) {

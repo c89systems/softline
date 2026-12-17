@@ -728,6 +728,7 @@ static int focus_response(void *context, const sl_form_result_t *result) {
 enum boundary_kind {
   WITHDRAW_IDLE,
   SUSPEND_PASTE,
+  SUSPEND_PASTE_REACQUIRE,
   WITHDRAW_BETWEEN_READS,
   WITHDRAW_PASTE_BETWEEN_READS
 };
@@ -750,7 +751,8 @@ static int suspend_paste(sl_t *editor, const sl_watch_event_t *event,
 
 static int boundary_step(sl_t *editor, struct input_boundary *input) {
   struct focus_host *host = &input->host;
-  int paste = input->kind == SUSPEND_PASTE;
+  int paste =
+      input->kind == SUSPEND_PASTE || input->kind == SUSPEND_PASTE_REACQUIRE;
   const char *keys;
   switch (input->phase++) {
   case 0:
@@ -773,6 +775,8 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     host->provider = NULL;
     return 0;
   case 2:
+    if (input->kind == SUSPEND_PASTE_REACQUIRE)
+      return 0;
     /* Let the resumed editor poll once before delivering the suffix. */
     keys = paste ? "lx\rend\033[201~" : "!\r";
     break;
@@ -801,7 +805,8 @@ static int form_input_boundary(enum boundary_kind kind) {
   struct winsize size = {18, 72, 0, 0};
   sl_config_t config;
   sl_watch_id_t watch;
-  int slave, signal[2], paste = kind == SUSPEND_PASTE;
+  int reacquire = kind == SUSPEND_PASTE_REACQUIRE;
+  int slave, signal[2], paste = kind == SUSPEND_PASTE || reacquire;
   const char *expected = paste                   ? "startlx\nend!"
                          : kind == WITHDRAW_IDLE ? "draft!"
                                                  : "!";
@@ -814,16 +819,26 @@ static int form_input_boundary(enum boundary_kind kind) {
   sl_config_init(&config);
   config.input_fd = config.output_fd = slave;
   editor = sl_create_with_config(&config);
-  CHECK(editor && sl_output_stream_begin(editor) == SL_OK);
+  CHECK(editor && (reacquire || sl_output_stream_begin(editor) == SL_OK));
   CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
                      &input.host.provider) == SL_OK);
   CHECK(sl_watch_add(editor, signal[0], SL_WATCH_READ, suspend_paste, &input,
                      &watch) == SL_OK);
   CHECK(sl_set_idle_callback(editor, boundary_idle, &input) == SL_OK);
-  if (paste)
+  if (paste) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_SUSPENDED);
-  else if (kind != WITHDRAW_IDLE) {
+    if (reacquire) {
+      /* No stream owns raw mode here. Wait until the terminal has received
+       * the suffix before allowing readline to reacquire the TTY. */
+      static const char suffix[] = "lx\nend\033[201~";
+      struct pollfd ready = {slave, POLLIN, 0};
+      CHECK(write(input.host.master, suffix, sizeof(suffix) - 1) ==
+            (ssize_t)sizeof(suffix) - 1);
+      CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+      input.phase = 3;
+    }
+  } else if (kind != WITHDRAW_IDLE) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_CANCELLED);
     sl_form_close(input.host.provider);
@@ -834,7 +849,8 @@ static int form_input_boundary(enum boundary_kind kind) {
         input.host.responses == paste);
   sl_free_string(editor, line);
   sl_form_close(input.host.provider);
-  CHECK(sl_output_stream_end(editor) == SL_OK);
+  if (!reacquire)
+    CHECK(sl_output_stream_end(editor) == SL_OK);
   sl_destroy(editor);
   close(signal[0]);
   close(signal[1]);
@@ -1185,6 +1201,7 @@ static int host_form_focus(int live_output) {
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
   failures += form_input_boundary(SUSPEND_PASTE);
+  failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
   failures += form_input_boundary(WITHDRAW_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_BETWEEN_READS);
   return failures || web_forms() || native_forms(0) || native_forms(1) ||
