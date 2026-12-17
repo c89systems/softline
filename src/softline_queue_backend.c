@@ -15,6 +15,8 @@ typedef struct {
   sl_prompt_id_t local_id;
   int64_t display_started;
   sl_queue_request_id_t withdrawal_id;
+  sl_queue_request_id_t waiting_withdrawal_id;
+  char waiting_withdrawal_revision[TOKEN_CAP];
   saved_approval_t approval;
 } backend_entry_t;
 
@@ -303,9 +305,18 @@ static int ordinary_slot_available(const sl_backend_t *backend) {
 /* An accepted withdrawal can precede REMOVE. Both the initial handoff
  * and a later resolution suppress only the requested revision. */
 static void mark_withdrawal(backend_entry_t *entry,
-                            const sl_queue_request_t *request) {
-  if (entry && !strcmp(entry->value.revision, request->item_revision))
+                            const sl_queue_request_t *request, int accepted) {
+  if (!entry)
+    return;
+  if (!strcmp(entry->value.revision, request->item_revision))
     entry->withdrawal_id = request->request_id;
+  else if (accepted) {
+    /* A save acknowledgement can identify a revision before the
+     * subscription delivers it. Don't hide the still-visible revision. */
+    entry->waiting_withdrawal_id = request->request_id;
+    memcpy(entry->waiting_withdrawal_revision, request->item_revision,
+           strlen(request->item_revision) + 1);
+  }
 }
 
 static void track_approval(backend_entry_t *entry,
@@ -363,11 +374,15 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   entry = find(backend, input->item_id);
   /* Acceptance retires the request before the mirror necessarily sees
    * REMOVE. A duplicate must not replace the original suppression ID. */
-  if (input->operation == SL_QUEUE_WITHDRAW && entry && entry->withdrawal_id &&
-      (!input->item_revision ||
-       !strcmp(input->item_revision, entry->value.revision)))
-    return error(self, SL_ERROR_NOT_READY,
-                 "backend withdrawal already requested for this revision");
+  if (input->operation == SL_QUEUE_WITHDRAW && entry) {
+    const char *target =
+        input->item_revision ? input->item_revision : entry->value.revision;
+    if ((entry->withdrawal_id && !strcmp(target, entry->value.revision)) ||
+        (entry->waiting_withdrawal_id &&
+         !strcmp(target, entry->waiting_withdrawal_revision)))
+      return error(self, SL_ERROR_NOT_READY,
+                   "backend withdrawal already requested for this revision");
+  }
   if (reserved_operation(input->operation)) {
     size_t index;
     for (index = 0; index < backend->pending_count; ++index)
@@ -463,7 +478,7 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   }
   backend->pending[backend->pending_count++] = pending;
   if (input->operation == SL_QUEUE_WITHDRAW)
-    mark_withdrawal(entry, &pending.value);
+    mark_withdrawal(entry, &pending.value, 0);
   if (input->operation == SL_QUEUE_SYNCHRONIZE) {
     size_t index;
     backend->sync_pending = 1;
@@ -546,7 +561,7 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   if (result->status != SL_QUEUE_ACCEPTED)
     clear_withdrawal(backend, pending);
   else if (pending->value.operation == SL_QUEUE_WITHDRAW)
-    mark_withdrawal(find(backend, pending->value.item_id), &pending->value);
+    mark_withdrawal(find(backend, pending->value.item_id), &pending->value, 1);
   if (awaiting_approval(pending) &&
       !strcmp(pending->observed_revision, pending->result_revision))
     pending->seen = 1;
@@ -615,6 +630,16 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
       if (before->withdrawal_id &&
           !strcmp(before->value.revision, entries[index].value.revision))
         entries[index].withdrawal_id = before->withdrawal_id;
+      if (before->waiting_withdrawal_id) {
+        if (!strcmp(before->waiting_withdrawal_revision,
+                    entries[index].value.revision))
+          entries[index].withdrawal_id = before->waiting_withdrawal_id;
+        else {
+          entries[index].waiting_withdrawal_id = before->waiting_withdrawal_id;
+          memcpy(entries[index].waiting_withdrawal_revision,
+                 before->waiting_withdrawal_revision, TOKEN_CAP);
+        }
+      }
       /* An explicit approval and its rejection can both precede the
        * saved text. Only attach the notice to the acknowledged revision.
        * After that, metadata-only changes keep it with the same text. */
@@ -725,6 +750,11 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     for (index = 0; index < backend->pending_count; ++index) {
       backend_pending_t *pending = backend->pending + index;
       const backend_entry_t *item;
+      /* Until acceptance the request itself tracks a future withdrawal.
+       * It must not replace an earlier confirmed one on another revision. */
+      if (pending->pending && pending->value.operation == SL_QUEUE_WITHDRAW)
+        mark_withdrawal(find(backend, pending->value.item_id), &pending->value,
+                        0);
       if (!pending->want_approve)
         continue;
       item = find(backend, pending->value.item_id);

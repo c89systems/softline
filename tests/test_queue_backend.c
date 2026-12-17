@@ -36,6 +36,7 @@ enum approval_outcome {
   APPROVAL_EXPLICIT_REJECTED,
   APPROVAL_BEFORE_DELTA,
   APPROVAL_REJECTED_BEFORE_DELTA,
+  WITHDRAW_BEFORE_DELTA,
   APPROVAL_WITHDRAWN
 };
 
@@ -1021,6 +1022,28 @@ static int keyboard_target(enum keyboard_target scenario) {
     request.item_revision = NULL;
     CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK &&
           !strcmp(bridge->revision, "replacement"));
+    result.request_id = bridge->request.request_id;
+    result.status = SL_QUEUE_REJECTED;
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    /* A rejected request for another revision must not erase the
+     * confirmed withdrawal that is still ahead of the mirror. */
+    request.item_revision = "future";
+    CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
+    result.status = SL_QUEUE_ACCEPTED;
+    result.item_id = request.item_id;
+    result.item_revision = "removed";
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_ERROR_NOT_READY);
+    request.item_revision = "stale";
+    CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
+    result.status = SL_QUEUE_REJECTED;
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    entries[1].revision = "future";
+    change.previous_revision = "q2";
+    change.revision = "q3";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    request.item_revision = NULL;
+    CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_ERROR_NOT_READY);
   }
   sl_destroy(sl);
   close(bridge->master);
@@ -2155,11 +2178,16 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   sl_queue_change_t change = {0};
   sl_queue_result_t result = {0};
   int replaced = bridge->approval_outcome == APPROVAL_REPLACED;
-  int withdrawn = bridge->approval_outcome == APPROVAL_WITHDRAWN;
-  int reject_first = bridge->approval_outcome == APPROVAL_REJECTED_BEFORE_DELTA;
-  int ahead = bridge->approval_outcome == APPROVAL_BEFORE_DELTA || reject_first;
+  int early_withdrawal = bridge->approval_outcome == WITHDRAW_BEFORE_DELTA;
+  int withdrawn =
+      bridge->approval_outcome == APPROVAL_WITHDRAWN || early_withdrawal;
+  int result_first =
+      bridge->approval_outcome == APPROVAL_REJECTED_BEFORE_DELTA ||
+      early_withdrawal;
+  int ahead = bridge->approval_outcome == APPROVAL_BEFORE_DELTA || result_first;
   int manual_rejected =
-      bridge->approval_outcome == APPROVAL_EXPLICIT_REJECTED || ahead;
+      bridge->approval_outcome == APPROVAL_EXPLICIT_REJECTED ||
+      (ahead && !withdrawn);
   int manual = bridge->approval_outcome == APPROVAL_EXPLICIT || manual_rejected;
   int retry = bridge->approval_outcome == APPROVAL_WITHDRAW_REJECTED;
   int reheld = bridge->approval_outcome == APPROVAL_REHELD;
@@ -2404,7 +2432,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       /* The save result gives the owner a usable revision even though
        * the subscription still shows the acquired edit hold. */
       sl_queue_request_t request = {0};
-      request.operation = SL_QUEUE_APPROVE;
+      request.operation = withdrawn ? SL_QUEUE_WITHDRAW : SL_QUEUE_APPROVE;
       request.item_id = entry.id;
       request.item_revision = entry.revision;
       CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
@@ -2480,7 +2508,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
         result.status = SL_QUEUE_REJECTED;
       result.item_id = entry.id;
       result.item_revision = "v4";
-      if (reject_first)
+      if (result_first)
         CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
       if (ahead) {
         entry.text = "original!";
@@ -2490,7 +2518,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
         change.request_id = 0;
         CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
       }
-      if (!reject_first)
+      if (!result_first)
         CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
       CHECK(write(bridge->signal[1], "w", 1) == 1);
       return SL_OK;
@@ -2588,6 +2616,7 @@ static int recover_saved_edit(int state_before_save,
   sl_watch_id_t watch;
   int slave;
   int explicit_decision = outcome == APPROVAL_EXPLICIT ||
+                          outcome == WITHDRAW_BEFORE_DELTA ||
                           outcome == APPROVAL_EXPLICIT_REJECTED ||
                           outcome == APPROVAL_BEFORE_DELTA ||
                           outcome == APPROVAL_REJECTED_BEFORE_DELTA;
@@ -3588,6 +3617,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && !strcmp(argv[1], "reconcile")) {
     int failures = recover_saved_edit(0, APPROVAL_WITHDRAWN, SYNC_REJECTED);
+    failures += recover_saved_edit(0, WITHDRAW_BEFORE_DELTA, SYNC_REJECTED);
     failures += recover_saved_edit(0, APPROVAL_EXPLICIT, SYNC_REJECTED);
     failures += recover_saved_edit(0, APPROVAL_BEFORE_DELTA, SYNC_REJECTED);
     failures +=

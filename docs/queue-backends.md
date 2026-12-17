@@ -61,6 +61,8 @@ Another withdrawal of that revision returns `SL_ERROR_NOT_READY` without
 calling the bridge, including after acceptance while removal is pending.
 An automatic approval waiting for capacity also skips that withdrawn
 revision, even if the withdrawal acknowledgement arrives before removal.
+If the owner withdraws a saved revision before the subscription delivers
+it, suppression starts when that exact revision appears.
 A replacement revision stays visible independently of the old request.
 Alt-E and Alt-Enter skip withdrawn revisions when choosing the newest
 queue entry, even before the subscription delivers REMOVE.
