@@ -895,11 +895,21 @@ struct target_input {
   struct bridge bridge;
   const char *keys;
   int recover;
+  sl_queue_request_id_t pending_offer;
 };
 
 static void target_idle(sl_t *sl, void *context) {
   struct target_input *input = context;
   int stage = input->bridge.stage++;
+  if (stage == 1 && input->pending_offer) {
+    sl_queue_result_t result = {0};
+    result.request_id = input->pending_offer;
+    result.item_id = "offered";
+    result.item_revision = "v1";
+    if (sl_queue_backend_result(sl, &result) == SL_OK)
+      return;
+    input->bridge.failed = 1;
+  }
   if (stage == 1 && input->recover) {
     sl_queue_backend_info_t info;
     if (strcmp(sl_buffer(sl), "Different draft") || input->bridge.calls != 1 ||
@@ -1011,8 +1021,73 @@ static int keyboard_target(enum keyboard_target scenario) {
   return 0;
 }
 
+static int withdrawn_offer(const char *keys, int tagged) {
+  struct target_input input = {0};
+  struct bridge *bridge = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entry = {0};
+  sl_queue_request_t request = {0};
+  sl_queue_result_t result = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_backend_info_t info;
+  int slave;
+  sl_t *sl;
+  CHECK(!openpty(&bridge->master, &slave, NULL, NULL, &size));
+  sl = create(bridge, slave, slave, 2);
+  CHECK(sl && sl_set_prompt_queue_profile(
+                  sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  entry.id = "older";
+  entry.revision = "original";
+  entry.text = "still visible";
+  CHECK(snapshot(sl, "q0", &entry, 1) == SL_OK);
+  request.operation = SL_QUEUE_OFFER;
+  request.text = "offered text";
+  CHECK(sl_queue_backend_request(sl, &request, &input.pending_offer) == SL_OK);
+  /* The subscription publishes the offer before its acknowledgement.
+   * A withdrawal is accepted before the keyboard action resolves. */
+  entry.id = "offered";
+  entry.revision = "v1";
+  entry.text = request.text;
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q0";
+  change.revision = "q1";
+  change.entries = &entry;
+  change.index = 1;
+  change.count = 1;
+  change.total_count = 2;
+  change.request_id = tagged ? input.pending_offer : 0;
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  request.operation = SL_QUEUE_WITHDRAW;
+  request.text = NULL;
+  request.item_id = result.item_id = entry.id;
+  result.item_revision = entry.revision;
+  CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
+  CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  input.keys = keys;
+  CHECK(sl_set_idle_callback(sl, target_idle, &input) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") && !bridge->failed && bridge->stage == 3);
+  CHECK(sl_queue_backend_info(sl, &info) == SL_OK);
+  if (tagged) {
+    /* A tagged update identifies the hidden offer before keypress. */
+    CHECK(bridge->calls == 3 && !strcmp(bridge->id, "older"));
+    CHECK(bridge->request.operation ==
+          (keys[1] == 'e' ? SL_QUEUE_BEGIN_EDIT : SL_QUEUE_SET_INTENT));
+  } else {
+    /* Only the result can identify this target. Do not retarget it. */
+    CHECK(bridge->calls == 2 && !info.pending_count);
+  }
+  sl_destroy(sl);
+  close(bridge->master);
+  close(slave);
+  return 0;
+}
+
 static int keyboard_targets(void) {
   int i, failed = 0;
+  for (i = 0; i <= 1; ++i) {
+    failed += withdrawn_offer("\033e", i);
+    failed += withdrawn_offer("\033\r", i);
+  }
   for (i = FOCUSED_PENDING; i <= PROMOTE_WITHDRAWN_ONLY; ++i)
     failed += keyboard_target(i);
   return failed;
@@ -1362,6 +1437,15 @@ static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
       CHECK(write(bridge->master, answer, 2) == 2);
     break;
   case 6:
+    if (paired && !focus_form && review->focus_deferred == 1) {
+      /* Even a fresh answer cannot act until a new Alt-A explicitly
+       * focuses the replacement that arrived while the opener waited. */
+      CHECK(bridge->calls == 1);
+      CHECK(write(bridge->master, review->keys, 4) == 4);
+      ++review->focus_deferred;
+      --bridge->stage;
+      break;
+    }
     if (focus_form) {
       const char *expected =
           split_paste && review->keys[1] == 'y' ? "draftpx" : "draft";

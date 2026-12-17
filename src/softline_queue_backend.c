@@ -20,6 +20,7 @@ typedef struct {
   int pending, seen, want_edit, want_steer, want_approve, abandoned;
   int sync_requested, await_reconnect_snapshot;
   int deferred_approval;
+  sl_prompt_id_t offered_id;
   char observed_revision[TOKEN_CAP];
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
@@ -653,8 +654,13 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     /* A save can cause a queue-wide change before its item delta arrives. */
     if (pending->value.request_id == change->request_id &&
         (!pending->want_approve ||
-         (changed_item && !strcmp(changed_item, pending->value.item_id))))
+         (changed_item && !strcmp(changed_item, pending->value.item_id)))) {
       pending->seen = 1;
+      if (pending->value.operation == SL_QUEUE_OFFER &&
+          change->kind == SL_QUEUE_UPSERT && count > backend->count &&
+          !pending->offered_id)
+        pending->offered_id = entries[change->index].local_id;
+    }
     if (change->kind == SL_QUEUE_SNAPSHOT && !pending->pending &&
         pending->status == SL_QUEUE_ACCEPTED &&
         (pending->value.operation == SL_QUEUE_BEGIN_EDIT ||
@@ -955,11 +961,34 @@ static sl_prompt_id_t newest_visible(const sl_impl_t *impl) {
   return 0;
 }
 
+/* Before acknowledgement a tagged UPSERT can already identify an offer.
+ * A shortcut must skip it if that row has since been withdrawn. */
+static backend_pending_t *newest_pending_target(sl_backend_t *backend,
+                                                int edit) {
+  size_t index = backend->pending_count;
+  while (index) {
+    backend_pending_t *pending = backend->pending + --index;
+    if (!pending->pending)
+      continue;
+    if (pending->value.operation == SL_QUEUE_OFFER) {
+      if (pending->offered_id) {
+        backend_entry_t *entry = find_local(backend, pending->offered_id);
+        if (!entry || entry->withdrawal_id)
+          continue;
+      }
+      return pending;
+    }
+    if (edit && pending->value.operation == SL_QUEUE_SET_INTENT)
+      return pending;
+  }
+  return NULL;
+}
+
 int sl_backend_edit_newest(sl_t *self) {
   sl_impl_t *impl = editor(self);
   sl_prompt_id_t id;
   sl_queue_request_id_t rejected;
-  size_t pending_index;
+  backend_pending_t *pending;
   if (impl->len || impl->prompt_queue.editing.info.id)
     return SL_ERROR_NOT_READY;
   impl->backend->reading_paste = 0;
@@ -968,14 +997,10 @@ int sl_backend_edit_newest(sl_t *self) {
     return sl_queue_backend_recover_impl(self, rejected);
   if (!(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_BEGIN_EDIT)))
     return sl_backend_unsupported(self);
-  for (pending_index = impl->backend->pending_count; pending_index;) {
-    backend_pending_t *pending = impl->backend->pending + --pending_index;
-    if ((pending->value.operation == SL_QUEUE_OFFER ||
-         pending->value.operation == SL_QUEUE_SET_INTENT) &&
-        pending->pending) {
-      pending->want_edit = 1;
-      return SL_OK;
-    }
+  pending = newest_pending_target(impl->backend, 1);
+  if (pending) {
+    pending->want_edit = 1;
+    return SL_OK;
   }
   id = newest_visible(impl);
   return id ? sl_backend_action(self, id, SL_QUEUE_BEGIN_EDIT)
@@ -985,15 +1010,13 @@ int sl_backend_edit_newest(sl_t *self) {
 int sl_backend_promote_newest(sl_t *self) {
   sl_impl_t *impl = editor(self);
   sl_prompt_id_t id;
-  size_t index = impl->backend->pending_count;
+  backend_pending_t *pending;
   if (!(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_SET_INTENT)))
     return sl_backend_unsupported(self);
-  while (index) {
-    backend_pending_t *pending = impl->backend->pending + --index;
-    if (pending->value.operation == SL_QUEUE_OFFER && pending->pending) {
-      pending->want_steer = 1;
-      return SL_OK;
-    }
+  pending = newest_pending_target(impl->backend, 0);
+  if (pending) {
+    pending->want_steer = 1;
+    return SL_OK;
   }
   id = newest_visible(impl);
   return id ? sl_backend_action(self, id, SL_QUEUE_SET_INTENT) : SL_OK;
@@ -1364,11 +1387,18 @@ int sl_backend_pump(sl_t *self) {
           request_remove(backend, index--);
         continue;
       }
-      local_id = entry ? entry->local_id : 0;
-      steer = pending->want_steer && entry &&
+      /* An offer may be visible and then withdrawn before its result.
+       * Retire the action with its target, never redirect it to another row. */
+      if (!entry || entry->withdrawal_id) {
+        request_remove(backend, index--);
+        redraw = 1;
+        continue;
+      }
+      local_id = entry->local_id;
+      steer = pending->want_steer &&
               entry->value.mode != SL_PROMPT_QUEUE_MODE_STEER;
       request_remove(backend, index--);
-      if (local_id && (steer || edit) &&
+      if ((steer || edit) &&
           sl_backend_action(self, local_id,
                             steer ? SL_QUEUE_SET_INTENT
                                   : SL_QUEUE_BEGIN_EDIT) == SL_OK &&

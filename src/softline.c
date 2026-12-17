@@ -8861,14 +8861,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       sl_form_apply_pending_focus(self);
     }
     review_key = key != SL_KEY_NONE;
-    /* Alt-A over a draft reserves the following deferred input for that
-     * revision. The FIFO head can keep its ID across a replacement. */
+    /* Modal and inline Alt-A both reserve the original FIFO revision.
+     * The head can keep its ID across a replacement. */
     if (key == SL_KEY_ALT_A) {
+      sl_prompt_id_t target = review.id ? review.id : review.inline_id;
       if (!replayed)
         review.id = modal_target;
-      else if (review.id &&
-               (review.epoch != impl->prompt_queue.approval_epoch ||
-                sl_prompt_review_index(impl, review.id) < 0)) {
+      else if (target && (review.epoch != impl->prompt_queue.approval_epoch ||
+                          sl_prompt_review_index(impl, target) < 0)) {
         sl_discard_review_input(impl);
         key = SL_KEY_NONE;
         errno = 0;

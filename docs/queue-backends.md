@@ -64,6 +64,10 @@ revision, even if the withdrawal acknowledgement arrives before removal.
 A replacement revision stays visible independently of the old request.
 Alt-E and Alt-Enter skip withdrawn revisions when choosing the newest
 queue entry, even before the subscription delivers REMOVE.
+An insertion tagged with the offer's request ID lets Softline skip that
+row even before the offer acknowledgement arrives. If the shortcut is
+already tied to a pending offer when Softline learns that its target was
+withdrawn, the action ends without affecting a different item.
 Queue APIs and dispatch are immediate. Approvals, active edits, rejected/unknown
 outcomes and connection notices remain immediate. The editor's input wait wakes
 at the next display deadline; this adds no worker or recurring polling timer.
@@ -185,8 +189,8 @@ Escape dismisses a pending Alt-A review over a draft immediately. Softline
 discards the opener and any dialog input queued behind it. Earlier queued
 keys retain their order, and subsequent typing edits the draft.
 If the original item changes revision or loses its place at the head of
-the approval queue while Softline reads or replays Alt-A over a draft,
-Softline discards the dialog input buffered behind Alt-A. This applies
+the approval queue while Softline reads or replays Alt-A, Softline discards
+the opener and its buffered input. This applies at an empty prompt too,
 even when the same item returns to the front in the same callback.
 Changes behind it leave the review intact. Fresh typing resumes at the
 draft cursor.
