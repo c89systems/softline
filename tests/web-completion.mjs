@@ -463,7 +463,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       ui.prompt.selectionStart === 1 && ui.prompt.selectionEnd === 3, 'draft or selection changed');
   });
   async function checkCancellation(kind, shortcut) {
-    await check((shortcut.code ? 'Option+C' : 'Alt+C') + ' respects the host cancel action for ' + kind, async ui => {
+    await check((shortcut.key === 'ç' ? 'Option+C' : 'Alt+C') + ' respects the host cancel action for ' + kind, async ui => {
       const id = 'pending', panel = ui.get('request-form');
       const answer = kind === 'question' || kind === 'preset';
       const results = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
@@ -486,7 +486,8 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       assert(panel.hidden && !results().length, 'Escape responded to the host');
       open();
       for (const extra of [{ repeat: true }, { ctrlKey: true }, { isComposing: true }, { altKey: false },
-                           { shiftKey: true }, { metaKey: true }, { key: 'ç', code: 'KeyQ' }])
+                           { shiftKey: true }, { metaKey: true }, { key: 'ç', code: 'KeyQ' },
+                           { key: 'j', code: 'KeyC' }])
         cancel(extra);
       assert(!results().length, 'an unrelated key cancelled the form');
       if (kind === 'no cancel') {
@@ -502,7 +503,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     });
   }
   for (const kind of ['approval', 'form', 'question', 'preset', 'no cancel']) {
-    await checkCancellation(kind, { key: 'c' });
+    await checkCancellation(kind, { key: 'c', code: 'KeyI' });
     await checkCancellation(kind, { key: 'ç', code: 'KeyC' });
   }
   await check('a restored form is published only after replay finishes', ui => {

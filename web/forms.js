@@ -33,8 +33,10 @@ export class FormPanel {
     document.getElementById('request-back').addEventListener('click', () => this.leave(true));
     this.panel.addEventListener('keydown', event => {
       if (event.isComposing) return;
+      // Match the logical letter. Only use the physical C key to disambiguate
+      // macOS Option+C (ç) from a layout with a separate ç key.
       if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-          (event.key.toLowerCase() === 'c' || event.code === 'KeyC')) {
+          (event.key.toLowerCase() === 'c' || (event.key === 'ç' && event.code === 'KeyC'))) {
         const cancel = this.active?.actions.find(action => action.kind === 'cancel');
         if (!cancel || !this.isReady()) return;
         event.preventDefault();
