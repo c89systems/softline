@@ -697,6 +697,98 @@ static int without_watch(int queued, sl_prompt_theme_t theme,
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   return 0;
 }
+enum release_time { BEFORE_ALT_A, IDLE_APPROVE, IDLE_REJECT };
+
+struct local_review {
+  struct ui ui;
+  enum release_time when;
+  int wake;
+};
+
+static int release_before_focus(sl_t *sl, const sl_watch_event_t *event,
+                                void *context) {
+  struct ui *state = context;
+  char ch;
+  REQUIRE(read(event->fd, &ch, 1) == 1);
+  REQUIRE(sl_prompt_queue_reject(sl, state->id) == SL_OK);
+  REQUIRE(send_keys(state, "\033ax\r"));
+  return SL_OK;
+}
+
+static int local_review_step(sl_t *sl, struct local_review *review) {
+  struct ui *state = &review->ui;
+  switch (state->phase++) {
+  case 0:
+    REQUIRE(sl_set_buffer(sl, "draft") == SL_OK);
+    REQUIRE(sl_set_cursor(sl, 3) == SL_OK);
+    if (review->when == BEFORE_ALT_A) {
+      REQUIRE(write(review->wake, "a", 1) == 1);
+      ++state->phase;
+    } else
+      REQUIRE(send_keys(state, "\033a"));
+    break;
+  case 1:
+    REQUIRE(send_keys(state, "x\r"));
+    REQUIRE((review->when == IDLE_APPROVE
+                 ? sl_prompt_queue_approve(sl, state->id)
+                 : sl_prompt_queue_reject(sl, state->id)) == SL_OK);
+    break;
+  case 2:
+    REQUIRE(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+    REQUIRE(send_keys(state, "!\r"));
+    break;
+  default:
+    REQUIRE(0);
+  }
+  return SL_OK;
+}
+
+static void local_review_idle(sl_t *sl, void *context) {
+  (void)local_review_step(sl, context);
+}
+
+static int local_review_release(enum release_time when, int native) {
+  struct local_review review = {0};
+  struct ui *state = &review.ui;
+  struct winsize size = {24, 80, 0, 0};
+  sl_prompt_queue_entry_info_t info;
+  sl_config_t config;
+  sl_watch_id_t watch;
+  sl_t *sl;
+  char *line;
+  int slave, signal[2], ok;
+  CHECK(!openpty(&state->master, &slave, NULL, NULL, &size));
+  CHECK(!pipe(signal));
+  review.when = when;
+  review.wake = signal[1];
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  config.prompt_queue = 1;
+  sl = sl_create_with_config(&config);
+  CHECK(sl);
+  CHECK(sl_prompt_queue_append(sl, "first", 1, &state->id) == SL_OK);
+  CHECK(sl_prompt_queue_append(sl, "second", 1, &state->other) == SL_OK);
+  CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, release_before_focus, state,
+                     &watch) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, local_review_idle, &review) == SL_OK);
+  if (native)
+    CHECK(sl_output_stream_begin(sl) == SL_OK);
+  line = sl_readline(sl, "> ");
+  ok = !state->failed && line && !strcmp(line, "dra!ft") &&
+       sl_prompt_queue_info(sl, index_of(sl, state->other), &info) == SL_OK &&
+       info.held;
+  sl_free_string(sl, line);
+  if (native)
+    CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(state->master);
+  close(slave);
+  close(signal[0]);
+  close(signal[1]);
+  CHECK(ok);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   static const char *const queue_styles[] = {"",
                                              "\033[38;2;244;114;182m",
@@ -720,6 +812,13 @@ int main(int argc, char **argv) {
   }
   if (argc > 1)
     return run(!strcmp(argv[1], "clear") ? AUTO_CLEAR : APPROVE, 0, 80);
+  {
+    int failures = 0;
+    for (native = 0; native < 2; native++)
+      for (kind = BEFORE_ALT_A; kind <= IDLE_REJECT; kind++)
+        failures += local_review_release(kind, native);
+    CHECK(!failures);
+  }
   for (theme = SL_PROMPT_THEME_PLAIN; theme <= SL_PROMPT_THEME_DEFAULT; ++theme)
     CHECK(!without_watch(0, (sl_prompt_theme_t)theme, queue_styles[theme]) &&
           !without_watch(1, (sl_prompt_theme_t)theme, queue_styles[theme]));

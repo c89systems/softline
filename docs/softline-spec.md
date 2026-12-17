@@ -254,7 +254,10 @@ is offered only when the input buffer is empty and pending terminal input has
 been consumed; paste, history search and an active queued edit defer it.
 A nonempty draft defers new inline questions and shows a passive pending count.
 Alt-A can open the oldest held entry in the review dialog while preserving the
-draft and cursor. In the dialog, use h/l or Left/Right to select Approve or
+draft and cursor. Both local and remote queues use the approval that was
+first when Softline began reading Alt-A. If it disappears during that read,
+the next approval requires a fresh keystroke.
+In the dialog, use h/l or Left/Right to select Approve or
 Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.
 Enter neither answers nor submits the draft. Escape restores the draft.
 Alt-E edits the reviewed item only when chat is empty. With a preserved
@@ -266,8 +269,8 @@ An approval or rejection applies to the displayed revision.
 When an edit changes a held prompt that exceeds the dialog height,
 the next review prints the revised text in scrollback before approval.
 If the entry changes while a decision key is being read, Softline redraws the
-review and waits for another decision. If the item is removed or released
-while the dialog owns input, Softline discards all available dialog input,
+review and waits for another decision. If a watch or idle callback removes
+or releases the reviewed item, Softline discards all available dialog input,
 including the rest of any bracketed paste. Ctrl-C outside a paste still
 reaches the host binding or interrupts the read.
 The next input goes to the restored draft at its preserved cursor.

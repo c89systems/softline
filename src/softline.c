@@ -642,6 +642,21 @@ static int sl_queue_reviewing(const sl_impl_t *impl) {
   return id && sl_prompt_review_index(impl, id) >= 0;
 }
 
+static sl_prompt_id_t sl_review_input_owner(const sl_impl_t *impl,
+                                            int in_transcript) {
+  if (in_transcript || impl->acquiring_approval_edit)
+    return 0;
+  return sl_modal_review_id(&impl->prompt_queue);
+}
+
+/* A host callback can release the modal's item during a read or after
+ * polling. In either case its buffered input still belongs to that item. */
+static void sl_check_review_owner(sl_impl_t *impl, sl_prompt_id_t owner) {
+  if (owner && (owner != sl_modal_review_id(&impl->prompt_queue) ||
+                sl_prompt_review_index(impl, owner) < 0))
+    impl->draining_dialog = 1;
+}
+
 static void sl_focus_approval(sl_prompt_queue_t *queue, int index, int modal) {
   /* Refocusing invalidates decisions, but Alt-E can edit the same revision
    * before or after focus. */
@@ -8680,7 +8695,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key;
     sl_review_target_t review;
     sl_prompt_id_t modal_target = 0;
-    int was_reviewing, was_in_form, in_transcript;
+    sl_prompt_id_t review_owner;
+    int was_in_form, in_transcript;
     sl_completion_match_t completion;
     sl_key_action_t action;
     int redraw_backend = sl_backend_pump(self);
@@ -8718,8 +8734,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
     review.focus_epoch = impl->prompt_queue.rendered_focus_epoch;
     review.over_draft = 0;
-    was_reviewing = !in_transcript && !impl->acquiring_approval_edit &&
-                    sl_queue_reviewing(impl);
+    review_owner = sl_review_input_owner(impl, in_transcript);
     was_in_form = !in_transcript && impl->form;
     if (!impl->draining_dialog &&
         (!impl->form_paste || replaying_review_paste) && !waiting_edit &&
@@ -8740,8 +8755,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
-      if (impl->backend && impl->len && !in_transcript && !was_reviewing &&
-          !was_in_form) {
+      if (impl->len && !in_transcript && !review_owner && !was_in_form) {
         int index = sl_prompt_review_index(impl, 0);
         review.over_draft = 1;
         if (index >= 0)
@@ -8756,15 +8770,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           sl_prompt_review_index(impl, modal_target) < 0)
         impl->draining_dialog = 1;
       /* Continuation-byte reads can dispatch watches too. */
-      if ((was_in_form || was_reviewing || impl->draining_dialog) &&
+      if ((was_in_form || review_owner || impl->draining_dialog) &&
           key >= 128 && key < 256)
         (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
     }
     /* A host may withdraw a dialog in the middle of a burst of input.
      * Poll without waiting until its typeahead is exhausted. Decode whole
      * keys and pastes, keeping Ctrl-C available outside pasted text. */
-    if (was_reviewing && !sl_queue_reviewing(impl))
-      impl->draining_dialog = 1;
+    sl_check_review_owner(impl, review_owner);
     if (impl->draining_dialog) {
       /* Only an exhausted input poll ends the drain. A live stream can
        * keep dialog typeahead buffered across separate readline calls. */
@@ -8817,7 +8830,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * typed before that focus had no reviewed target. Keep ordinary draft
      * shortcuts available when no approval is focused. */
     if ((review.id || (replayed && impl->prompt_queue.approval_focused)) &&
-        (sl_approval_answer_key(key) || (key == 'x' && was_reviewing)) &&
+        (sl_approval_answer_key(key) || (key == 'x' && review_owner)) &&
         (!sl_same_approval(impl, review) ||
          review.focus_epoch != impl->prompt_queue.focus_epoch ||
          !impl->prompt_queue.approval_focused)) {
@@ -8827,7 +8840,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     /* A deferred paste has its own queued terminator. Keep consuming it
      * from the same source when review discards the paste. */
     if (key == SL_KEY_PASTE_BEGIN)
-      replaying_review_paste = replayed && was_reviewing;
+      replaying_review_paste = replayed && review_owner;
     else if (key == SL_KEY_PASTE_END)
       replaying_review_paste = 0;
     if ((!impl->acquiring_approval_edit || impl->form) &&
@@ -9017,8 +9030,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         failed = 1;
         done = 1;
       } else {
-        if (!review_key && impl->idle_callback)
+        if (!review_key && impl->idle_callback) {
+          sl_prompt_id_t owner =
+              sl_review_input_owner(impl, sl_transcript_visible(self));
           impl->idle_callback(self, impl->idle_userdata);
+          sl_check_review_owner(impl, owner);
+        }
         if (impl->request_submit) {
           sl_history_search_accept(self, &search);
           done = 1;
