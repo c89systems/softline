@@ -168,6 +168,14 @@ patches of only changed cells; native feeds preserve unchanged prompt cells
 and restore the editor cursor. Erasing an owned prompt row uses the default
 background and erase-to-end from column zero. This avoids leaving a full-width
 blank row that native terminal reflow can split when the width shrinks.
+Bottom-anchored forms and approval dialogs paint the background to the right
+margin with explicit cells. The terminal wraps the dialog as one logical
+line. This keeps a small width reduction from adding a continuation row for
+every separator and field. Resize maps the retained dialog and its caret
+through those same wraps before repainting. Ordinary prompt rows keep their
+independent line boundaries. As with other main-screen output, cells pushed
+into scrollback by the terminal are outside the editor's reach.
+
 The output margin follows the current rendered
 prompt height, with no empty queue slots or absent status-message rows. Growth
 scrolls existing output cells only enough to fit; shrink returns freed rows

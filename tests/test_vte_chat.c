@@ -76,6 +76,27 @@ static int wait_visible(struct chat *c, const char *marker) {
   } while (now() < deadline);
   return 1;
 }
+/* Wait for the shortcuts to reach the new right margin. The old frame
+ * can still be visible after GTK has resized the terminal. */
+static int wait_dialog_width(struct chat *c, int columns) {
+  double deadline = now() + 2;
+  do {
+    long first = (long)v.adjustment_value(v.adjustment(c->screen.terminal));
+    long row;
+    for (row = first; row < first + v.rows(c->screen.terminal); ++row) {
+      char *text = v.text(c->screen.terminal, row, columns - 10, row, columns,
+                          NULL, NULL, NULL);
+      int found = text && !strncmp(text, "Esc chat", 8);
+      if (text)
+        v.free(text);
+      if (found)
+        return 0;
+    }
+    pump_once();
+  } while (now() < deadline);
+  return 1;
+}
+
 static int wait_column(struct chat *c, long column) {
   double deadline = now() + 2;
   do {
@@ -367,12 +388,18 @@ static int approval_case(const char *example, const char *kind) {
       REQUIRE(wait_column(&c, 5) == 0);
       send_input(&c, "\033a");
       REQUIRE(wait_frame(&c, "x choose", NULL, 0, 2) == 0);
+      REQUIRE(coordinated_resize(&c, 89, 24, 1) == 0);
+      REQUIRE(wait_dialog_width(&c, 89) == 0);
+      REQUIRE(coordinated_resize(&c, 97, 24, 1) == 0);
+      REQUIRE(wait_dialog_width(&c, 97) == 0);
       s = frame(&c, frames->observed[0]);
       REQUIRE(strstr(s.text, "Demo queued request #1:"));
       send_input(&c, "\033");
       REQUIRE(wait_frame(&c, "A 4 awaiting approval / Alt-A focus", "> draft\n",
                          0, 2) == 0);
-      REQUIRE(frame(&c, frames->observed[0]).column == 5);
+      s = transcript(&c.screen, frames->observed[0]);
+      REQUIRE(s.column == 5);
+      REQUIRE(!strstr(s.text, "x choose"));
       send_input(&c, "\033n!");
       REQUIRE(wait_frame(&c, NULL, "> !\n", 0, 2) == 0);
       s = frame(&c, frames->observed[0]);
@@ -1247,6 +1274,71 @@ cleanup:
   return failed || errors;
 }
 
+static int dialog_resize_case(const char *example, const char *command,
+                              const char *keys, const char *marker) {
+  static const int sizes[][2] = {{99, 27}, {93, 27},  {110, 27}, {109, 27},
+                                 {93, 25}, {110, 29}, {99, 27},  {110, 27}};
+  struct chat c;
+  struct snapshot s;
+  long caret;
+  int failed = 0;
+  size_t i;
+  REQUIRE(start_chat(&c, example, "gruvbox", 27, 4) == 0);
+  REQUIRE(window_resize(&c, 110, 27) == 0);
+  REQUIRE(wait_bottom_prompt(&c, "> \n") == 0);
+  send_input(&c, command);
+  REQUIRE(wait_visible(&c, "1 pending") == 0);
+  send_input(&c, "unsent draft\002\002");
+  REQUIRE(wait_bottom_prompt(&c, "> unsent draft\n") == 0);
+  REQUIRE(wait_column(&c, 12) == 0);
+  s = transcript(&c.screen, frames->observed[0]);
+  compact(s.text, frames->reference[0]);
+  REQUIRE(strstr(s.text, "existing terminal row 099"));
+  REQUIRE(strstr(s.text, "Hyperlink demo"));
+  send_input(&c, "\033a");
+  REQUIRE(wait_dialog_width(&c, 110) == 0);
+  if (keys)
+    send_input(&c, keys);
+  REQUIRE(wait_visible(&c, marker) == 0);
+  s = transcript(&c.screen, frames->observed[0]);
+  caret = s.column;
+  compact(s.text, frames->baseline);
+  REQUIRE(occurrences(frames->baseline, "Alt+Anext") == 1);
+  for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+    REQUIRE(coordinated_resize(&c, sizes[i][0], sizes[i][1], 1) == 0);
+    REQUIRE(wait_dialog_width(&c, sizes[i][0]) == 0);
+    s = visible_frame(&c, frames->observed[0]);
+    REQUIRE(strstr(s.text, marker));
+    REQUIRE(strstr(s.text, "Hyperlink demo"));
+    REQUIRE(!strstr(s.text, "unsent draft"));
+    REQUIRE(s.column == caret);
+    /* Compare history too. Reflow may split a stale header across rows
+     * or move it above the viewport. */
+    s = transcript(&c.screen, frames->observed[0]);
+    compact(s.text, frames->normalized);
+    REQUIRE(occurrences(frames->normalized, "Alt+Anext") == 1);
+    REQUIRE(!strcmp(frames->baseline, frames->normalized));
+  }
+  send_input(&c, "\033");
+  REQUIRE(wait_bottom_prompt(&c, "> unsent draft\n") == 0);
+  s = transcript(&c.screen, frames->observed[0]);
+  REQUIRE(s.column == 12);
+  compact(s.text, frames->normalized);
+  REQUIRE(!strcmp(frames->reference[0], frames->normalized));
+  /* The restored ordinary prompt must reflow independently again. */
+  REQUIRE(coordinated_resize(&c, 93, 27, 1) == 0);
+  REQUIRE(wait_bottom_prompt(&c, "> unsent draft\n") == 0);
+  send_input(&c, "!");
+  REQUIRE(wait_bottom_prompt(&c, "> unsent dra!ft\n") == 0);
+  s = transcript(&c.screen, frames->observed[0]);
+  REQUIRE(!strstr(s.text, "Esc chat"));
+cleanup:
+  if (failed)
+    fprintf(stderr, "Resize failed for %s\n", command);
+  close_chat(&c);
+  return failed || errors;
+}
+
 static int dialog_case(const char *example) {
   struct chat c;
   struct snapshot s;
@@ -1281,8 +1373,10 @@ static int dialog_case(const char *example) {
   REQUIRE(strstr(s.text, "( ) Use trunk") && strstr(s.text, "macOS.") &&
           strstr(s.text, "( ) Use the maintenance") &&
           strstr(s.text, "changes.") && strstr(s.text, "? (●) custom") &&
-          strstr(s.text, "\n      the stable release") &&
           !strstr(s.text, "Other"));
+  /* Inspect physical rows for the continuation indent. */
+  s = frame(&c, frames->observed[0]);
+  REQUIRE(!strncmp(last_row(s.text), "      the stable release", 24));
   send_input(&c, "\t");
   REQUIRE(wait_visible(&c, "(●) Use trunk") == 0);
   s = visible_frame(&c, frames->observed[0]);
@@ -1325,10 +1419,13 @@ static int dialog_case(const char *example) {
   REQUIRE(wait_visible(&c, "? [ Approve send ]") == 0);
   REQUIRE(window_resize(&c, 97, 20) == 0);
   send_input(&c, "\033a");
-  REQUIRE(wait_frame(&c, "Alt+A next · Enter send · Alt+C cancel · Esc chat",
-                     "? truk\n", 0, 3) == 0);
+  REQUIRE(wait_visible(
+              &c, "Alt+A next · Enter send · Alt+C cancel · Esc chat") == 0);
+  REQUIRE(wait_visible(&c, "? truk") == 0);
+  REQUIRE(wait_column(&c, 5) == 0);
   send_input(&c, "n");
-  REQUIRE(wait_frame(&c, NULL, "? trunk\n", 0, 3) == 0);
+  REQUIRE(wait_visible(&c, "? trunk") == 0);
+  REQUIRE(wait_column(&c, 6) == 0);
   if (wait_visible(&c, "Try another prompt") != 0) {
     s = transcript(&c.screen, frames->observed[0]);
     REQUIRE(strstr(s.text, "Try another prompt"));
@@ -1359,8 +1456,21 @@ int main(int argc, char **argv) {
     return offline_case(argv[2]);
   if (!strcmp(argv[1], "stalled"))
     return stalled_case(argv[2]);
-  if (!strcmp(argv[1], "dialog"))
-    return dialog_case(argv[2]);
+  if (!strcmp(argv[1], "dialog")) {
+    int failed = dialog_case(argv[2]);
+    failed |= dialog_resize_case(argv[2], "/form fields\r", " 42",
+                                 "? Smoke check 42");
+    failed |= dialog_resize_case(argv[2], "/form approval\r", NULL,
+                                 "[ Approve send ]");
+    failed |= dialog_resize_case(argv[2], "/form yes-no\r", NULL, "[ Yes ]");
+    failed |= dialog_resize_case(argv[2], "/form choice\r", "\t",
+                                 "(●) Use the maintenance");
+    failed |= dialog_resize_case(argv[2], "/form choice\r", "\t\tcustom",
+                                 "? (●) custom");
+    failed |= dialog_resize_case(argv[2], "/form question\r", "branch-東京",
+                                 "? branch-東京");
+    return failed;
+  }
   if (!strcmp(argv[1], "completion"))
     return completion_case(argv[2], "plain") ||
            completion_case(argv[2], "default");

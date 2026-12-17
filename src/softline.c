@@ -2884,13 +2884,13 @@ static size_t sl_ansi_sequence_len(const char *text, size_t len, size_t pos);
  * whole when it meets the new right margin. */
 static int sl_render_reflow_row(const char *text, size_t len, int width,
                                 int cursor_col, int *cursor_row,
-                                int *cursor_column) {
+                                int *cursor_column, int *carry) {
   size_t pos = 0;
-  int rows = 1, col = 0, cells_seen = 0;
+  int rows = 1, col = carry ? *carry : 0, cells_seen = 0;
   if (cursor_row)
-    *cursor_row = 0;
+    *cursor_row = col == width;
   if (cursor_column)
-    *cursor_column = 0;
+    *cursor_column = col == width ? 0 : col;
   while (pos < len) {
     size_t step = sl_ansi_sequence_len(text, len, pos);
     int cells;
@@ -2914,6 +2914,8 @@ static int sl_render_reflow_row(const char *text, size_t len, int width,
     }
     pos += step;
   }
+  if (carry)
+    *carry = col;
   /* Trailing style escapes and a cursor just beyond the text do not create
    * a physical row. The terminal clamps that cursor to the rightmost cell. */
   if (cursor_row && *cursor_row >= rows) {
@@ -2922,6 +2924,11 @@ static int sl_render_reflow_row(const char *text, size_t len, int width,
       *cursor_column = width - 1;
   }
   return rows;
+}
+
+static int sl_render_joined_dialog(const sl_impl_t *impl) {
+  /* The relative readline renderer uses explicit line breaks. */
+  return impl->rendered_dialog && impl->rendered_top_row >= 0;
 }
 
 static void sl_render_reflow_geometry(sl_impl_t *impl, int width, int *span,
@@ -2935,7 +2942,8 @@ static void sl_render_reflow_geometry(sl_impl_t *impl, int width, int *span,
       source->rows ? source->cursor_col : impl->rendered_cursor_col;
   int source_editor_first =
       source->rows ? source->editor_first : impl->rendered_editor_first;
-  int i;
+  int i, carry = 0;
+  int joined = sl_render_joined_dialog(impl);
   *span = *offset = 0;
   *column = *editor_offset = 0;
   for (i = 0; i < source_rows; i++) {
@@ -2943,21 +2951,25 @@ static void sl_render_reflow_geometry(sl_impl_t *impl, int width, int *span,
         source->rows ? source->lines[i] : impl->rendered_lines[i];
     size_t len = source->rows ? source->lens[i] : impl->rendered_lens[i];
     int cols = source->rows ? source->cols[i] : impl->rendered_cols[i];
-    int cursor_row = 0;
+    /* A soft-wrapped row starts in the last physical row of its
+     * predecessor, at the column left by its last cluster. */
+    int start = *span - (joined && i > 0);
+    int cursor_row = 0, start_col = carry;
     int rows =
         cols == INT_MAX
             ? 1
             : sl_render_reflow_row(line, len, width, source_cursor_col,
                                    i == source_cursor_row ? &cursor_row : NULL,
-                                   i == source_cursor_row ? column : NULL);
-    *span += rows;
-    if (i < source_cursor_row)
-      *offset += rows;
+                                   i == source_cursor_row ? column : NULL,
+                                   joined ? &carry : NULL);
+    *span = start + rows;
     if (i == source_cursor_row)
-      *offset += cursor_row;
-    if (i < source_editor_first)
-      *editor_offset += rows;
+      *offset = start + cursor_row;
+    if (i == source_editor_first)
+      *editor_offset = start + (start_col == width);
   }
+  if (source_editor_first >= source_rows)
+    *editor_offset = *span;
 }
 
 /* Retain unchanged physical prompt rows after native width reflow. Only
@@ -2971,7 +2983,7 @@ static int sl_render_store_reflow(sl_impl_t *impl, int width, int height,
   int *cols;
   int start = top < 0 ? -top : 0;
   int rows = span - start;
-  int offset = 0, i;
+  int offset = 0, i, reusable;
   sl_reflow_frame_t *source = &impl->reflow_frame;
   if (rows > height - (top > 0 ? top : 0))
     rows = height - (top > 0 ? top : 0);
@@ -3007,11 +3019,13 @@ static int sl_render_store_reflow(sl_impl_t *impl, int width, int height,
   impl->rendered_lens = lens;
   impl->rendered_cols = cols;
   impl->rendered_cap = impl->rendered_rows = rows;
-  for (i = 0; i < source->rows; i++) {
+  /* A rewrapped dialog has no independently reusable physical rows. */
+  reusable = sl_render_joined_dialog(impl) ? 0 : source->rows;
+  for (i = 0; i < reusable; i++) {
     int count = source->cols[i] == INT_MAX
                     ? 1
                     : sl_render_reflow_row(source->lines[i], source->lens[i],
-                                           width, 0, NULL, NULL);
+                                           width, 0, NULL, NULL, NULL);
     int target = offset - start;
     if (count < 1)
       count = 1;
@@ -3350,18 +3364,17 @@ static int sl_render_queue_text(sl_render_t *render, const char *text,
 static const char sl_dialog_background[] = "\033[48;2;30;30;30m";
 static const char sl_dialog_selection[] = "\033[48;2;60;60;60m";
 
-static int sl_dialog_fill(sl_row_t *row, int width, int scrollback) {
+static int sl_dialog_fill(sl_row_t *row, int width) {
   static const char spaces[] =
       "                                                                ";
-  /* At the right margin the cursor still occupies the last painted cell.
-   * Erasing to the end of the line would erase that cell too. */
+  /* VTE reflows a colored erase-to-end while tmux can trim it. Paint
+   * the background as cells so the terminal and retained frame agree
+   * on the extent of every row, including blank separators. */
   if (row->cols >= width)
     return sl_row_append(row, "\033[0m", 4);
   if (sl_row_append(row, sl_dialog_background,
                     sizeof(sl_dialog_background) - 1) != 0)
     return -1;
-  if (!scrollback)
-    return sl_row_append(row, "\033[K\033[0m", 7);
   while (row->cols < width) {
     int cells = width - row->cols;
     if (cells > (int)sizeof(spaces) - 1)
@@ -3723,7 +3736,7 @@ static int sl_dialog_export_row(sl_t *self, void *context, const char **bytes,
       return SL_ERROR_NOMEM;
   } else
     return SL_OK;
-  if (sl_dialog_fill(&preview->row, preview->width, 1) ||
+  if (sl_dialog_fill(&preview->row, preview->width) ||
       sl_row_append(&preview->row, "\n", 1))
     return SL_ERROR_NOMEM;
   *bytes = preview->row.text;
@@ -4991,9 +5004,12 @@ static int sl_native_reconcile_rendered_frame(sl_t *self, int width, int height,
   if (!height_only)
     sl_render_reflow_geometry(impl, width, &span, &offset, &column,
                               &editor_offset);
+  /* Reflow can move the painted tail of the last row below the caret.
+   * Use the live cursor as the anchor whenever rows follow it. */
   replace_frame = repaint && impl->active_prompt &&
                   impl->rendered_cursor_valid &&
-                  old_offset < impl->rendered_rows - 1;
+                  (old_offset < impl->rendered_rows - 1 ||
+                   (impl->rendered_dialog && offset < span - 1));
   {
     int line_rows = sl_surface_native_reflow_rows(impl->output_surface, width);
     int top = impl->rendered_top_row + line_rows;
@@ -5245,6 +5261,10 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
   }
   old_rows = impl->rendered_rows;
   old_top = impl->rendered_top_row;
+  /* Keep the dialog one soft-wrapped line. Hard breaks between full-width
+   * rows would double its height even on a one-column shrink. */
+  if (dialog && (old_rows != visible || old_top != top))
+    render->reset = 1;
   current_row = impl->rendered_cursor_valid && old_rows > 0 && old_top == top
                     ? impl->rendered_cursor_row
                     : -1;
@@ -5268,7 +5288,6 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     old_row = top + i - old_top;
     if (old_row < 0 || old_row >= old_rows ||
         !sl_row_equal(impl, render, old_row, render_row)) {
-      /* Dialogs paint the blank tail beyond the stored text width. */
       int erase = render->reset || old_row < 0 || old_row >= old_rows ||
                   (impl->rendered_dialog && !dialog) ||
                   impl->rendered_cols[old_row] > render->rows[render_row].cols;
@@ -5286,9 +5305,10 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
         }
       }
       if (!patch_row) {
-        if (sl_write_frame_cursor(impl, height, top + i, 0) != 0)
+        if (!(dialog && i && current_row == i - 1 && current_col == width) &&
+            sl_write_frame_cursor(impl, height, top + i, 0) != 0)
           rc = -1;
-        if (rc == 0 && erase && sl_clear_prompt_row(impl) != 0)
+        if (rc == 0 && !dialog && erase && sl_clear_prompt_row(impl) != 0)
           rc = -1;
         if (rc == 0 && render->rows[render_row].len > 0 &&
             sl_write_all(impl->output_fd, render->rows[render_row].text,
@@ -5412,7 +5432,7 @@ retry:
    * row to the physical terminal margin, including the editor. */
   if (render.dialog) {
     for (i = 0; i < render.count; ++i)
-      if (sl_dialog_fill(&render.rows[i], render.columns, 0)) {
+      if (sl_dialog_fill(&render.rows[i], render.columns)) {
         sl_render_free(&render);
         sl_set_error(self, "failed to finish dialog row");
         return -1;
