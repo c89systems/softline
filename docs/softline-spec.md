@@ -147,8 +147,11 @@ ownership, geometry and resize reconciliation.
 
 While a form or approval dialog is open, Softline waits for 100 ms of stable
 terminal dimensions before rebuilding the dialog for a resize. The interval
-starts when the editor observes the latest width or height change. Typing,
-switching dialogs, and writing live output still update the screen immediately.
+starts when the editor observes the latest width or height change. The terminal
+can rewrap existing text during the drag. Typing and switching dialogs still
+update the screen immediately. Live output continues above the rewrapped
+dialog. If fewer than two output rows remain, Softline redraws the dialog
+immediately to make room for the next write.
 
 The prompt, queue previews, and status lines share a theme. Use
 `sl_set_prompt_theme()`, `sl_set_statusline()` and the `sl_set_status_*`

@@ -1343,6 +1343,44 @@ cleanup:
   return failed || errors;
 }
 
+static int streaming_dialog_case(const char *example) {
+  struct chat c;
+  struct snapshot s;
+  int failed = 0;
+  REQUIRE(start_chat(&c, example, "gruvbox", 24, 8) == 0);
+  send_input(&c, "/form fields\r");
+  REQUIRE(wait_visible(&c, "1 pending") == 0);
+  send_input(&c, "hello\r");
+  REQUIRE(wait_visible(&c, "A short answer") == 0);
+  send_input(&c, "draft\033a");
+  REQUIRE(wait_visible(&c, "? Smoke check") == 0);
+  REQUIRE(coordinated_resize(&c, 76, 24, 0) == 0);
+  REQUIRE(wait_visible(&c, "italic context") == 0);
+  REQUIRE(coordinated_resize(&c, 66, 23, 0) == 0);
+  REQUIRE(coordinated_resize(&c, 82, 25, 0) == 0);
+  REQUIRE(coordinated_resize(&c, 89, 26, 0) == 0);
+  REQUIRE(wait_dialog_width(&c, 89) == 0);
+  REQUIRE(wait_visible(&c, "Try another prompt.") == 0);
+  s = transcript(&c.screen, frames->observed[0]);
+  compact(s.text, frames->normalized);
+  REQUIRE(occurrences(frames->normalized, "Alt+Anext") == 1);
+  REQUIRE(occurrences(frames->normalized, "Buildservice(demo)") == 1);
+  REQUIRE(strstr(frames->normalized,
+                 "Hereisitaliccontext,boldemphasis,andcodeinoneparagraph."));
+  REQUIRE(!strncmp(last_row(s.text), "? Smoke check", 13) && s.column == 13);
+  send_input(&c, "\033");
+  REQUIRE(wait_bottom_prompt(&c, "> draft\n") == 0);
+  s = transcript(&c.screen, frames->observed[0]);
+  REQUIRE(!strstr(s.text, "Build service"));
+cleanup:
+  if (failed) {
+    s = visible_frame(&c, frames->observed[0]);
+    fprintf(stderr, "Streaming dialog frame:\n%s\n", s.text);
+  }
+  close_chat(&c);
+  return failed || errors;
+}
+
 static int dialog_case(const char *example) {
   struct chat c;
   struct snapshot s;
@@ -1462,6 +1500,7 @@ int main(int argc, char **argv) {
     return stalled_case(argv[2]);
   if (!strcmp(argv[1], "dialog")) {
     int failed = dialog_case(argv[2]);
+    failed |= streaming_dialog_case(argv[2]);
     failed |= dialog_resize_case(argv[2], "/form fields\r", " 42",
                                  "? Smoke check 42");
     failed |= dialog_resize_case(argv[2], "/form approval\r", NULL,

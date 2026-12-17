@@ -1051,6 +1051,8 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
   switch (command) {
   case '.':
     return sl_set_status_message(editor, NULL);
+  case 's':
+    return sl_output_stream_write(editor, "Agent working\n", 14);
   case 'w':
     return sl_set_screen_width(editor, 7);
   case 'W':
@@ -1171,8 +1173,8 @@ struct form_screen {
   VTerm *terminal;
 };
 
-static int expect_frame(struct form_screen *screen, const char *last,
-                        const char *also) {
+static int read_frame(struct form_screen *screen, const char *last,
+                      const char *also, const char *absent) {
   char output[8192];
   struct pollfd fd = {0};
   size_t used = 0;
@@ -1185,6 +1187,7 @@ static int expect_frame(struct form_screen *screen, const char *last,
     vterm_input_write(screen->terminal, output + used, (size_t)n);
     used += (size_t)n;
     output[used] = '\0';
+    CHECK(!absent || !strstr(output, absent));
     if (strstr(output, last)) {
       CHECK(!also || strstr(output, also));
       return 0;
@@ -1192,6 +1195,11 @@ static int expect_frame(struct form_screen *screen, const char *last,
   }
   fprintf(stderr, "form render did not contain %s\n", last);
   return 1;
+}
+
+static int expect_frame(struct form_screen *screen, const char *last,
+                        const char *also) {
+  return read_frame(screen, last, also, NULL);
 }
 
 /* expect_frame can return before the last rows or cursor positioning. */
@@ -1255,7 +1263,8 @@ static int expect_rejection_cleared(struct form_screen *screen) {
   return 0;
 }
 
-static int resize_burst(struct form_screen *screen, int commands) {
+static int resize_burst(struct form_screen *screen, int commands,
+                        int live_output) {
   static const int widths[] = {68, 64, 66, 62, 62};
   struct pollfd fd = {screen->master, POLLIN, 0};
   struct winsize size = {18, 72, 0, 0};
@@ -1269,8 +1278,12 @@ static int resize_burst(struct form_screen *screen, int commands) {
       ++size.ws_row;
     vterm_set_size(screen->terminal, size.ws_row, size.ws_col);
     CHECK(!ioctl(screen->master, TIOCSWINSZ, &size));
-    CHECK(write(commands, ".", 1) == 1);
-    CHECK(poll(&fd, 1, i == 4 ? 80 : 40) == 0);
+    CHECK(write(commands, live_output ? "s" : ".", 1) == 1);
+    if (live_output) {
+      CHECK(!read_frame(screen, "Agent working", NULL, "Choose a branch"));
+      CHECK(!finish_frame(screen));
+    }
+    CHECK(poll(&fd, 1, i == 4 ? 60 : 50) == 0);
   }
   CHECK(!expect_frame(screen, "(●) \033[1mAlpha", NULL));
   return expect_idle_screen(screen);
@@ -1290,7 +1303,7 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
       CHECK(!expect_frame(screen, "Choose a branch", NULL));
       if (*scenario == 'e') {
         struct winsize size = {18, 7, 0, 0};
-        CHECK(!resize_burst(screen, commands));
+        CHECK(!resize_burst(screen, commands, live_output));
         /* The two-cell marker and Alpha fill a seven-column terminal.
          * Check the final screen after the next row has been painted. */
         vterm_set_size(screen->terminal, size.ws_row, size.ws_col);

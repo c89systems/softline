@@ -5022,7 +5022,10 @@ static int sl_native_reconcile_rendered_frame(sl_t *self, int width, int height,
     int top = impl->rendered_top_row + line_rows;
     int space =
         height - impl->rendered_height - line_rows - (offset - old_offset);
-    int available = height - 1 - (top + offset);
+    /* A dialog kept on screen during resize can wrap past its caret.
+     * Reserve its entire painted tail before addressing producer output. */
+    int last_row = impl->resize_deadline ? span - 1 : offset;
+    int available = height - 1 - (top + last_row);
     /* Native reflow adds rows before the prompt. The terminal can restore
      * history into the space revealed by growth or row contraction. */
     if (height < impl->rendered_height) {
@@ -5058,8 +5061,8 @@ static int sl_native_reconcile_rendered_frame(sl_t *self, int width, int height,
           return -1;
       }
     }
-    if (top + offset >= height)
-      top -= top + offset - height + 1;
+    if (top + last_row >= height)
+      top = height - 1 - last_row;
     if (replace_frame) {
       int fd = impl->output_fd;
       int rows = sl_output_prompt_rows(impl);
@@ -5087,6 +5090,10 @@ static int sl_native_reconcile_rendered_frame(sl_t *self, int width, int height,
     return -1;
   impl->rendered_height = height;
   impl->rendered_cursor_valid = 0;
+  /* During a resize burst, reserve the cells the terminal has reflowed.
+   * The settled dialog layout will set its own height on the next paint. */
+  if (impl->resize_deadline)
+    impl->native_prompt_rows = height - impl->rendered_top_row;
   /* Retained rows can sit above the bottom after sparse viewport growth.
    * The producer's margins must still exclude their actual cells. */
   if (sl_output_surface_reconcile(
@@ -5576,7 +5583,8 @@ static int sl_same_dialog(const sl_impl_t *impl) {
 }
 
 /* Coalesce passive resizes before wrapping the dialog or rendering Markdown.
- * Input, new review targets and producer writes need current geometry now. */
+ * A live write can update the physical frame before the layout settles.
+ * Only a completed paint ends the wait, even if the dimensions now match. */
 static int sl_render_refresh(sl_t *self, const char *prompt) {
   enum { quiet_ms = 100 };
   sl_impl_t *impl = sl_impl(self);
@@ -5585,7 +5593,7 @@ static int sl_render_refresh(sl_t *self, const char *prompt) {
   if (!sl_same_dialog(impl) || sl_transcript_visible(self) ||
       ioctl(impl->output_fd, TIOCGWINSZ, &size) != 0 || !size.ws_col ||
       !size.ws_row ||
-      (size.ws_col == impl->rendered_width &&
+      (!impl->resize_deadline && size.ws_col == impl->rendered_width &&
        size.ws_row == impl->rendered_height))
     return sl_render_apply(self, prompt);
 
@@ -5968,7 +5976,7 @@ static int sl_prepare_native_output(sl_t *self) {
   sl_impl_t *impl = sl_impl(self);
   if (!impl)
     return SL_ERROR_INVALID;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   if (!impl->output_surface) {
     if (sl_output_surface_reconcile(
@@ -5976,7 +5984,7 @@ static int sl_prepare_native_output(sl_t *self) {
       sl_set_error(self, "failed to resize native output surface");
       return SL_ERROR_IO;
     }
-  } else if (!impl->active_prompt) {
+  } else if (!impl->active_prompt || impl->resize_deadline) {
     int old_width;
     int old_terminal_rows;
     sl_surface_geometry(impl->output_surface, &old_width, NULL,
@@ -5993,6 +6001,11 @@ static int sl_prepare_native_output(sl_t *self) {
                        "failed to reconcile retained prompt after resize");
           return SL_ERROR_IO;
         }
+        /* A clipped dialog cannot share either of the two minimum output
+         * rows. Page it immediately before letting the producer write. */
+        if (impl->active_prompt && impl->rendered_top_row < 2 &&
+            sl_render_apply(self, impl->active_prompt) != 0)
+          return SL_ERROR_IO;
       } else {
         /* No editor cells exist to reserve below the output cursor. */
         if (sl_output_surface_reconcile(self, sl_terminal_rows(impl)) != 0) {
@@ -6005,8 +6018,7 @@ static int sl_prepare_native_output(sl_t *self) {
   /* Margin changes home the cursor. A partial or rejected fragment may emit
    * no producer bytes, so restore the retained input cursor here rather than
    * depending on the suffix of a later native write. */
-  if (!impl->active_prompt && impl->rendered_rows > 0 &&
-      !impl->rendered_cursor_valid) {
+  if (impl->rendered_rows > 0 && !impl->rendered_cursor_valid) {
     if (sl_write_frame_cursor(impl, impl->rendered_height,
                               impl->rendered_top_row +
                                   impl->rendered_cursor_row,
