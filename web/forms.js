@@ -191,7 +191,10 @@ export class FormPanel {
       if (form === this.active) {
         this.wait(false);
         if (field) this.fieldError(field, event.text || '', this.panel.contains(this.document.activeElement));
-        else this.error.textContent = event.text || '';
+        else {
+          this.error.textContent = event.text || '';
+          if (this.error.textContent) this.reveal(this.error);
+        }
       } else if (field) field.errorText = event.text || '';
       else form.errorText = event.text || '';
       return;
@@ -305,9 +308,13 @@ export class FormPanel {
     field.input.focus({ preventScroll: true });
     // Keep a rejection and its answer together. For a taller label reveal
     // the error and the start of the answer without moving the conversation.
-    const bounds = row.getBoundingClientRect();
+    this.reveal(row, field.error.textContent ? field.error : row);
+  }
+
+  reveal(last, first = last) {
+    const bounds = last.getBoundingClientRect();
     const panel = this.panel.getBoundingClientRect();
-    const top = field.error.textContent ? field.error.getBoundingClientRect().top : bounds.top;
+    const top = first === last ? bounds.top : first.getBoundingClientRect().top;
     if (top < panel.top || bounds.bottom - top > panel.height)
       this.panel.scrollTop += top - panel.top;
     else if (bounds.bottom > panel.bottom)

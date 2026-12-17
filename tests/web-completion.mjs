@@ -692,6 +692,20 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       open();
       visible();
       assert((ui.document.activeElement.tagName === 'TEXTAREA') === (initial === 'Option 24'), 'wrong answer restored');
+      panel.fire('keydown', { key: 'Enter', target: ui.document.activeElement });
+      const notice = ui.get('request-error'), feed = ui.get('feed');
+      const before = feed.scrollTop;
+      notice.getBoundingClientRect = () => {
+        const top = 1300 - panel.scrollTop;
+        const height = initial === 'custom' ? 360 : 40;
+        return { top, bottom: top + height, height };
+      };
+      ui.event({ type: 'form_error', id, text: 'Request could not be completed.' });
+      const bounds = notice.getBoundingClientRect();
+      assert(notice.textContent && bounds.top >= panel.rect.top &&
+        bounds.top + Math.min(bounds.height, panel.clientHeight) <= panel.rect.bottom,
+        'request rejection is outside the visible panel');
+      assert(feed.scrollTop === before, 'request rejection scrolled the conversation');
     });
   }
   await check('requests queue without stealing focus and Enter sends an answer', ui => {
