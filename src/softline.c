@@ -8783,7 +8783,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * typed before that focus had no reviewed target. Keep ordinary draft
      * shortcuts available when no approval is focused. */
     if ((review.id || (replayed && impl->prompt_queue.approval_focused)) &&
-        (sl_approval_answer_key(key) || (key == 'x' && was_reviewing)) &&
+        (sl_approval_answer_key(key) || (key == 'x' && was_reviewing) ||
+         (key == SL_KEY_ALT_E && review.id)) &&
         (!review.id || review.epoch != impl->prompt_queue.approval_epoch ||
          review.id != impl->prompt_queue.approval_id ||
          !impl->prompt_queue.approval_focused ||
@@ -9196,7 +9197,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           sl_prompt_queue_bell(impl);
         break;
       }
-      if (key == SL_KEY_ALT_A) {
+      /* Only an opener that reserved a dialog before deferral may take
+       * ownership of a draft. A later arrival did not receive that key. */
+      if (key == SL_KEY_ALT_A && (!replayed || review.id || !impl->len)) {
         int index = sl_prompt_review_index(impl, 0);
         if (index >= 0) {
           /* A deferred opener reserves its dialog even if earlier queued

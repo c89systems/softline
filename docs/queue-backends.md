@@ -152,13 +152,15 @@ paste. From the approval dialog, Alt-E transfers input to the edit immediately
 even while the dialog remains on screen. Typing `x` during that wait inserts
 it into the edit. If there is a chat draft, Alt-E leaves review focused.
 Subsequent edit/approval keys wait for the preceding item operation's
-outcome. A deferred decision applies only to the revision focused when the
-operator pressed the key. Cycling away and returning requires a new decision
-even if the revision is unchanged. In the review dialog, `x` retains the button selected
-at keypress even if the selection moves while the operation finishes.
+outcome. A deferred decision or Alt-E on a focused approval applies only to
+the revision focused when the operator pressed the key. Cycling away and
+returning requires a new decision even if the revision is unchanged.
+In the review dialog, `x` retains the button selected at keypress even if
+the selection moves while the operation finishes.
 Decisions keep their input order when a backend acknowledgement arrives
-during a later keypress. Alt-A pressed over a draft still opens the dialog
-if earlier queued edits clear the draft before replay.
+during a later keypress. Alt-A over a draft reserves the current approval
+even if earlier queued edits clear the draft before replay. If no approval
+was available, a later arrival cannot take focus from that draft.
 If Alt-A and the decision both wait for replay, choose again once the approval
 has focus. Replayed Enter cannot submit the draft behind the dialog.
 While a modal review is waiting to open, dialog keys also wait, even if the
