@@ -2801,6 +2801,7 @@ static void sl_render_store_clear(sl_impl_t *impl) {
   impl->rendered_cap = 0;
   impl->rendered_rows = 0;
   impl->rendered_dialog = 0;
+  impl->resize_deadline = 0;
   impl->prompt_queue.display_visible = 0;
   impl->rendered_editor_first = 0;
   impl->rendered_cursor_row = 0;
@@ -5373,8 +5374,9 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
   return rc;
 }
 
-static void sl_queue_rendered(sl_prompt_queue_t *queue,
-                              const sl_render_t *render) {
+static void sl_frame_rendered(sl_impl_t *impl, const sl_render_t *render) {
+  sl_prompt_queue_t *queue = &impl->prompt_queue;
+  impl->rendered_form_serial = impl->form ? impl->form->serial : 0;
   queue->display_deadline = render->queue_deadline;
   queue->display_visible = render->queue_visible;
   queue->approval_rendered_epoch = queue->approval_epoch;
@@ -5395,6 +5397,7 @@ static int sl_render_apply_frame(sl_t *self, const char *prompt, int reset) {
   impl = sl_impl(self);
   if (!impl)
     return -1;
+  impl->resize_deadline = 0;
   if (sl_transcript_visible(self)) {
     /* The alternate screen has no queue preview to repaint at this deadline. */
     impl->prompt_queue.display_deadline = 0;
@@ -5460,7 +5463,7 @@ retry:
   if (sl_prompt_uses_absolute_rows(impl)) {
     rc = sl_render_apply_absolute(self, &render);
     if (rc == 0)
-      sl_queue_rendered(&impl->prompt_queue, &render);
+      sl_frame_rendered(impl, &render);
     sl_render_free(&render);
     if (rc == 1)
       goto retry;
@@ -5494,7 +5497,7 @@ retry:
                               render.cursor_col, -1)) {
     impl->rendered_width = columns;
     impl->rendered_height = sl_terminal_height(impl);
-    sl_queue_rendered(&impl->prompt_queue, &render);
+    sl_frame_rendered(impl, &render);
     sl_render_free(&render);
     return 0;
   }
@@ -5549,7 +5552,7 @@ retry:
   if (rc == 0) {
     impl->rendered_width = columns;
     impl->rendered_height = sl_terminal_height(impl);
-    sl_queue_rendered(&impl->prompt_queue, &render);
+    sl_frame_rendered(impl, &render);
   }
   sl_render_free(&render);
   if (rc != 0)
@@ -5559,6 +5562,43 @@ retry:
 
 static int sl_render_apply(sl_t *self, const char *prompt) {
   return sl_render_apply_frame(self, prompt, 0);
+}
+
+static int sl_same_dialog(const sl_impl_t *impl) {
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  if (!impl->rendered_dialog)
+    return 0;
+  if (impl->form)
+    return impl->rendered_form_serial == impl->form->serial;
+  return !impl->rendered_form_serial && sl_queue_reviewing(impl) &&
+         queue->approval_rendered_epoch == queue->approval_epoch &&
+         queue->rendered_focus_epoch == queue->focus_epoch;
+}
+
+/* Coalesce passive resizes before wrapping the dialog or rendering Markdown.
+ * Input, new review targets and producer writes need current geometry now. */
+static int sl_render_refresh(sl_t *self, const char *prompt) {
+  enum { quiet_ms = 100 };
+  sl_impl_t *impl = sl_impl(self);
+  struct winsize size;
+  int64_t now;
+  if (!sl_same_dialog(impl) || sl_transcript_visible(self) ||
+      ioctl(impl->output_fd, TIOCGWINSZ, &size) != 0 || !size.ws_col ||
+      !size.ws_row ||
+      (size.ws_col == impl->rendered_width &&
+       size.ws_row == impl->rendered_height))
+    return sl_render_apply(self, prompt);
+
+  now = sl_queue_display_now();
+  if (now < 0)
+    return sl_render_apply(self, prompt);
+  if (!impl->resize_deadline || size.ws_col != impl->resize_width ||
+      size.ws_row != impl->resize_height) {
+    impl->resize_width = size.ws_col;
+    impl->resize_height = size.ws_row;
+    impl->resize_deadline = now + quiet_ms;
+  }
+  return now < impl->resize_deadline ? 0 : sl_render_apply(self, prompt);
 }
 
 static void sl_save_handoff_frame(sl_impl_t *impl) {
@@ -7194,6 +7234,7 @@ static ssize_t sl_read_input_byte(sl_t *self, char *ch, int timeout_ms) {
   int ready;
   int dispatched;
   int poll_timeout_ms;
+  int64_t ui_deadline;
   int deadline_valid;
   int image_was_pending;
   struct timespec deadline_started;
@@ -7276,16 +7317,20 @@ retry:
     poll_timeout_ms = 0;
   if ((poll_timeout_ms < 0 || poll_timeout_ms > SL_UI_TICK_CADENCE_MS) &&
       (impl->terminal_children || impl->idle_callback ||
-       sl_transcript_visible(self) ||
+       impl->rendered_dialog || sl_transcript_visible(self) ||
        sl_surface_is_native(impl->output_surface) ||
        (impl->statusline.enabled && impl->statusline.spinner &&
         impl->statusline.busy)))
     poll_timeout_ms = SL_UI_TICK_CADENCE_MS;
   /* UI deadlines may wake the main read, but must not shorten an escape/UTF-8
    * sequence's own bounded read. */
-  if (timeout_ms < 0 && impl->prompt_queue.display_deadline) {
+  ui_deadline = impl->prompt_queue.display_deadline;
+  if (impl->resize_deadline &&
+      (!ui_deadline || impl->resize_deadline < ui_deadline))
+    ui_deadline = impl->resize_deadline;
+  if (timeout_ms < 0 && ui_deadline) {
     int64_t now = sl_queue_display_now();
-    int64_t remaining = impl->prompt_queue.display_deadline - now;
+    int64_t remaining = ui_deadline - now;
     int delay = now < 0 || remaining <= 0 ? 0
                 : remaining > INT_MAX     ? INT_MAX
                                           : (int)remaining;
@@ -7316,11 +7361,11 @@ retry:
     goto retry;
   if (ready <= 0)
     return ready;
-  /* Reconcile an input-owned resize before handing ready data to producers.
-   * The feed call then uses that cursor ledger without its own round trip. */
+  /* A watch may have no output. An actual feed always reconciles any
+   * outstanding resize before writing to the terminal. */
   if (impl->active_prompt && impl->rendered_rows > 0 &&
       sl_native_resize_pending(impl) &&
-      sl_render_apply(self, impl->active_prompt) != 0) {
+      sl_render_refresh(self, impl->active_prompt) != 0) {
     errno = EIO;
     return -1;
   }
@@ -8852,7 +8897,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     render_prompt =
         impl->history_search_active && search.prompt ? search.prompt : prompt;
     impl->active_prompt = render_prompt;
-    if (redraw_backend && sl_render_apply(self, render_prompt) != 0) {
+    if (redraw_backend && sl_render_refresh(self, render_prompt) != 0) {
       failed = 1;
       break;
     }
@@ -9181,10 +9226,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     case SL_KEY_NONE:
       if (errno == EINTR) {
         errno = 0;
-        if (sl_render_apply(self, render_prompt) != 0) {
-          failed = 1;
-          done = 1;
-        }
       } else if (errno != 0) {
         failed = 1;
         done = 1;
@@ -9820,8 +9861,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * idle tick still redraws even below this bounded batch. */
     if (!done && (!deferred_input || deferred_since_render >= 4096)) {
       sl_completion_prepare(self);
-      if (sl_render_apply(self, render_prompt) != 0 ||
-          sl_show_review_overflow(self) != SL_OK) {
+      if ((review_key || key != SL_KEY_NONE
+               ? sl_render_apply(self, render_prompt)
+               : sl_render_refresh(self, render_prompt)) != 0 ||
+          (!impl->resize_deadline && sl_show_review_overflow(self) != SL_OK)) {
         failed = 1;
         done = 1;
       }
@@ -11147,7 +11190,7 @@ static int sl_set_status_message_method(sl_t *self, const char *message) {
   }
   free(impl->status_message);
   impl->status_message = copy;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   return SL_OK;
 }
@@ -11168,7 +11211,7 @@ static int sl_set_status_message_prefix_method(sl_t *self, const char *prefix) {
   }
   free(impl->status_message_prefix);
   impl->status_message_prefix = copy;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   return SL_OK;
 }
@@ -11187,7 +11230,7 @@ static int sl_set_status_message_colors_method(sl_t *self,
   }
   impl->status_message_prefix_color = prefix_color;
   impl->status_message_text_color = text_color;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   return SL_OK;
 }

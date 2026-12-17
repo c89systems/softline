@@ -1304,6 +1304,10 @@ static int dialog_resize_case(const char *example, const char *command,
   caret = s.column;
   compact(s.text, frames->baseline);
   REQUIRE(occurrences(frames->baseline, "Alt+Anext") == 1);
+  /* Reverse direction mid-drag without waiting for an intermediate paint.
+   * Check the resulting screen and scrollback at the first settled size. */
+  REQUIRE(coordinated_resize(&c, 83, 27, 1) == 0);
+  REQUIRE(coordinated_resize(&c, 105, 27, 1) == 0);
   for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
     REQUIRE(coordinated_resize(&c, sizes[i][0], sizes[i][1], 1) == 0);
     REQUIRE(wait_dialog_width(&c, sizes[i][0]) == 0);

@@ -237,6 +237,9 @@ typedef struct sl_impl {
   int cursor_hidden;
   int rendered_rows;
   int rendered_dialog;
+  unsigned long rendered_form_serial;
+  int resize_width, resize_height;
+  int64_t resize_deadline;
   int rendered_editor_first;
   int rendered_top_row;
   int rendered_cursor_row;

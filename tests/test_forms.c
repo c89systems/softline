@@ -1049,6 +1049,8 @@ static int focus_watch(sl_t *editor, const sl_watch_event_t *event,
   char command;
   CHECK(read(event->fd, &command, 1) == 1);
   switch (command) {
+  case '.':
+    return sl_set_status_message(editor, NULL);
   case 'w':
     return sl_set_screen_width(editor, 7);
   case 'W':
@@ -1253,6 +1255,27 @@ static int expect_rejection_cleared(struct form_screen *screen) {
   return 0;
 }
 
+static int resize_burst(struct form_screen *screen, int commands) {
+  static const int widths[] = {68, 64, 66, 62, 62};
+  struct pollfd fd = {screen->master, POLLIN, 0};
+  struct winsize size = {18, 72, 0, 0};
+  int i;
+  CHECK(!finish_frame(screen));
+  /* Wake the editor on each step. Even a height-only change should restart
+   * the quiet interval, and the final paint must need no further event. */
+  for (i = 0; i < 5; ++i) {
+    size.ws_col = widths[i];
+    if (i == 4)
+      ++size.ws_row;
+    vterm_set_size(screen->terminal, size.ws_row, size.ws_col);
+    CHECK(!ioctl(screen->master, TIOCSWINSZ, &size));
+    CHECK(write(commands, ".", 1) == 1);
+    CHECK(poll(&fd, 1, i == 4 ? 80 : 40) == 0);
+  }
+  CHECK(!expect_frame(screen, "(●) \033[1mAlpha", NULL));
+  return expect_idle_screen(screen);
+}
+
 static int exercise_host_focus(struct form_screen *screen, int commands,
                                int live_output) {
   int master = screen->master;
@@ -1266,9 +1289,10 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
       CHECK(write(commands, "p", 1) == 1);
       CHECK(!expect_frame(screen, "Choose a branch", NULL));
       if (*scenario == 'e') {
+        struct winsize size = {18, 7, 0, 0};
+        CHECK(!resize_burst(screen, commands));
         /* The two-cell marker and Alpha fill a seven-column terminal.
          * Check the final screen after the next row has been painted. */
-        struct winsize size = {18, 7, 0, 0};
         vterm_set_size(screen->terminal, size.ws_row, size.ws_col);
         CHECK(!ioctl(master, TIOCSWINSZ, &size));
         CHECK(write(master, "\t", 1) == 1);

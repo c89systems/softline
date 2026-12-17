@@ -126,8 +126,11 @@ LF is handled normally; no extra row advance is needed when LF comes next.
 Finite callbacks and live writes share the same native geometry reconciliation.
 Finite output reconciles the retained prompt before invoking its producer and
 again after each callback returns, including EOF. A resize during a callback
-uses the same tracked cursor delta as a live write. Resize reconciliation
-occurs before dispatching ready producer watches. Ordinary readline reserves
+uses the same tracked cursor delta as a live write. Before dispatching ready
+watches the editor normally reconciles a resize. An open dialog coalesces
+passive resizes for 100 ms after the last observed geometry change. A watch
+that writes output reconciles the pending resize before the write, so the
+producer never waits for the timer. Ordinary readline reserves
 its optional live scroll region at startup or between producer callbacks when
 enabled later. The pinned frame uses the configured wrap width, capped at the
 physical width, and the terminal dimensions determine its placement. On

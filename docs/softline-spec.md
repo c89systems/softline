@@ -145,6 +145,11 @@ native output session keeps the prompt at the terminal bottom. The
 [streaming output guide](softline-mdf-stream-design.md) covers producer
 ownership, geometry and resize reconciliation.
 
+While a form or approval dialog is open, Softline waits for 100 ms of stable
+terminal dimensions before rebuilding the dialog for a resize. The interval
+starts when the editor observes the latest width or height change. Typing,
+switching dialogs, and writing live output still update the screen immediately.
+
 The prompt, queue previews, and status lines share a theme. Use
 `sl_set_prompt_theme()`, `sl_set_statusline()` and the `sl_set_status_*`
 methods to configure them. The application supplies status text and busy state.
