@@ -599,7 +599,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       assert(results().length === 1 && results()[0].get('f_branch') === expected, 'wrong answer');
     });
   }
-  for (const [initial, height] of [['Option 24', 48], ['Option 24', 300], ['custom', 64]]) {
+  for (const [initial, height] of [['Option 1', 40], ['Option 24', 48], ['Option 24', 300], ['custom', 64]]) {
     await check('long question reveals ' + initial + ' at row height ' + height, ui => {
       const id = 'long-choice', field = 'answer', panel = ui.get('request-form');
       panel.rect = { top: 100, bottom: 300, height: 200 };
@@ -610,9 +610,10 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         const element = create(tag);
         const bounds = element.getBoundingClientRect.bind(element);
         element.getBoundingClientRect = () => {
-          if (element.className !== 'answer-choice') return bounds();
+          if (!['answer-choice', 'request-field-error'].includes(element.className)) return bounds();
           const top = 140 + (element.parent.children.indexOf(element) - 1) * 40 - panel.scrollTop;
-          return { top, bottom: top + height, height };
+          const size = element.className === 'answer-choice' ? height : 32;
+          return { top, bottom: top + size, height: size };
         };
         return element;
       };
@@ -630,11 +631,29 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       };
       open();
       visible();
+      const selected = ui.document.activeElement;
+      panel.fire('keydown', { key: 'Enter', target: selected });
+      panel.scrollTop = initial === 'Option 1' ? 600 : 0;
+      ui.event({ type: 'form_error', id, field, text: 'Choose a different answer.' });
+      const rejected = () => {
+        const error = ui.get('request-fields').querySelector('p');
+        const bounds = error.getBoundingClientRect();
+        const row = ui.document.activeElement.closest('.answer-choice').getBoundingClientRect();
+        assert(error.textContent && bounds.top >= panel.rect.top && bounds.bottom <= panel.rect.bottom,
+          'rejection is outside the visible panel');
+        assert(row.top >= panel.rect.top && row.top + 24 <= panel.rect.bottom,
+          'rejection hid the selected input');
+      };
+      assert(ui.document.activeElement === selected, 'rejection moved focus away from the answer');
+      rejected();
+      panel.fire('keydown', { key: 'Escape', target: selected });
+      open();
+      rejected();
       panel.fire('keydown', { key: initial === 'custom' ? 'ArrowUp' : 'ArrowDown', target: ui.document.activeElement });
       panel.fire('keydown', { key: 'Escape', target: ui.document.activeElement });
       open();
       visible();
-      assert((ui.document.activeElement.tagName === 'TEXTAREA') === (initial !== 'custom'), 'wrong answer restored');
+      assert((ui.document.activeElement.tagName === 'TEXTAREA') === (initial === 'Option 24'), 'wrong answer restored');
     });
   }
   await check('requests queue without stealing focus and Enter sends an answer', ui => {

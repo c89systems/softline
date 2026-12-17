@@ -282,16 +282,24 @@ export class FormPanel {
 
   focusRequest(form) {
     const field = form.kind === 'Question' && !form.pending ? form.fields.values().next().value : null;
-    const input = field?.input || this.message;
-    input.focus({ preventScroll: true });
-    const row = input.closest('.answer-choice');
-    if (!row) return;
-    // Reveal the whole label within the panel without moving the conversation.
-    // For a taller answer keep its radio and the start of the text visible.
+    if (field) this.focusField(field, { preventScroll: true });
+    else this.message.focus({ preventScroll: true });
+  }
+
+  focusField(field, options) {
+    const row = field.input.closest('.answer-choice');
+    if (!row) {
+      field.input.focus(options);
+      return;
+    }
+    field.input.focus({ preventScroll: true });
+    // Keep a rejection and its answer together. For a taller label reveal
+    // the error and the start of the answer without moving the conversation.
     const bounds = row.getBoundingClientRect();
     const panel = this.panel.getBoundingClientRect();
-    if (bounds.top < panel.top || bounds.height > panel.height)
-      this.panel.scrollTop += bounds.top - panel.top;
+    const top = field.error.textContent ? field.error.getBoundingClientRect().top : bounds.top;
+    if (top < panel.top || bounds.bottom - top > panel.height)
+      this.panel.scrollTop += top - panel.top;
     else if (bounds.bottom > panel.bottom)
       this.panel.scrollTop += bounds.bottom - panel.bottom;
   }
@@ -404,9 +412,11 @@ export class FormPanel {
   }
 
   fieldError(field, message, focus = false) {
+    const row = message && field.input.closest('.answer-choice');
+    if (row) row.closest('fieldset').insertBefore(field.error, row);
     field.error.textContent = message;
     field.input.setAttribute('aria-invalid', String(!!message));
-    if (focus) field.input.focus();
+    if (focus) this.focusField(field);
   }
 
   wait(pending) {
@@ -436,7 +446,7 @@ export class FormPanel {
         if (error) firstError ||= field;
         if (value) payload[`f_${key}`] = value;
       }
-      if (firstError) { firstError.input.focus(); return; }
+      if (firstError) { this.focusField(firstError); return; }
     }
     if (this.send('form_result', payload)) this.wait(true);
   }

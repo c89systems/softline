@@ -342,7 +342,9 @@ its single text field, the editor lists the answers vertically. Each label
 wraps independently. The final row is a text area with an **Other…**
 placeholder. Use ↑/↓ to move. Selecting the last row focuses it immediately.
 Opening or returning to a choice question scrolls its selected answer into
-view within the panel. Cycling to another request preserves the write-in
+view within the panel. A validation error appears immediately above the
+selected answer and stays with it when the question reopens.
+Cycling to another request preserves the write-in
 text and caret even when a preset is selected.
 Enter sends the selected label or typed answer as the field text.
 Shift+Enter inserts a newline in the text area.
