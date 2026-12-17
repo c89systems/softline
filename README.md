@@ -174,9 +174,9 @@ On the terminal, call `sl_form_open()` on the editor owner thread to queue a
 request. Call `sl_form_focus(form)` to show a specific confirmation, question,
 or form, including from a watch callback. Softline processes buffered and
 deferred keys in the current view and finishes any bracketed paste before
-switching focus on redraw. If a watch or idle callback withdraws the visible
-form, Softline discards buffered form input and any remaining bytes of a
-partial bracketed paste before accepting fresh input in chat. Suspending
+switching focus on redraw. If the host withdraws the visible form, even
+between reads on a live stream, Softline discards buffered form input and
+the rest of any bracketed paste before accepting fresh input in chat. Suspending
 and resuming the editor preserves both paste handling and pending focus.
 Ctrl-C still reaches the host binding or interrupts the read.
 Alt+A cycles through host requests in arrival

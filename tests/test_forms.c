@@ -673,9 +673,17 @@ static int focus_response(void *context, const sl_form_result_t *result) {
   return SL_OK;
 }
 
+enum boundary_kind {
+  WITHDRAW_IDLE,
+  SUSPEND_PASTE,
+  WITHDRAW_BETWEEN_READS,
+  WITHDRAW_PASTE_BETWEEN_READS
+};
+
 struct input_boundary {
   struct focus_host host;
-  int paste, signal, phase, failed;
+  enum boundary_kind kind;
+  int signal, phase, failed;
 };
 
 static int suspend_paste(sl_t *editor, const sl_watch_event_t *event,
@@ -690,27 +698,34 @@ static int suspend_paste(sl_t *editor, const sl_watch_event_t *event,
 
 static int boundary_step(sl_t *editor, struct input_boundary *input) {
   struct focus_host *host = &input->host;
+  int paste = input->kind == SUSPEND_PASTE;
   const char *keys;
   switch (input->phase++) {
   case 0:
-    keys = input->paste ? "\033[200~start" : "draft\033a";
+    keys = paste ? "\033[200~start" : "draft\033a";
     break;
   case 1:
-    if (input->paste) {
+    if (paste) {
       CHECK(write(input->signal, "s", 1) == 1);
       return 0;
     }
-    /* Withdraw after the key read, with a burst already waiting. */
-    CHECK(write(host->master, "x\r", 2) == 2);
+    /* A live stream retains the buffered answer even if the host ends
+     * this read and only then withdraws the visible form. */
+    keys = input->kind == WITHDRAW_PASTE_BETWEEN_READS
+               ? "\033[200~x\r\033[201~\r"
+               : "x\r";
+    CHECK(write(host->master, keys, strlen(keys)) == (ssize_t)strlen(keys));
+    if (input->kind != WITHDRAW_IDLE)
+      return sl_cancel(editor);
     sl_form_close(host->provider);
     host->provider = NULL;
     return 0;
   case 2:
     /* Let the resumed editor poll once before delivering the suffix. */
-    keys = input->paste ? "lx\rend\033[201~" : "!\r";
+    keys = paste ? "lx\rend\033[201~" : "!\r";
     break;
   case 3:
-    CHECK(input->paste && !host->responses &&
+    CHECK(paste && !host->responses &&
           !strcmp(sl_buffer(editor), "startlx\nend"));
     keys = "lx!\r";
     break;
@@ -729,18 +744,21 @@ static void boundary_idle(sl_t *editor, void *context) {
   }
 }
 
-static int form_input_boundary(int paste) {
+static int form_input_boundary(enum boundary_kind kind) {
   struct input_boundary input = {0};
   struct winsize size = {18, 72, 0, 0};
   sl_config_t config;
   sl_watch_id_t watch;
-  int slave, signal[2];
+  int slave, signal[2], paste = kind == SUSPEND_PASTE;
+  const char *expected = paste                   ? "startlx\nend!"
+                         : kind == WITHDRAW_IDLE ? "draft!"
+                                                 : "!";
   sl_t *editor;
   char *line;
   CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
   CHECK(!pipe(signal));
   input.signal = signal[1];
-  input.paste = paste;
+  input.kind = kind;
   sl_config_init(&config);
   config.input_fd = config.output_fd = slave;
   editor = sl_create_with_config(&config);
@@ -753,9 +771,14 @@ static int form_input_boundary(int paste) {
   if (paste)
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_SUSPENDED);
+  else if (kind != WITHDRAW_IDLE) {
+    CHECK(!sl_readline(editor, "> ") &&
+          sl_last_readline_status(editor) == SL_READLINE_CANCELLED);
+    sl_form_close(input.host.provider);
+    input.host.provider = NULL;
+  }
   line = sl_readline(editor, "> ");
-  CHECK(!input.failed && line &&
-        !strcmp(line, paste ? "startlx\nend!" : "draft!") &&
+  CHECK(!input.failed && line && !strcmp(line, expected) &&
         input.host.responses == paste);
   sl_free_string(editor, line);
   sl_form_close(input.host.provider);
@@ -1108,8 +1131,10 @@ static int host_form_focus(int live_output) {
 }
 
 int main(void) {
-  int failures = form_input_boundary(0);
-  failures += form_input_boundary(1);
+  int failures = form_input_boundary(WITHDRAW_IDLE);
+  failures += form_input_boundary(SUSPEND_PASTE);
+  failures += form_input_boundary(WITHDRAW_BETWEEN_READS);
+  failures += form_input_boundary(WITHDRAW_PASTE_BETWEEN_READS);
   return failures || web_forms() || native_forms(0) || native_forms(1) ||
          host_form_focus(1) || host_form_focus(0);
 }

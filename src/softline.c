@@ -8577,7 +8577,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
     impl->bracketed_paste = 0;
-    impl->draining_dialog = 0;
     impl->acquiring_approval_edit = 0;
   }
   if (source)
@@ -8748,6 +8747,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     if (was_reviewing && !sl_queue_reviewing(impl))
       impl->draining_dialog = 1;
     if (impl->draining_dialog) {
+      /* Only an exhausted input poll ends the drain. A live stream can
+       * keep dialog typeahead buffered across separate readline calls. */
       if (idle_read)
         impl->draining_dialog = 0;
       else if (impl->form_paste || key != SL_KEY_CTRL_C) {
