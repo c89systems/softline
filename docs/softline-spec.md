@@ -273,6 +273,9 @@ When an edit changes a held prompt that exceeds the dialog height,
 the next review prints the revised text in scrollback before approval.
 When a focused dialog changes revision, Softline discards the buffered
 dialog input and keeps focus on the revised item for a fresh decision.
+On resume, Softline checks the suspended dialog before repainting.
+Buffered input for a replaced, released or removed approval cannot
+answer the new revision or submit the preserved chat draft.
 For a focused inline approval, Softline ignores buffered Alt-Y and Alt-N
 across the change, even through a Ctrl-L redraw. Ordinary typing still
 goes to chat. If a watch or idle callback removes

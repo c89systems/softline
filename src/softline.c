@@ -8712,6 +8712,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   impl->request_queue_dispatch = 0;
   impl->control_x_pending = 0;
   impl->active_readline = 1;
+  /* Resume can repaint the new revision before reading a single byte.
+   * Validate the previous dialog first, just as after a watch callback. */
+  if (impl->readline_suspended)
+    sl_check_review_owner(impl, impl->suspended_review_id,
+                          impl->suspended_review_epoch);
   sl_prompt_queue_schedule(impl);
   if (!sl_surface_is_native(impl->output_surface))
     sl_render_store_clear(impl);
@@ -9753,6 +9758,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       failed = 1;
     } else {
       impl->suspended_search = search;
+      impl->suspended_review_id = sl_review_input_owner(impl, 0);
+      impl->suspended_review_epoch = impl->prompt_queue.approval_epoch;
       impl->readline_suspended = 1;
       /* Public host edits remain part of this draft while the owner has
        * terminal control. Unjournaled mutations would invalidate undo ranges.

@@ -76,6 +76,7 @@ struct bridge {
   int state_before_save;
   const char *review_keys;
   enum review_update review_update;
+  int suspend_review;
   sl_transcript_id_t transcript;
   enum approval_outcome approval_outcome;
   enum sync_outcome save_sync;
@@ -1882,6 +1883,28 @@ static int deferred_review_keys(const char *keys, int modal) {
   return 0;
 }
 
+static int update_review_revision(sl_t *sl, struct bridge *bridge) {
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  entry.id = "remote/review";
+  entry.revision = "v2";
+  entry.text = "Replacement plan";
+  entry.held = bridge->review_update >= REPLACE_REVIEW;
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q1";
+  change.revision = "q2";
+  change.entries = &entry;
+  change.count = change.total_count = 1;
+  if (bridge->review_update == REMOVE_REVIEW) {
+    change.kind = SL_QUEUE_REMOVE;
+    change.item_id = entry.id;
+    change.entries = NULL;
+    change.count = change.total_count = 0;
+  }
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  return SL_OK;
+}
+
 static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
                                  void *context) {
   struct bridge *bridge = context;
@@ -1906,29 +1929,15 @@ static int watch_review_revision(sl_t *sl, const sl_watch_event_t *event,
       CHECK(write(bridge->master, "\033a", 2) == 2);
     return SL_OK;
   case 'u': {
-    sl_queue_entry_t entry = {0};
-    sl_queue_change_t change = {0};
     const char *keys = bridge->review_keys;
     CHECK(strstr(frame, "Original plan"));
     CHECK(!bridge->transcript || sl_transcript_visible(sl));
     CHECK(write(bridge->master, keys, strlen(keys)) == (ssize_t)strlen(keys));
-    entry.id = "remote/review";
-    entry.revision = "v2";
-    entry.text = "Replacement plan";
-    entry.held = bridge->review_update >= REPLACE_REVIEW;
-    change.kind = SL_QUEUE_UPSERT;
-    change.previous_revision = "q1";
-    change.revision = "q2";
-    change.entries = &entry;
-    change.count = change.total_count = 1;
-    if (bridge->review_update == REMOVE_REVIEW) {
-      change.kind = SL_QUEUE_REMOVE;
-      change.item_id = entry.id;
-      change.entries = NULL;
-      change.count = change.total_count = 0;
+    if (bridge->suspend_review) {
+      bridge->stage = 0;
+      return sl_suspend(sl);
     }
-    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
-    return SL_OK;
+    return update_review_revision(sl, bridge);
   }
   case 'n':
     CHECK(bridge->calls == 0);
@@ -2010,7 +2019,8 @@ static void stop_signal(int sig) {
   ++stop_signals;
 }
 
-static int review_change(const char *keys, enum review_update update) {
+static int review_change_run(const char *keys, enum review_update update,
+                             int suspend) {
   struct bridge bridge = {0};
   struct sigaction action = {0}, previous;
   int interrupt = keys && !strcmp(keys, "\003");
@@ -2025,6 +2035,7 @@ static int review_change(const char *keys, enum review_update update) {
   bridge.wake_requests = 1;
   bridge.review_keys = keys;
   bridge.review_update = update;
+  bridge.suspend_review = suspend;
   CHECK(create(&bridge, slave, slave, 1));
   /* Escape belongs to the viewer even if the review underneath disappears. */
   if (keys && !strcmp(keys, "\033"))
@@ -2047,8 +2058,18 @@ static int review_change(const char *keys, enum review_update update) {
     stop_signals = 0;
     CHECK(!sigaction(SIGINT, &action, &previous));
   }
+  if (suspend)
+    CHECK(sl_output_stream_begin(bridge.sl) == SL_OK);
   CHECK(write(bridge.signal[1], "s", 1) == 1);
   CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
+  if (suspend) {
+    CHECK(sl_last_readline_status(bridge.sl) == SL_READLINE_SUSPENDED);
+    CHECK(bridge.stage == 0 && !bridge.calls);
+    CHECK(update_review_revision(bridge.sl, &bridge) == SL_OK);
+    bridge.stage = 2;
+    CHECK(!sl_next_prompt(bridge.sl, "> ", &source));
+    CHECK(sl_output_stream_end(bridge.sl) == SL_OK);
+  }
   CHECK(!bridge.failed);
   if (interrupt) {
     CHECK(!sigaction(SIGINT, &previous, NULL));
@@ -2067,6 +2088,10 @@ static int review_change(const char *keys, enum review_update update) {
   return 0;
 }
 
+static int review_change(const char *keys, enum review_update update) {
+  return review_change_run(keys, update, 0);
+}
+
 static int review_revision(void) {
   enum review_update remove;
   int failures = deferred_review_keys("\033ax", CYCLE_NEXT);
@@ -2083,6 +2108,9 @@ static int review_revision(void) {
   CHECK(!deferred_review_keys("x", REVIEW_RACE));
   CHECK(!deferred_review_keys("x", REVIEW_RETURN));
   CHECK(!deferred_review_keys("\033n", REVIEW_RETURN));
+  CHECK(!review_change_run("x", REPLACE_REVIEW, 1));
+  CHECK(!review_change_run("\r", RELEASE_REVIEW, 1));
+  CHECK(!review_change_run("xyz\r", REMOVE_REVIEW, 1));
   CHECK(!review_change("xx", REPLACE_REVIEW));
   CHECK(!review_change("lx", REPLACE_REVIEW));
   CHECK(!review_change("\033y\033n", REPLACE_INLINE));
