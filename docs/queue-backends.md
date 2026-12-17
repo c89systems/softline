@@ -111,6 +111,9 @@ approval after the backend acknowledges the save and the mirror contains
 that same revision and text. A queue-wide state update can arrive before the
 saved item and leaves the approval pending. A snapshot or item update can
 also show the saved revision before the acknowledgement identifies it.
+If the bridge accepts an explicit approval request for that same item and
+saved revision first, its result completes the decision. Softline sends
+no second approval while waiting for the subscription to catch up.
 If another update supersedes that revision before dispatch, Softline releases
 the request slot. Superseded and rejected saves both leave approval
 to the operator.

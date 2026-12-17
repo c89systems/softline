@@ -426,6 +426,23 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   }
   if (out)
     *out = pending.value.request_id;
+  if (pending.value.operation == SL_QUEUE_APPROVE) {
+    /* A manual approval handed off before the save continuation runs
+     * now owns the same decision. Track its result once, even if the
+     * subscription still shows the hold after acknowledgement. */
+    size_t index;
+    for (index = 0; index < backend->pending_count; ++index) {
+      backend_pending_t *save = backend->pending + index;
+      if (awaiting_approval(save) &&
+          !strcmp(save->result_id, pending.value.item_id) &&
+          !strcmp(save->result_revision, pending.value.item_revision)) {
+        if (!strcmp(entry->value.revision, save->result_revision))
+          entry->automatic_approval_id = pending.value.request_id;
+        request_remove(backend, index);
+        break;
+      }
+    }
+  }
   backend->pending[backend->pending_count++] = pending;
   if (input->operation == SL_QUEUE_WITHDRAW)
     mark_withdrawal(entry, &pending.value);
