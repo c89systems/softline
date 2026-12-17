@@ -1520,6 +1520,7 @@ int main(int argc, char **argv) {
   close(pipes[0]);
   pipes[0] = -1;
   if (forms_remote) {
+    static const char choice_command[] = "/form choice\r";
     static const char form_command[] = "/form fields\r";
     static const char question_draft[] = "\033aunsent answer";
     char approval[64], question[64], form[64], request[256];
@@ -1528,6 +1529,13 @@ int main(int argc, char **argv) {
     two = ws_open(owner_web_port);
     CHECK(one >= 0 && two >= 0);
     CHECK(!empty_replay(two, data, cap));
+    CHECK(!write_all(terminal_fd, choice_command, sizeof(choice_command) - 1));
+    CHECK(!until_form(one, data, cap, "form_end", NULL));
+    CHECK(!json_field(data, "id", form, sizeof(form)));
+    CHECK(!until_form(two, data, cap, "form_end", form));
+    CHECK(!write_all(terminal_fd, "\033a\033c", 4));
+    CHECK(!until_form(one, data, cap, "form_dismiss", form));
+    CHECK(!until_form(two, data, cap, "form_dismiss", form));
     CHECK(!ws_text(two, "action=send&view=forms-owner&request=approval&"
                         "request_seq=1&text=%2Fform+approval"));
     CHECK(!until_form(one, data, cap, "form_end", NULL));

@@ -245,8 +245,7 @@ static int sl_form_edit_key(sl_form_live_t *form, int key, char *bytes,
 int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
   sl_impl_t *impl = self->impl;
   sl_form_live_t *form = impl->form;
-  size_t count, fields = form->request->field_count;
-  const sl_form_action_t *actions = sl_form_actions(form->request, &count);
+  size_t count = form->button_count, fields = form->request->field_count;
   if (impl->form_paste) {
     if (key == SL_KEY_PASTE_END)
       impl->form_paste = SL_FORM_PASTE_NONE;
@@ -254,20 +253,32 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
       return sl_form_edit_key(form, key, bytes, length, 1);
     return SL_OK;
   }
+  if (form->cancel &&
+      (key == SL_KEY_ALT_BASE + 'c' || key == SL_KEY_ALT_BASE + 'C'))
+    return sl_form_choose(form, form->cancel);
   /* A choice question keeps the write-in draft in values[0]. The
    * highlighted preset supplies its label only at submission time. */
-  if (form->focus == 1 && fields &&
-      form->request->fields[0].type == SL_FORM_TEXT &&
+  if (fields && form->request->fields[0].type == SL_FORM_TEXT &&
       form->request->fields[0].option_count) {
     size_t last = form->request->fields[0].option_count;
-    int preset = form->option < last;
+    int preset = form->focus == 1 && form->option < last;
     int previous = key == SL_KEY_BACKTAB || key == SL_KEY_UP ||
                    key == SL_KEY_CTRL_P ||
                    (preset && (key == SL_KEY_LEFT || key == 'h' || key == 'p'));
     int next = key == SL_KEY_TAB || key == SL_KEY_DOWN ||
                key == SL_KEY_CTRL_N ||
                (preset && (key == SL_KEY_RIGHT || key == 'l' || key == 'n'));
+    /* Only host-supplied declines need buttons. Moving between those
+     * buttons and the answers must not reset the write-in caret. */
+    if (count && (key == SL_KEY_ALT_D || key == SL_KEY_ALT_BASE + 'D')) {
+      form->focus = form->focus == 1 ? 2 : 1;
+      return SL_OK;
+    }
     if (previous || next) {
+      if (form->focus > fields) {
+        form->focus = 1;
+        return SL_OK;
+      }
       form->option = (form->option + (previous ? last : 1)) % (last + 1);
       free(form->errors[0]);
       form->errors[0] = NULL;
@@ -317,7 +328,7 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
         size_t step = key == 'h' || key == SL_KEY_LEFT ? count - 1 : 1;
         form->focus = fields + 1 + (index + step) % count;
       } else if (key == 'x' && (!form->overflow || form->overflow_written))
-        return sl_form_choose(form, &actions[index]);
+        return sl_form_choose(form, form->buttons[index]);
     }
   }
   return SL_OK;
@@ -655,7 +666,9 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
   sl_impl_t *impl = editor ? editor->impl : NULL;
   sl_form_t *self;
   sl_form_live_t *form, **slot;
-  size_t i;
+  const sl_form_action_t *actions;
+  size_t i, count;
+  int presets;
   if (out)
     *out = NULL;
   if (!out || !impl || !callback || !sl_form_request_valid(request))
@@ -680,6 +693,16 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
   form->callback = callback;
   form->render_question = render_question;
   form->context = context;
+  /* Key routing and rendering share one list of reachable buttons.
+   * Preset questions use Enter for Answer and Alt+C for Cancel. */
+  presets = sl_form_answer_action(request) && request->fields[0].option_count;
+  actions = sl_form_actions(request, &count);
+  for (i = 0; i < count; ++i) {
+    if (actions[i].kind == SL_FORM_CANCEL)
+      form->cancel = actions + i;
+    if (!presets || actions[i].kind == SL_FORM_DECLINE)
+      form->buttons[form->button_count++] = actions + i;
+  }
   for (i = 0; i < request->field_count; ++i) {
     const char *initial = request->fields[i].initial;
     const sl_form_field_t *field = &request->fields[i];

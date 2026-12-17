@@ -195,7 +195,13 @@ questions. The chat demo uses libmdf. Terminal request dialogs use the
 next field or action. Tab and Shift+Tab move forward and backward between
 fields and actions. Use h/l or the arrow keys to navigate buttons and `x`
 to activate the focused button. Space selects a value in a choice field.
-Call `sl_form_close()` after the result or when the host withdraws the request.
+In both the TUI and WebUI, **Alt+C** sends the focused request's
+`SL_FORM_CANCEL` action without field values, even if a required field is
+empty. The default actions include Cancel. For custom actions the shortcut
+is available only if the host supplies Cancel. **Escape** returns to chat
+and leaves the request pending. The host can withdraw any request with
+`sl_form_close()` and `sl_www_dismiss_form()` for its browser viewers.
+Call `sl_form_close()` after an accepted result to release the TUI handle.
 
 To suggest answers, set `options` and `option_count` on the single
 `SL_FORM_TEXT` field of an `SL_FORM_ANSWER` question. Each preset starts on
@@ -204,9 +210,11 @@ editor with an **Other…** placeholder that disappears as you type.
 On short terminals the selected answer takes priority over the shortcuts.
 Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n also move.
 In the TUI, Tab and Shift+Tab cycle only through answers, including the
-write-in. Enter sends the selected label or typed text directly. Escape
-returns to chat and leaves the question pending. Moving away and back keeps
-the draft and caret. Use `SL_FORM_SELECT` for a closed list of option IDs.
+write-in. Enter sends the selected label or typed text directly. If the
+host supplies Decline actions, Alt+D reveals them in the prompt. Use h/l
+or Left/Right to move, `x` to choose and Tab to return to the answer.
+Moving away and back keeps the draft and caret. Use `SL_FORM_SELECT` for
+a closed list of option IDs.
 
 On the WebUI, send the same descriptor with `sl_www_show_form()` to the
 selected peer. Decode responses with `sl_www_form_result()`. The host binds

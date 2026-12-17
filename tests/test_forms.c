@@ -244,7 +244,7 @@ typedef struct {
   int master, phase, calls, previews, failed, live_output;
   sl_t *editor;
   sl_form_t *form, *confirmation, *question, *other_question;
-  const char *expected_answer;
+  const char *expected_answer, *expected_action;
 } native_t;
 
 static const struct {
@@ -257,12 +257,19 @@ static const struct {
                     {"Beta", "\033ap\r", "Alpha"},
                     {NULL, "\033ann\rnhl\033[D\020\016p\r", "nhpl"},
                     {"custom", "\033ax\r", "customx"},
+                    {NULL, "\033a\033c\033d\r", "Alpha"},
                     {NULL, "\033a\033[Ahello\033a\033a!\r", "hello!"}};
 
 static int native_action(void *context, const sl_form_result_t *result) {
   native_t *host = context;
   if (strcmp(sl_buffer(host->editor), "unsent") || sl_cursor(host->editor) != 2)
     host->failed = 1;
+  if (host->expected_action) {
+    if (strcmp(result->action, host->expected_action) || result->count)
+      host->failed = 1;
+    ++host->calls;
+    return SL_OK;
+  }
   if (!strcmp(result->id, preset_question.id)) {
     if (strcmp(result->action, "reply") || result->count != 1 ||
         strcmp(result->values[0].text, host->expected_answer))
@@ -521,6 +528,49 @@ static int native_read(int master, int slave, int live_output) {
     sl_form_close(form);
   }
   {
+    static const sl_form_action_t choices[] = {
+        {"skip", "Skip", SL_FORM_DECLINE},
+        {"stop", "Never mind", SL_FORM_CANCEL},
+        {"reply", "Send answer", SL_FORM_ANSWER},
+        {"later", "Later", SL_FORM_DECLINE}};
+    sl_form_request_t choice = preset_question;
+    sl_form_request_t plain = question;
+    sl_form_request_t edit = request;
+    const struct {
+      const sl_form_request_t *request;
+      const char *keys, *action;
+    } cases[] = {{&choice, "\033a\033c", "stop"},
+                 {&choice, "\033a\033[A\r\033c", "stop"},
+                 {&choice, "\033a\033[Zprivate\033C", "stop"},
+                 {&choice, "\033a\033d\rx", "skip"},
+                 {&choice, "\033a\033dlx", "later"},
+                 {&choice,
+                  "\033a\033[Zac\033[D\033d\t"
+                  "b\r",
+                  NULL},
+                 {&plain, "\033aprivate\033c", "stop"},
+                 {&edit, "\033a\033c", "exit"},
+                 {&confirmation, "\033a\033c", "cancel"}};
+    choice.actions = choices;
+    plain.actions = choices + 1;
+    plain.action_count = 2;
+    edit.message = "Enter details";
+    choice.action_count = sizeof(choices) / sizeof(*choices);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+      sl_form_t *form;
+      preset_input_t input = {&host, cases[i].keys};
+      host.calls = 0;
+      host.expected_action = cases[i].action;
+      host.expected_answer = "abc";
+      CHECK(sl_form_open(host.editor, cases[i].request, native_action, NULL,
+                         &host, &form) == SL_OK);
+      CHECK(sl_set_idle_callback(host.editor, preset_idle, &input) == SL_OK);
+      CHECK(!sl_readline(host.editor, "> ") && !host.failed && host.calls == 1);
+      sl_form_close(form);
+    }
+    host.expected_action = NULL;
+  }
+  {
     /* Open the full scrollback copy, return to chat, clear the draft and
      * edit the held entry. Reopen over a fresh draft before approving. */
     preset_input_t input = {&host, "\033a\033a\033n\033e!\rfresh\033ax\r"};
@@ -593,6 +643,8 @@ static int native_forms(int live_output) {
     const char *attachment = strstr(output, "Attachment: final.pdf");
     CHECK(agent && attachment && agent < attachment);
   }
+  CHECK(strstr(output, "Alt+C cancel") && strstr(output, "Alt+D decline") &&
+        strstr(output, "[ Skip ]") && strstr(output, "[ Later ]"));
   CHECK(strstr(output, "Alpha") && strstr(output, "Other…") &&
         strstr(output, "? (●) "));
   CHECK(

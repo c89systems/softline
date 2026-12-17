@@ -7,6 +7,9 @@ typedef struct sl_form_live {
   struct sl_form_live *next;
   sl_t *editor;
   const sl_form_request_t *request;
+  const sl_form_action_t *cancel;
+  const sl_form_action_t *buttons[SL_FORM_ACTIONS_MAX];
+  size_t button_count;
   sl_form_callback_t callback;
   sl_form_question_renderer_t render_question;
   void *context;

@@ -334,7 +334,10 @@ current pending requests only after authenticating the connection again.
 
 The browser labels pending approvals, questions, and forms above the prompt
 queue. Open a review with its button or use Alt+A to cycle and Escape to
-return to chat. Each question keeps its draft and selection while cycling.
+return to chat without responding. With focus inside the panel, Alt+C
+sends the action whose kind is `cancel`, using its host-defined ID and
+omitting all field values. Without that action, Alt+C has no effect on
+the request. Each question keeps its draft and selection while cycling.
 The conversation and editor continue while forms are pending. Confirmation
 previews are literal. A request with an `answer` action renders the question
 as Markdown and shows a themed answer editor. With `form_option` events on

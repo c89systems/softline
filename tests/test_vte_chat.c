@@ -1268,6 +1268,7 @@ static int dialog_case(const char *example) {
   REQUIRE(wait_visible(&c, "(●) Use trunk") == 0);
   REQUIRE(window_resize(&c, 48, 24) == 0);
   REQUIRE(wait_visible(&c, "? ( ) Other…") == 0);
+  REQUIRE(wait_visible(&c, "Alt+C cancel") == 0);
   send_input(&c, "\033[B");
   REQUIRE(wait_visible(&c, "(●) Use the maintenance") == 0);
   s = visible_frame(&c, frames->observed[0]);
@@ -1297,6 +1298,12 @@ static int dialog_case(const char *example) {
   REQUIRE(wait_visible(&c, "? (●) custom") == 0);
   send_input(&c, "\r");
   REQUIRE(wait_frame(&c, NULL, "> \n", 0, 3) == 0);
+  send_input(&c, "/form choice\r");
+  REQUIRE(wait_visible(&c, "1 pending") == 0);
+  send_input(&c, "\033a");
+  REQUIRE(wait_visible(&c, "Alt+C cancel") == 0);
+  send_input(&c, "\033c");
+  REQUIRE(wait_visible(&c, "Demo form decision: cancel.") == 0);
   send_input(&c, "/form approval\r/form question\r");
   REQUIRE(wait_frame(&c, "2 pending", "> \n", 0, 3) == 0);
   send_input(&c, "unsent draft");
@@ -1304,7 +1311,8 @@ static int dialog_case(const char *example) {
   send_input(&c, "\033a");
   REQUIRE(wait_visible(&c, "? [ Approve send ]") == 0);
   s = visible_frame(&c, frames->observed[0]);
-  REQUIRE(strstr(s.text, "Alt+A next · h/l move · x choose · Esc chat"));
+  REQUIRE(strstr(s.text,
+                 "Alt+A next · h/l move · x choose · Alt+C cancel · Esc chat"));
   REQUIRE(strstr(s.text, "Attachment: agenda.pdf"));
   REQUIRE(!strstr(s.text, "ctx 36%"));
   REQUIRE(!strstr(s.text, "Reasoning"));
@@ -1317,8 +1325,8 @@ static int dialog_case(const char *example) {
   REQUIRE(wait_visible(&c, "? [ Approve send ]") == 0);
   REQUIRE(window_resize(&c, 97, 20) == 0);
   send_input(&c, "\033a");
-  REQUIRE(wait_frame(&c, "Alt+A next · Enter send · Esc chat", "? truk\n", 0,
-                     3) == 0);
+  REQUIRE(wait_frame(&c, "Alt+A next · Enter send · Alt+C cancel · Esc chat",
+                     "? truk\n", 0, 3) == 0);
   send_input(&c, "n");
   REQUIRE(wait_frame(&c, NULL, "? trunk\n", 0, 3) == 0);
   if (wait_visible(&c, "Try another prompt") != 0) {

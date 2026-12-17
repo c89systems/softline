@@ -33,6 +33,15 @@ export class FormPanel {
     document.getElementById('request-back').addEventListener('click', () => this.leave(true));
     this.panel.addEventListener('keydown', event => {
       if (event.isComposing) return;
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+          event.key.toLowerCase() === 'c') {
+        const cancel = this.active?.actions.find(action => action.kind === 'cancel');
+        if (!cancel || !this.isReady()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) this.choose(cancel);
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -265,8 +274,9 @@ export class FormPanel {
       const button = this.document.createElement('button');
       button.type = 'button';
       button.textContent = action.label;
-      button.title = 'Press x when focused';
-      button.setAttribute('aria-keyshortcuts', 'x');
+      const cancel = action.kind === 'cancel';
+      button.title = cancel ? 'Alt+C to cancel or x when focused' : 'Press x when focused';
+      button.setAttribute('aria-keyshortcuts', cancel ? 'x Alt+C' : 'x');
       button.className = action.kind === 'collect' || action.kind === 'answer' ? 'request-primary' : '';
       button.addEventListener('click', () => this.choose(action));
       action.button = button;

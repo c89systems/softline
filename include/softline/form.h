@@ -62,8 +62,9 @@ typedef struct sl_form_field {
   /* Select options or suggested answers for an SL_FORM_ANSWER text field.
    * Suggested answers return the label as text and add an editable Other
    * choice at the end. In the TUI, Tab and Shift+Tab cycle answers, Enter
-   * submits directly and Escape returns to chat without responding. The
-   * TUI shows no separate action buttons for this question type.
+   * submits directly and Escape returns to chat without responding.
+   * Alt+C invokes a supplied Cancel action. Alt+D reveals any Decline
+   * actions. Use h/l to move, x to choose and Tab to return to the answer.
    * Use NULL for a plain text editor. */
   const sl_form_option_t *options;
   /* Number of host options, excluding Other. Zero for fields without options.
@@ -77,7 +78,8 @@ typedef enum sl_form_action_kind {
   SL_FORM_COLLECT = 0,
   /* Return the explicit choice with no field values. */
   SL_FORM_DECLINE,
-  /* Return an explicit cancellation choice with no values. */
+  /* Return an explicit cancellation choice with no values. Alt+C invokes
+   * this action while the form has focus in the terminal or WebUI. */
   SL_FORM_CANCEL,
   /* Collect one text answer. Enter sends the highlighted label or typed text.
    */
@@ -179,11 +181,12 @@ struct sl_form {
 
 /* Queue a pending review in the TTY editor, including from a watch callback.
  * The chat keeps its draft, cursor and ordinary dispatch. The operator uses
- * Alt-A to browse requests and Escape to return to chat. The request persists
- * across editor reads until answered, closed, or the editor is destroyed.
- * The host owns the returned handle and keeps the request and callback
- * context valid until close. A pending request with the same ID returns
- * SL_ERROR_CONFLICT. */
+ * Alt-A to browse requests and Escape to return to chat. Alt+C sends the
+ * Cancel action when available, including on default forms. The request
+ * persists across editor reads until answered, closed, or the editor is
+ * destroyed. The host owns the returned handle and keeps the request and
+ * callback context valid until close. A pending request with the same ID
+ * returns SL_ERROR_CONFLICT. */
 int sl_form_open(sl_t *editor, const sl_form_request_t *request,
                  sl_form_callback_t callback,
                  sl_form_question_renderer_t render_question, void *context,

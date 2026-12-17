@@ -3406,7 +3406,8 @@ static int sl_dialog_text_init(sl_impl_t *impl, sl_dialog_text_t *body,
       sl_form_prepare_question(form, width > 4 ? width - 4 : width);
       if (form->request->fields[0].option_count) {
         body->presets = form->request->fields;
-        body->selected = form->option;
+        body->selected =
+            form->focus == 1 ? form->option : body->presets->option_count;
       }
     }
     body->title = body->question ? NULL : form->request->source;
@@ -3531,15 +3532,45 @@ static int sl_dialog_line(sl_render_t *render, const char *text,
          sl_queue_row_append_preview(row, text, render->width - indent, "");
 }
 
-static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *keys,
+static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *controls,
                           int width, int overflow) {
   static const char above[] = "  Full text above";
-  int key_width = sl_text_width(keys, strlen(keys));
+  const sl_form_live_t *form = impl->form;
+  int presets = sl_dialog_presets(form);
+  int cancel = form && form->cancel;
+  int decline = presets && form->button_count;
+  char keys[192];
+  const char *navigation = "Alt+A next · ";
+  const char *back = " · Esc chat";
+  const char *move = presets ? "↑/↓ or Ctrl+P/N move · " : "";
+  int key_width;
   int left;
   char style[48];
-  if (key_width > width - 2) {
-    keys = "Alt+A next · Esc chat";
+  /* Drop redundant navigation hints before hiding an available action. */
+  for (;;) {
+    (void)snprintf(keys, sizeof(keys), "%s%s%s%s%s%s", navigation, move,
+                   controls, decline ? " · Alt+D decline" : "",
+                   cancel ? " · Alt+C cancel" : "", back);
     key_width = sl_text_width(keys, strlen(keys));
+    if (key_width <= width - 2)
+      break;
+    if (presets && *move) {
+      move = "↑/↓ move · ";
+      presets = 0;
+    } else if (*navigation)
+      navigation = "";
+    else if (*back)
+      back = "";
+    else if (*move)
+      move = "";
+    else {
+      const char *compact = cancel    ? "Alt+C cancel"
+                            : decline ? "Alt+D decline"
+                                      : "Alt+A next · Esc chat";
+      (void)snprintf(keys, sizeof(keys), "%s", compact);
+      key_width = sl_text_width(keys, strlen(keys));
+      break;
+    }
   }
   left = width - key_width - 2;
   if (sl_dialog_accent(impl, SL_THEME_COLOR_ELEMENT_2, style, sizeof(style)) ||
@@ -3574,18 +3605,17 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
     detail = label;
   }
   if (sl_dialog_presets(form))
-    keys = width >= 58
-               ? "Alt+A next · ↑/↓ or Ctrl+P/N move · Enter send · Esc chat"
-               : "↑/↓ move · Enter send";
+    keys = "Enter send";
+  else if (body.presets)
+    keys = "h/l move · x choose · Tab answers";
   else if (field && sl_form_editing(form))
-    keys = body.question ? "Alt+A next · Enter send · Esc chat"
-                         : "Alt+A next · Enter/Tab next · Esc chat";
+    keys = body.question ? "Enter send" : "Enter/Tab next";
   else if (field)
-    keys = "Alt+A next · h/l move · Space select · Tab next · Esc chat";
+    keys = "h/l move · Space select · Tab next";
   else if (form && form->request->field_count)
-    keys = "Alt+A next · h/l move · x choose · Tab next · Esc chat";
+    keys = "h/l move · x choose · Tab next";
   else
-    keys = "Alt+A next · h/l move · x choose · Esc chat";
+    keys = "h/l move · x choose";
   if (body.presets)
     header = available > 2 + (detail != NULL);
   if (header && sl_render_new_row_at(render, 0, 0) != 0)
@@ -3756,7 +3786,6 @@ static int sl_render_dialog_buttons(sl_impl_t *impl, sl_row_t *row, int width) {
       {"reject", "Reject", SL_FORM_DECLINE}};
   sl_form_live_t *form = impl->form;
   const sl_form_field_t *field = sl_dialog_field(form);
-  const sl_form_action_t *actions = queue_actions;
   size_t count = 2, i, active = (size_t)impl->prompt_queue.approval_reject;
   int total = 0;
   char body_style[48], focus_style[48];
@@ -3768,20 +3797,23 @@ static int sl_render_dialog_buttons(sl_impl_t *impl, sl_row_t *row, int width) {
     count = field->type == SL_FORM_BOOLEAN ? 3 : field->option_count + 1;
     active = form->option;
   } else if (form) {
-    actions = sl_form_actions(form->request, &count);
+    count = form->button_count;
     active = form->focus - form->request->field_count - 1;
   }
   for (i = 0; i < count; ++i) {
     const char *value;
-    const char *label =
-        field ? sl_dialog_option(field, i, &value) : actions[i].label;
+    const char *label = field  ? sl_dialog_option(field, i, &value)
+                        : form ? form->buttons[i]->label
+                               : queue_actions[i].label;
     total += sl_text_width(label, strlen(label)) + (field ? 8 : 6);
   }
   for (i = total - 2 > width - row->cols ? active : 0;
        i < count && row->cols < width; ++i) {
     const char *value, *label, *opening = "[ ";
     int available, cells;
-    label = field ? sl_dialog_option(field, i, &value) : actions[i].label;
+    label = field  ? sl_dialog_option(field, i, &value)
+            : form ? form->buttons[i]->label
+                   : queue_actions[i].label;
     if (field &&
         (*value ? sl_form_contains_option(form->values[form->field], value)
                 : !*form->values[form->field]))
