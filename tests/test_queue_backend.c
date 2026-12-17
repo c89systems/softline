@@ -2233,6 +2233,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   int check_capacity =
       bridge->approval_outcome == APPROVAL_ACCEPTED &&
       (bridge->save_sync == SYNC_REFUSED || bridge->save_sync == SYNC_REJECTED);
+  int promote_offer = check_capacity && bridge->save_sync == SYNC_REFUSED;
   int save_delta;
   const char *saved_queue_revision = bridge->state_before_save ? "q4" : "q3";
   const char *advanced_queue_revision = bridge->state_before_save ? "q5" : "q4";
@@ -2333,6 +2334,14 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     offer.operation = SL_QUEUE_OFFER;
     offer.text = "unrelated prompt";
     CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+    if (promote_offer)
+      CHECK(write(bridge->master, "\033\r", 2) == 2);
+    return SL_OK;
+  }
+  if (byte == 't') {
+    /* No further input should be required to use the slot freed by
+     * retiring the redundant promotion. */
+    CHECK(bridge->calls == 5 && bridge->request.operation == SL_QUEUE_APPROVE);
     return SL_OK;
   }
   if (byte == 'a') {
@@ -2340,6 +2349,25 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     result.request_id = bridge->request.request_id;
     result.item_id = "remote/next";
     result.item_revision = "v1";
+    if (promote_offer) {
+      sl_queue_backend_info_t info;
+      entry.id = result.item_id;
+      entry.revision = result.item_revision;
+      entry.text = "unrelated prompt";
+      entry.mode = SL_PROMPT_QUEUE_MODE_STEER;
+      change.kind = SL_QUEUE_UPSERT;
+      change.previous_revision = saved_queue_revision;
+      change.revision = "promoted";
+      change.entries = &entry;
+      change.index = change.count = 1;
+      change.total_count = 2;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
+            info.pending_count == 2);
+      CHECK(write(bridge->signal[1], "t", 1) == 1);
+      return SL_OK;
+    }
     return sl_queue_backend_result(sl, &result);
   }
   entry.id = "remote/edit";
@@ -2466,6 +2494,11 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       request.item_id = entry.id;
       request.item_revision = entry.revision;
       CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+      if (early_withdrawal) {
+        CHECK(sl_queue_backend_request(sl, &request, NULL) ==
+              SL_ERROR_NOT_READY);
+        CHECK(bridge->calls == 4);
+      }
       return SL_OK;
     }
     if (skipped) {
@@ -2604,6 +2637,10 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     entry.held = 0;
     change.previous_revision =
         rejected ? advanced_queue_revision : saved_queue_revision;
+    if (promote_offer) {
+      change.previous_revision = "promoted";
+      change.total_count = 2;
+    }
     change.revision = rejected ? (bridge->state_before_save ? "q6" : "q5")
                                : advanced_queue_revision;
     CHECK(sl_queue_backend_update(sl, &change) == SL_OK);

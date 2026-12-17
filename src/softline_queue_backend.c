@@ -377,11 +377,22 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   if (input->operation == SL_QUEUE_WITHDRAW && entry) {
     const char *target =
         input->item_revision ? input->item_revision : entry->value.revision;
+    size_t index;
     if ((entry->withdrawal_id && !strcmp(target, entry->value.revision)) ||
         (entry->waiting_withdrawal_id &&
          !strcmp(target, entry->waiting_withdrawal_revision)))
       return error(self, SL_ERROR_NOT_READY,
                    "backend withdrawal already requested for this revision");
+    /* A pending withdrawal of a future revision lives only in the request
+     * list. It must not hide the older revision still in the mirror. */
+    for (index = 0; index < backend->pending_count; ++index) {
+      const sl_queue_request_t *request = &backend->pending[index].value;
+      if (request->operation == SL_QUEUE_WITHDRAW &&
+          !strcmp(request->item_id, input->item_id) &&
+          !strcmp(request->item_revision, target))
+        return error(self, SL_ERROR_NOT_READY,
+                     "backend withdrawal already requested for this revision");
+    }
   }
   if (reserved_operation(input->operation)) {
     size_t index;
@@ -1400,16 +1411,19 @@ int sl_backend_pump(sl_t *self) {
   sl_backend_t *backend = impl ? impl->backend : NULL;
   sl_queue_request_t request;
   size_t index;
-  int redraw = 0;
+  int redraw = 0, capacity_wait = 0, deferred_only = 0;
   if (!backend || backend->callback_active)
     return 0;
   request_synchronization(self);
   if (!backend->synchronized)
     return 0;
+pump:
   for (index = 0; index < backend->pending_count; ++index) {
     backend_pending_t *pending = backend->pending + index;
     backend_entry_t *entry;
     int queue_index;
+    if (deferred_only && !pending->deferred_approval)
+      continue;
     if (awaiting_approval(pending)) {
       sl_prompt_id_t approve = 0;
       entry = find(backend, pending->result_id);
@@ -1437,6 +1451,7 @@ int sl_backend_pump(sl_t *self) {
          * mirror. Releasing its request slot cannot revive Alt-Enter. */
         if (pending->deferred_approval && !ordinary_slot_available(backend)) {
           pending->seen = 1;
+          capacity_wait = 1;
           continue;
         }
         approve = entry->local_id;
@@ -1537,6 +1552,13 @@ int sl_backend_pump(sl_t *self) {
       if (!sl_backend_has_keys(impl) || sl_backend_wait_keys(impl))
         redraw = 1;
     }
+  }
+  /* Later entries can release the last ordinary slot. Revisit only
+   * deferred approvals before blocking for input. These continuations
+   * do not occupy ordinary slots, so one extra pass is sufficient. */
+  if (!deferred_only && capacity_wait && ordinary_slot_available(backend)) {
+    deferred_only = 1;
+    goto pump;
   }
   return redraw;
 }

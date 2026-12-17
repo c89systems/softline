@@ -58,7 +58,9 @@ hides that revision from the preview while the owner processes the withdrawal.
 Rejection or an unknown outcome restores the preview. If the owner later
 confirms withdrawal, Softline hides the original revision until removal.
 Another withdrawal of that revision returns `SL_ERROR_NOT_READY` without
-calling the bridge, including after acceptance while removal is pending.
+calling the bridge, even when the first request fills the last slot or the
+subscription has yet to show the revision. This also applies after acceptance
+while removal is pending.
 An automatic approval waiting for capacity also skips that withdrawn
 revision, even if the withdrawal acknowledgement arrives before removal.
 If the owner withdraws a saved revision before the subscription delivers
@@ -146,7 +148,9 @@ input without retrying the offer. An automatic approval still waits for the
 saved revision on the synchronized subscription. After failed synchronization,
 that wait uses one continuation per visible item, separate from ordinary request
 capacity. The saved edit still contributes to `pending_count`. A late matching
-revision can be approved when a mutation slot is free. If an ordered update
+revision can be approved when a mutation slot is free. If processing another
+result frees that slot, Softline rechecks waiting approvals before it waits
+for more input. If an ordered update
 removes the item or lifts its hold, Softline immediately retires the pending
 approval for the acknowledged save, even before it moves to deferred storage.
 This applies when the update omits the save request ID or skips the saved
