@@ -933,6 +933,149 @@ static int review_response(void *context, const sl_form_result_t *result) {
   return SL_OK;
 }
 
+/* Exercise typeahead on both sides of a watch waking the terminal read.
+ * Alt-A cycles through the form to reach the modal queue with an empty draft.
+ */
+static int transition_watch(sl_t *sl, const sl_watch_event_t *event,
+                            void *context) {
+  struct deferred_review *review = context;
+  struct bridge *bridge = &review->bridge;
+  char byte;
+  CHECK(read(event->fd, &byte, 1) == 1);
+  if (!review->modal) {
+    sl_form_close(review->form);
+    review->form = NULL;
+    CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
+          (ssize_t)strlen(review->keys));
+    return sl_suspend(sl);
+  }
+  CHECK(bridge->calls == 1 && bridge->request.operation == SL_QUEUE_BEGIN_EDIT);
+  {
+    sl_queue_entry_t entry = {0};
+    sl_queue_change_t change = {0};
+    sl_queue_result_t result = {0};
+    entry.id = "held";
+    entry.revision = "v2";
+    entry.text = "Original";
+    entry.held = entry.edit_held = 1;
+    entry.edit_token = "lease";
+    change.kind = SL_QUEUE_UPSERT;
+    change.previous_revision = "q1";
+    change.revision = "q2";
+    change.entries = &entry;
+    change.count = change.total_count = 1;
+    change.request_id = result.request_id = bridge->request.request_id;
+    result.item_id = entry.id;
+    result.item_revision = entry.revision;
+    result.edit_token = entry.edit_token;
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  }
+  CHECK(write(bridge->master, "x", 1) == 1);
+  return SL_OK;
+}
+
+static int transition_step(sl_t *sl, struct deferred_review *review) {
+  struct bridge *bridge = &review->bridge;
+  switch (bridge->stage) {
+  case 0:
+    if (!review->modal) {
+      CHECK(sl_set_buffer(sl, "draft") == SL_OK);
+      CHECK(sl_set_cursor(sl, 3) == SL_OK);
+      CHECK(write(bridge->master, "\033a", 2) == 2);
+    } else {
+      CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
+            (ssize_t)strlen(review->keys));
+    }
+    bridge->stage = 1;
+    break;
+  case 1:
+    CHECK(write(bridge->signal[1], "w", 1) == 1);
+    bridge->stage = 2;
+    break;
+  case 2:
+    if (!review->modal)
+      break; /* The watch requested suspension. */
+    CHECK(bridge->calls == 1 && !review->responses);
+    {
+      sl_prompt_queue_entry_info_t draft;
+      CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
+      if (!draft.id)
+        break;
+      CHECK(draft.held && !strcmp(sl_buffer(sl), "OriginalZx"));
+    }
+    bridge->stage = 5;
+    return sl_suspend(sl);
+  case 3:
+    CHECK(!bridge->calls && !strcmp(sl_buffer(sl), "draft") &&
+          sl_cursor(sl) == 3);
+    CHECK(write(bridge->master, "!", 1) == 1);
+    bridge->stage = 4;
+    break;
+  case 4:
+    CHECK(!bridge->calls && !strcmp(sl_buffer(sl), "dra!ft"));
+    bridge->stage = 5;
+    return sl_suspend(sl);
+  default:
+    CHECK(0);
+  }
+  return SL_OK;
+}
+
+static void transition_idle(sl_t *sl, void *context) {
+  struct deferred_review *review = context;
+  if (transition_step(sl, review)) {
+    review->bridge.failed = 1;
+    (void)sl_suspend(sl);
+  }
+}
+
+static int dialog_transition(int edit, const char *keys) {
+  static const sl_form_request_t form = {
+      "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
+  struct deferred_review review = {0};
+  struct bridge *bridge = &review.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t held = {0};
+  sl_watch_id_t watch;
+  sl_t *sl;
+  int slave;
+  review.keys = keys;
+  review.modal = edit;
+  CHECK(openpty(&bridge->master, &slave, NULL, NULL, &size) == 0);
+  CHECK(pipe(bridge->signal) == 0);
+  sl = create(bridge, slave, slave, 2);
+  CHECK(sl);
+  held.id = "held";
+  held.revision = "v1";
+  held.text = "Original";
+  held.held = 1;
+  CHECK(snapshot(sl, "q1", &held, edit) == SL_OK);
+  CHECK(sl_form_open(sl, &form, review_response, NULL, &review, &review.form) ==
+        SL_OK);
+  CHECK(sl_watch_add(sl, bridge->signal[0], SL_WATCH_READ, transition_watch,
+                     &review, &watch) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, transition_idle, &review) == SL_OK);
+  CHECK(sl_output_stream_begin(sl) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  if (!edit) {
+    CHECK(bridge->stage == 2 && !review.form);
+    bridge->stage = 3;
+    CHECK(!sl_readline(sl, "> ") &&
+          sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  }
+  CHECK(!bridge->failed && bridge->stage == 5 && !review.responses);
+  CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_form_close(review.form);
+  sl_destroy(sl);
+  close(bridge->signal[0]);
+  close(bridge->signal[1]);
+  close(bridge->master);
+  close(slave);
+  return 0;
+}
+
 static int deferred_review_step(sl_t *sl, struct deferred_review *review) {
   static const sl_form_request_t form = {
       "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
@@ -1092,7 +1235,8 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
   int extra_keys = clear ? 3
                    : earlier || strstr(review->keys, "\033[201~")
                        ? 2
-                       : escape && strlen(review->keys) == 4;
+                       : !strcmp(review->keys, "\033a\033e\r") ||
+                             (escape && strlen(review->keys) == 4);
   switch (bridge->stage++) {
   case 0:
     if (bound) {
@@ -2781,8 +2925,14 @@ int main(int argc, char **argv) {
     return reconnect_edit(atoi(argv[2]));
   if (argc == 2 && !strcmp(argv[1], "large-edit"))
     return delayed_edit(5);
-  if (argc == 2 && !strcmp(argv[1], "controls"))
-    return delayed_edit(6);
+  if (argc == 2 && !strcmp(argv[1], "controls")) {
+    int failures = delayed_edit(6);
+    failures += dialog_transition(1, "\033a\033a\033eZ");
+    failures += deferred_review_keys("\033a\033e\r", 1);
+    failures += dialog_transition(0, "xyz\r");
+    failures += dialog_transition(0, "\033[200~xyz\r\033[201~\r");
+    return failures;
+  }
   if (argc == 2 && !strcmp(argv[1], "reconcile"))
     return delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);

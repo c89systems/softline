@@ -255,6 +255,9 @@ typedef struct sl_impl {
   int output_reconcile_active;
   int active_readline;
   int readline_suspended;
+  /* Input ownership survives a suspended read, including a partial paste. */
+  int draining_dialog;
+  int acquiring_approval_edit;
   sl_history_search_t suspended_search;
   int request_submit;
   unsigned long draft_revision;

@@ -148,7 +148,10 @@ editable and submittable; the recovered hold opens only once the editor is empty
 Immediate Enter → Alt-E and Alt-Enter promotion preserve that intent while
 admission is pending. Input typed while the edit hold is being acquired stays
 in a bounded frontend key queue, including whole UTF-8 characters and bracketed
-paste. Subsequent edit/approval keys wait for the preceding item operation's
+paste. From the approval dialog, Alt-E transfers input to the edit immediately
+even while the dialog remains on screen. Typing `x` during that wait inserts
+it into the edit. If there is a chat draft, Alt-E leaves review focused.
+Subsequent edit/approval keys wait for the preceding item operation's
 outcome. A deferred decision applies only to the revision focused when the
 operator pressed the key. Cycling away and returning requires a new decision
 even if the revision is unchanged. In the review dialog, `x` retains the button selected

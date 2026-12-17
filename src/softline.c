@@ -7357,7 +7357,9 @@ static int sl_read_key(sl_t *self, int *idle_read, int drain) {
     return SL_KEY_NONE;
   errno = 0;
   n = sl_read_input_byte(self, &ch, drain ? 0 : -1);
-  *idle_read = n == 0;
+  /* A watch can end this read before checking the terminal for input. */
+  *idle_read = n == 0 && !impl->request_submit && !impl->request_cancel &&
+               !impl->request_suspend;
   if (n <= 0)
     return SL_KEY_NONE;
   if (ch != '\033')
@@ -8540,7 +8542,7 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     else if (*key == SL_KEY_PASTE_BEGIN)
       impl->form_paste = SL_FORM_PASTE_DISCARD;
     else if (*key == SL_KEY_CTRL_C || *key == SL_KEY_CTRL_T ||
-             *key == SL_KEY_ALT_E)
+             (*key == SL_KEY_ALT_E && !impl->len))
       return SL_OK;
   } else if (impl->form && *key != SL_KEY_CTRL_C && *key != SL_KEY_CTRL_T)
     result = sl_form_key(self, *key, bytes, length);
@@ -8568,14 +8570,15 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   size_t pasted_since_render = 0;
   unsigned int deferred_since_render = 0;
   int replaying_review_paste = 0;
-  int draining_dialog = 0;
-  int acquiring_approval_edit = 0;
   impl = sl_impl(self);
   if (!impl || (impl->form && impl->form->callback_active))
     return NULL;
   impl->prompt_queue.last_id = 0;
-  if (!impl->readline_suspended)
+  if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
+    impl->draining_dialog = 0;
+    impl->acquiring_approval_edit = 0;
+  }
   if (source)
     *source = SL_PROMPT_SOURCE_NONE;
   sl_set_readline_status(self, SL_READLINE_NONE);
@@ -8680,8 +8683,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       impl->prompt_queue.approval_id = 0;
     /* Alt-E transfers input to the edit. A refused or lost hold must
      * never turn a following discard into rejection of the old approval. */
-    if (acquiring_approval_edit && !sl_backend_wait_edit(impl)) {
-      acquiring_approval_edit = 0;
+    if (impl->acquiring_approval_edit && !sl_backend_wait_edit(impl)) {
+      impl->acquiring_approval_edit = 0;
       if (impl->prompt_queue.approval_focused && impl->prompt_queue.approval_id)
         redraw_backend = 1;
       impl->prompt_queue.approval_focused = 0;
@@ -8703,15 +8706,16 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     /* While acquiring a hold the old row is still painted, but typeahead
      * belongs to the edit, not to the formerly focused approval. */
     review.id = impl->prompt_queue.approval_focused && !impl->form &&
-                        !in_transcript && !acquiring_approval_edit
+                        !in_transcript && !impl->acquiring_approval_edit
                     ? impl->prompt_queue.approval_id
                     : 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
-    was_reviewing = !in_transcript && sl_queue_reviewing(impl);
+    was_reviewing = !in_transcript && !impl->acquiring_approval_edit &&
+                    sl_queue_reviewing(impl);
     was_in_form = !in_transcript && impl->form;
     form_epoch = impl->form_epoch;
-    if (!draining_dialog && (!impl->form_paste || replaying_review_paste) &&
-        !waiting_edit &&
+    if (!impl->draining_dialog &&
+        (!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
                            &review))
       replayed = 1;
@@ -8727,10 +8731,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         if (index >= 0)
           modal_target = impl->prompt_queue.items[index].info.id;
       }
-      key = sl_read_key(self, &idle_read, draining_dialog);
+      key = sl_read_key(self, &idle_read, impl->draining_dialog);
       /* Continuation-byte reads can dispatch watches too. */
-      if ((was_in_form || was_reviewing || draining_dialog) && key >= 128 &&
-          key < 256)
+      if ((was_in_form || was_reviewing || impl->draining_dialog) &&
+          key >= 128 && key < 256)
         (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
     }
     /* A watch may withdraw a dialog in the middle of a burst of input.
@@ -8738,10 +8742,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * keys and pastes, keeping Ctrl-C available outside pasted text. */
     if ((was_reviewing && !sl_queue_reviewing(impl)) ||
         (was_in_form && form_epoch != impl->form_epoch))
-      draining_dialog = 1;
-    if (draining_dialog) {
+      impl->draining_dialog = 1;
+    if (impl->draining_dialog) {
       if (idle_read)
-        draining_dialog = 0;
+        impl->draining_dialog = 0;
       else if (impl->form_paste || key != SL_KEY_CTRL_C) {
         if (key == SL_KEY_PASTE_END)
           impl->form_paste = SL_FORM_PASTE_NONE;
@@ -8755,9 +8759,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     }
     /* A host can request focus while reading a key. Finish processing the
      * available input, including a bracketed paste, in the old view. */
-    if (idle_read && errno == 0 && !impl->request_submit &&
-        !impl->request_cancel && !impl->request_suspend &&
-        sl_form_focus_ready(impl)) {
+    if (idle_read && errno == 0 && sl_form_focus_ready(impl)) {
       if (sl_transcript_visible(self) && sl_transcript_leave(self)) {
         sl_set_error(self, "failed to leave terminal transcript");
         failed = 1;
@@ -8795,7 +8797,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       replaying_review_paste = replayed && was_reviewing;
     else if (key == SL_KEY_PASTE_END)
       replaying_review_paste = 0;
-    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
+    if ((!impl->acquiring_approval_edit || impl->form) &&
+        sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
                             review) != SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
       failed = 1;
@@ -9035,7 +9038,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           /* A remote edit takes over the row only once its hold opens.
            * Keep the offered approval stable during the round trip. */
           if (key == SL_KEY_ALT_E && impl->backend)
-            acquiring_approval_edit = queue->approval_focused;
+            impl->acquiring_approval_edit = queue->approval_focused;
           else {
             queue->approval_id = 0;
             queue->approval_focused = 0;

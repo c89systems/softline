@@ -176,7 +176,8 @@ or form, including from a watch callback. Softline processes buffered and
 deferred keys in the current view and finishes any bracketed paste before
 switching focus on redraw. If the host withdraws the visible form during
 a read, Softline discards buffered form input and finishes discarding any
-partial bracketed paste before accepting fresh input in chat.
+partial bracketed paste before accepting fresh input in chat. If a watch
+also suspends the editor, this protection continues on resume.
 Ctrl-C still reaches the host binding or interrupts the read.
 Alt+A cycles through host requests in arrival
 order, then reviews the oldest held queue or steering prompt. Escape returns

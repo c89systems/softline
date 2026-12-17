@@ -257,6 +257,8 @@ Alt-A can open the oldest held entry in the review dialog while preserving the
 draft and cursor. In the dialog, use h/l or Left/Right to select Approve or
 Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.
 Enter neither answers nor submits the draft. Escape restores the draft.
+Alt-E edits the reviewed item only when chat is empty. With a preserved
+draft, Alt-E leaves the dialog focused and the draft unchanged.
 Focusing a dialog cancels simulated typing and submission, keeping the
 partial draft. A passive request leaves prompt simulation running.
 
