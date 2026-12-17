@@ -1263,10 +1263,15 @@ static tcflag_t sl_native_output_flags(tcflag_t flags) {
   return flags;
 }
 
+static int sl_paste_in_progress(const sl_impl_t *impl) {
+  return impl->form_paste || impl->bracketed_paste ||
+         sl_backend_reading_paste(impl);
+}
+
 static int sl_enable_raw(sl_t *self) {
   sl_impl_t *impl;
   struct termios raw, output;
-  int resume_paste;
+  int preserve_input;
   impl = sl_impl(self);
   if (!impl)
     return -1;
@@ -1298,16 +1303,11 @@ static int sl_enable_raw(sl_t *self) {
     return -1;
   }
   impl->raw_active = 1;
-  /* A suspended paste still owns the unread suffix, including its closing
-   * delimiter. Flushing here would leave the editor in paste mode. */
-  resume_paste =
-      impl->readline_suspended && (impl->bracketed_paste || impl->form_paste ||
-                                   sl_backend_reading_paste(impl));
-  if (sl_tty_setattr(impl->input_fd,
-                     impl->terminal_active || impl->terminal_recovery_pending ||
-                             resume_paste
-                         ? TCSANOW
-                         : TCSAFLUSH,
+  /* A form can still own a paste after cancellation. Never flush its
+   * closing delimiter while a decoder is waiting for it. */
+  preserve_input = impl->terminal_active || impl->terminal_recovery_pending ||
+                   sl_paste_in_progress(impl);
+  if (sl_tty_setattr(impl->input_fd, preserve_input ? TCSANOW : TCSAFLUSH,
                      &raw) != 0) {
     sl_disable_raw(self);
     sl_set_error(self, "failed to enable terminal raw mode");
@@ -7135,8 +7135,7 @@ static int sl_pending_input_take(sl_impl_t *impl, char *ch) {
 /* Wait for input and application-owned descriptors together. Watch callbacks
  * are always dispatched on this readline owner's thread. */
 static int sl_form_focus_ready(const sl_impl_t *impl) {
-  return impl->form_focus_pending && !impl->form_paste &&
-         !impl->bracketed_paste && !sl_backend_reading_paste(impl) &&
+  return impl->form_focus_pending && !sl_paste_in_progress(impl) &&
          !sl_backend_has_keys(impl);
 }
 

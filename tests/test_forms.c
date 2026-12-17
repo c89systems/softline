@@ -730,6 +730,7 @@ enum boundary_kind {
   WITHDRAW_NEXT_FORM,
   SUSPEND_PASTE,
   SUSPEND_PASTE_REACQUIRE,
+  CANCEL_PASTE_REACQUIRE,
   SUSPEND_PASTE_DELIMITER,
   WITHDRAW_BETWEEN_READS,
   WITHDRAW_PASTE_TIMEOUT,
@@ -747,6 +748,8 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
   struct input_boundary *input = context;
   char ch;
   CHECK(read(event->fd, &ch, 1) == 1);
+  if (ch == 'k')
+    return sl_cancel(editor);
   if (ch == 'c') {
     sl_form_close(input->host.question);
     input->host.question = NULL;
@@ -772,9 +775,15 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
   const char *keys;
   switch (input->phase++) {
   case 0:
-    keys = paste ? "\033[200~start" : "draft\033a";
+    keys = input->kind == CANCEL_PASTE_REACQUIRE ? "draft\033a\033[200~lost"
+           : paste                               ? "\033[200~start"
+                                                 : "draft\033a";
     break;
   case 1:
+    if (input->kind == CANCEL_PASTE_REACQUIRE) {
+      CHECK(write(input->signal, "k", 1) == 1);
+      return 0;
+    }
     if (input->kind == WITHDRAW_NEXT_FORM) {
       CHECK(write(input->signal, "c", 1) == 1);
       return 0;
@@ -817,12 +826,17 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       keys = "lx!\r";
       break;
     }
-    if (input->kind == SUSPEND_PASTE_REACQUIRE)
+    if (input->kind == SUSPEND_PASTE_REACQUIRE ||
+        input->kind == CANCEL_PASTE_REACQUIRE)
       return 0;
     /* Supply the suffix after the watch requested suspension. */
     keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
     break;
   case 3:
+    if (input->kind == CANCEL_PASTE_REACQUIRE) {
+      keys = "!\r";
+      break;
+    }
     if (input->kind == WITHDRAW_PASTE_TIMEOUT) {
       keys = "1~!\r";
       break;
@@ -851,7 +865,8 @@ static int form_input_boundary(enum boundary_kind kind) {
   struct winsize size = {18, 72, 0, 0};
   sl_config_t config;
   sl_watch_id_t watch;
-  int reacquire = kind == SUSPEND_PASTE_REACQUIRE;
+  int reacquire =
+      kind == SUSPEND_PASTE_REACQUIRE || kind == CANCEL_PASTE_REACQUIRE;
   int cycle = kind == WITHDRAW_NEXT_FORM;
   int slave, signal[2], paste = boundary_paste(kind);
   const char *expected = kind == SUSPEND_PASTE_DELIMITER  ? "start!"
@@ -887,21 +902,21 @@ static int form_input_boundary(enum boundary_kind kind) {
   if (paste) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_SUSPENDED);
-    if (reacquire) {
-      /* No stream owns raw mode here. Wait until the terminal has received
-       * the suffix before allowing readline to reacquire the TTY. */
-      static const char suffix[] = "lx\nend\033[201~";
-      struct pollfd ready = {slave, POLLIN, 0};
-      CHECK(write(input.host.master, suffix, sizeof(suffix) - 1) ==
-            (ssize_t)sizeof(suffix) - 1);
-      CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
-      input.phase = 3;
-    }
   } else if (kind != WITHDRAW_IDLE && !cycle) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_CANCELLED);
     sl_form_close(input.host.provider);
     input.host.provider = NULL;
+  }
+  if (reacquire) {
+    /* No stream owns raw mode here. Wait until the terminal has received
+     * the suffix before allowing readline to reacquire the TTY. */
+    static const char suffix[] = "lx\nend\033[201~";
+    struct pollfd ready = {slave, POLLIN, 0};
+    CHECK(write(input.host.master, suffix, sizeof(suffix) - 1) ==
+          (ssize_t)sizeof(suffix) - 1);
+    CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    input.phase = 3;
   }
   line = sl_readline(editor, "> ");
   CHECK(!input.failed && line && !strcmp(line, expected) &&
@@ -1263,6 +1278,7 @@ int main(void) {
   failures += form_input_boundary(WITHDRAW_NEXT_FORM);
   failures += form_input_boundary(SUSPEND_PASTE);
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
+  failures += form_input_boundary(CANCEL_PASTE_REACQUIRE);
   failures += form_input_boundary(SUSPEND_PASTE_DELIMITER);
   failures += form_input_boundary(WITHDRAW_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_BETWEEN_READS);
