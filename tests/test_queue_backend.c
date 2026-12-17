@@ -1074,8 +1074,10 @@ enum {
   REVIEW_CLEAR = 2,
   REVIEW_RACE,
   REVIEW_RETURN,
+  REVIEW_TAIL_CHANGE,
   REVIEW_RELEASE,
   REVIEW_REVISED,
+  REVIEW_INTERRUPTED,
   REVIEW_REMOVE,
   REVIEW_WATCH_REMOVE,
   REVIEW_NEXT,
@@ -1514,7 +1516,33 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
     }
     if (review->modal == REVIEW_REVISED)
       CHECK(change_review_target(sl, review) == SL_OK);
-    else if (dismissed) {
+    else if (review->modal == REVIEW_INTERRUPTED ||
+             review->modal == REVIEW_TAIL_CHANGE) {
+      /* No pump between updates. The final mirror matches the original,
+       * but inserting at the front interrupted ownership of the dialog. */
+      sl_queue_change_t change = {0};
+      sl_queue_entry_t entry = {0};
+      entry.id = "temporary";
+      entry.revision = "t1";
+      entry.text = "Temporary hold";
+      entry.held = 1;
+      change.kind = SL_QUEUE_UPSERT;
+      change.index = review->modal == REVIEW_INTERRUPTED ? 0 : 2;
+      change.previous_revision = "q1";
+      change.revision = "q2";
+      change.entries = &entry;
+      change.count = 1;
+      change.total_count = 3;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      change.kind = SL_QUEUE_REMOVE;
+      change.previous_revision = "q2";
+      change.revision = "q3";
+      change.item_id = entry.id;
+      change.entries = NULL;
+      change.count = 0;
+      change.total_count = 2;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    } else if (dismissed) {
       sl_queue_change_t change = {0};
       sl_queue_entry_t entry = {0};
       change.previous_revision = "q1";
@@ -3341,6 +3369,8 @@ int main(int argc, char **argv) {
      * queue before acknowledgement. The rest are still in the PTY. */
     failures += deferred_review_keys("\033a\rz\r", REVIEW_NEXT);
     failures += deferred_review_keys("\033al", REVIEW_REVISED);
+    failures += deferred_review_keys("\033a\r", REVIEW_INTERRUPTED);
+    failures += deferred_review_keys("\033a\r", REVIEW_TAIL_CHANGE);
     failures += deferred_review_keys("\033a\033axz\r", 0);
     failures +=
         deferred_review_keys("\033a\033[200~lost\033[201~\r", REVIEW_NEXT);

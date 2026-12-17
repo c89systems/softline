@@ -186,8 +186,10 @@ discards the opener and any dialog input queued behind it. Earlier queued
 keys retain their order, and subsequent typing edits the draft.
 If the original item changes revision or loses its place at the head of
 the approval queue while Softline reads or replays Alt-A over a draft,
-Softline discards the dialog input buffered behind Alt-A. Fresh typing
-resumes at the draft cursor.
+Softline discards the dialog input buffered behind Alt-A. This applies
+even when the same item returns to the front in the same callback.
+Changes behind it leave the review intact. Fresh typing resumes at the
+draft cursor.
 The same rule applies when another deferred Alt-A cycles away from that
 review. Softline discards both deferred keys and bytes already waiting in
 the terminal. An unfinished paste is discarded through its closing delimiter.

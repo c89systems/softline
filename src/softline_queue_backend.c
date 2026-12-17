@@ -632,13 +632,15 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   queue->serial = serial;
   if (preview_changed)
     queue->approval_preview_id = 0;
-  if (approval_changed)
-    ++queue->approval_epoch;
   if (queue->editing.info.id && editing_index < 0)
     (void)error(self, SL_ERROR_CONFLICT,
                 "backend edit ended; unsent text remains in the draft");
   queue->editing = edited;
   queue->editing_index = editing_index < 0 ? 0 : editing_index;
+  /* Observe each transition, even if a later delta in this callback
+   * restores the same head before the editor next handles input. */
+  if (approval_changed || head != sl_prompt_queue_approval_head(queue))
+    ++queue->approval_epoch;
   queue->stopped = change->stopped;
   queue->auto_approval = change->auto_approval;
   /* Match borrowed IDs before releasing mirror or request storage. */
