@@ -1268,6 +1268,15 @@ static int sl_paste_in_progress(const sl_impl_t *impl) {
          sl_backend_reading_paste(impl);
 }
 
+/* A host callback can finish a draft without leaving readline. Keep the
+ * decoder and any partial delimiter, but never feed the next draft. */
+static void sl_finish_chat_paste(sl_impl_t *impl) {
+  if (impl->bracketed_paste) {
+    impl->bracketed_paste = 0;
+    impl->form_paste = SL_FORM_PASTE_DISCARD;
+  }
+}
+
 static int sl_enable_raw(sl_t *self) {
   sl_impl_t *impl;
   struct termios raw, output;
@@ -8065,7 +8074,8 @@ static void sl_prompt_queue_submit_draft(sl_t *self, int key,
                             queue_dispatch, key, handled, delivered) != SL_OK) {
     *handled = 1;
     sl_prompt_queue_bell(sl_impl(self));
-  }
+  } else if (*handled)
+    sl_finish_chat_paste(sl_impl(self));
 }
 
 int sl_queue_cached_edit_begin(sl_t *self, int index) {
@@ -9712,6 +9722,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (sl_backend_submit(self, steer ? SL_PROMPT_QUEUE_MODE_STEER
                                         : SL_PROMPT_QUEUE_MODE_QUEUED) != SL_OK)
         sl_prompt_queue_bell(impl);
+      else
+        sl_finish_chat_paste(impl);
       impl->request_submit = 0;
       done = 0;
     }
@@ -9745,7 +9757,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (status != SL_OK) {
         failed = 1;
         done = 1;
-      }
+      } else
+        sl_finish_chat_paste(impl);
     }
     render_prompt =
         impl->history_search_active && search.prompt ? search.prompt : prompt;
@@ -9871,12 +9884,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!failed && (sl_render_apply(self, prompt) != 0 ||
                   sl_render_finish(self, queue_dispatch) != 0))
     failed = 1;
-  /* A callback may finish the draft before its paste ends. Keep the
-   * decoder (including a partial delimiter) but discard the suffix before
-   * accepting keys in another view. Cancellation also drops deferred keys. */
-  if (impl->bracketed_paste || (cancelled && sl_backend_reading_paste(impl)))
+  sl_finish_chat_paste(impl);
+  /* Cancellation also drops deferred keys, including the paste opener. */
+  if (cancelled && sl_backend_reading_paste(impl))
     impl->form_paste = SL_FORM_PASTE_DISCARD;
-  impl->bracketed_paste = 0;
   sl_disable_bracketed_paste(impl);
   /* The native session keeps terminal input ownership between prompts. */
   if ((!queue_dispatch && !sl_surface_is_native(impl->output_surface)) || eof ||

@@ -59,6 +59,7 @@ enum edit_case {
   EDIT_SUPERSEDED,
   DISCARD_ACK_FIRST,
   DISCARD_REJECTED,
+  DISCARD_EMPTY_REJECTED,
   DISCARD_REPLACED,
   DISCARD_RESOLVED,
   DISCARD_RESOLVED_REPLACED,
@@ -468,6 +469,10 @@ static int native_watch(sl_t *sl, const sl_watch_event_t *event,
   sl_queue_change_t change;
   char byte;
   CHECK(read(event->fd, &byte, 1) == 1);
+  if (byte == 'p') {
+    CHECK(!strcmp(sl_buffer(sl), "alpha"));
+    return sl_submit(sl);
+  }
   CHECK(!strcmp(sl_buffer(sl), "new"));
   CHECK(!strcmp(bridge->text, "alpha"));
   memset(&result, 0, sizeof(result));
@@ -509,12 +514,33 @@ static void native_idle(sl_t *sl, void *context) {
   char drain[2048];
   while (read(bridge->master, drain, sizeof(drain)) > 0) {
   }
-  if (!bridge->stage) {
+  if (bridge->stage == -3) {
+    static const char start[] = "\033[200~alpha";
+    if (write(bridge->master, start, sizeof(start) - 1) != sizeof(start) - 1)
+      bridge->failed = 1;
+    ++bridge->stage;
+  } else if (bridge->stage == -2) {
+    if (write(bridge->signal[1], "p", 1) != 1)
+      bridge->failed = 1;
+    ++bridge->stage;
+  } else if (bridge->stage == -1) {
+    static const char end[] = "suffix\r\033[201~new";
+    /* The watch requests submission before this tick's idle callback. */
+    if (!bridge->calls)
+      return;
+    if (bridge->calls != 1 || *sl_buffer(sl) ||
+        write(bridge->master, end, sizeof(end) - 1) != sizeof(end) - 1)
+      bridge->failed = 1;
+    bridge->stage = 1;
+  } else if (!bridge->stage) {
     bridge->stage = 1;
     if (write(bridge->master, "  alpha \rnew", 12) != 12)
       bridge->failed = 1;
-  } else if ((bridge->stage == 1 || bridge->stage == 4) &&
-             !strcmp(sl_buffer(sl), "new")) {
+  } else if (bridge->stage == 1 || bridge->stage == 4) {
+    if (strcmp(sl_buffer(sl), "new")) {
+      fprintf(stderr, "expected fresh draft, got '%s'\n", sl_buffer(sl));
+      bridge->failed = 1;
+    }
     ++bridge->stage;
     if (write(bridge->signal[1], "x", 1) != 1)
       bridge->failed = 1;
@@ -523,9 +549,11 @@ static void native_idle(sl_t *sl, void *context) {
     if (write(bridge->master, "\rnew", 4) != 4)
       bridge->failed = 1;
   }
+  if (bridge->failed)
+    (void)sl_cancel(sl);
 }
 
-static int native(void) {
+static int native(int submit_paste) {
   struct bridge bridge;
   sl_prompt_source_t source;
   sl_watch_id_t watch;
@@ -540,6 +568,7 @@ static int native(void) {
   CHECK(fcntl(bridge.master, F_SETFL, O_NONBLOCK) == 0 &&
         pipe(bridge.signal) == 0);
   CHECK(create(&bridge, slave, slave, 4));
+  bridge.stage = submit_paste ? -3 : 0;
   CHECK(snapshot(bridge.sl, "q0", NULL, 0) == SL_OK);
   CHECK(sl_watch_add(bridge.sl, bridge.signal[0], SL_WATCH_READ, native_watch,
                      &bridge, &watch) == SL_OK);
@@ -652,7 +681,9 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
   CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
   switch (bridge->stage) {
   case 0:
-    if (quick_discard)
+    if (bridge->edit_case == DISCARD_EMPTY_REJECTED)
+      CHECK(write(bridge->master, "\033a\033e\025\r", 6) == 6);
+    else if (quick_discard)
       CHECK(write(bridge->master, "\033a\033e\033n", 6) == 6);
     else
       CHECK(write(bridge->master, "\033a\033e", 4) == 4);
@@ -691,6 +722,21 @@ static int edit_step(sl_t *sl, struct bridge *bridge) {
       CHECK(!strstr(frame, "original") && !strstr(frame, "P 1 pending"));
       /* The ordered mirror still owns the original until REMOVE. */
       CHECK(sl_prompt_queue_count(sl) == 1);
+      if (bridge->edit_case == DISCARD_EMPTY_REJECTED) {
+        sl_queue_result_t rejected = {0};
+        sl_queue_backend_info_t pending;
+        rejected.status = SL_QUEUE_REJECTED;
+        rejected.request_id = bridge->request.request_id;
+        CHECK(sl_queue_backend_result(sl, &rejected) == SL_OK);
+        CHECK(sl_prompt_queue_reject(sl, bridge->local_id) == SL_OK);
+        CHECK(bridge->calls == 3 &&
+              bridge->request.operation == SL_QUEUE_WITHDRAW);
+        CHECK(sl_queue_backend_info(sl, &pending) == SL_OK &&
+              pending.pending_count == 1);
+        bridge->stage = 15;
+        CHECK(write(bridge->signal[1], "x", 1) == 1);
+        break;
+      }
       if (bridge->edit_case == DISCARD_RESOLVED ||
           bridge->edit_case == DISCARD_RESOLVED_REPLACED) {
         sl_queue_result_t unknown = {0};
@@ -1164,9 +1210,10 @@ static int native_edit(enum edit_case scenario) {
   CHECK(sl_next_prompt(bridge.sl, "> ", &source) == NULL);
   CHECK(source == SL_PROMPT_SOURCE_NONE && bridge.stage == 18 &&
         !bridge.failed &&
-        bridge.calls == (scenario == DISCARD_HOLD_REFUSED ? 1
-                         : scenario >= EDIT_SUPERSEDED    ? 2
-                                                          : 5));
+        bridge.calls == (scenario == DISCARD_EMPTY_REJECTED ? 3
+                         : scenario == DISCARD_HOLD_REFUSED ? 1
+                         : scenario >= EDIT_SUPERSEDED      ? 2
+                                                            : 5));
   CHECK(sl_output_stream_end(bridge.sl) == SL_OK);
   sl_destroy(bridge.sl);
   close(bridge.master);
@@ -3692,6 +3739,8 @@ int main(int argc, char **argv) {
     failures +=
         recover_saved_edit(0, APPROVAL_EXPLICIT_REJECTED, SYNC_REJECTED);
     failures += native_edit(DISCARD_RESOLVED);
+    failures += native_edit(DISCARD_EMPTY_REJECTED);
+    failures += native(1);
     failures += native_edit(DISCARD_RESOLVED_REPLACED);
     failures += deferred_review_keys("\033ez\r", OFFER_EDIT_REMOVED);
     failures += deferred_review_keys("\033ez\r", OFFER_EDIT_CHANGED);
@@ -3699,7 +3748,7 @@ int main(int argc, char **argv) {
     return failures || delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
   }
-  return api() || failures() || fifo() || native() || keyboard_targets() ||
+  return api() || failures() || fifo() || native(0) || keyboard_targets() ||
          native_edit(DISCARD_HOLD_REFUSED) || native_edit(DISCARD_ACK_FIRST) ||
          native_edit(DISCARD_REJECTED) || native_edit(DISCARD_REPLACED) ||
          native_edit(EDIT_SAVE) || native_edit(EDIT_STEER) ||

@@ -739,6 +739,7 @@ enum boundary_kind {
   CANCEL_CHAT_PASTE,
   CANCEL_CHAT_DELIMITER,
   SUBMIT_CHAT_PASTE,
+  QUEUE_CHAT_PASTE,
   WITHDRAW_BETWEEN_READS,
   WITHDRAW_PASTE_TIMEOUT,
   WITHDRAW_PASTE_BETWEEN_READS
@@ -752,6 +753,21 @@ struct input_boundary {
 
 static int cancel_chat_paste(enum boundary_kind kind) {
   return kind == CANCEL_CHAT_PASTE || kind == CANCEL_CHAT_DELIMITER;
+}
+
+static int submit_chat_paste(enum boundary_kind kind) {
+  return kind == SUBMIT_CHAT_PASTE || kind == QUEUE_CHAT_PASTE;
+}
+
+static int queue_paste_prefix(sl_t *sl, const char *text,
+                              sl_prompt_queue_mode_t mode,
+                              sl_prompt_queue_policy_t *policy,
+                              void *userdata) {
+  (void)sl;
+  (void)mode;
+  (void)userdata;
+  policy->enqueue = !strcmp(text, "start");
+  return SL_OK;
 }
 
 static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
@@ -771,7 +787,7 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
     return SL_OK;
   CHECK(!strcmp(sl_buffer(editor), "start"));
   CHECK(sl_form_focus(input->host.provider) == SL_OK);
-  if (input->kind == SUBMIT_CHAT_PASTE)
+  if (submit_chat_paste(input->kind))
     return sl_submit(editor);
   return cancel_chat_paste(input->kind) ? sl_cancel(editor)
                                         : sl_suspend(editor);
@@ -780,7 +796,7 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
 static int boundary_paste(enum boundary_kind kind) {
   return kind == SUSPEND_PASTE || kind == SUSPEND_PASTE_REACQUIRE ||
          kind == SUSPEND_PASTE_DELIMITER || cancel_chat_paste(kind) ||
-         kind == SUBMIT_CHAT_PASTE;
+         submit_chat_paste(kind);
 }
 
 static int boundary_step(sl_t *editor, struct input_boundary *input) {
@@ -858,7 +874,7 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       break;
     }
     CHECK(paste && !host->responses);
-    if (cancel_chat_paste(input->kind) || input->kind == SUBMIT_CHAT_PASTE)
+    if (cancel_chat_paste(input->kind) || submit_chat_paste(input->kind))
       CHECK(!*sl_buffer(editor));
     else
       CHECK(!strcmp(sl_buffer(editor), split ? "start" : "startlx\nend"));
@@ -888,7 +904,7 @@ static int form_input_boundary(enum boundary_kind kind) {
       kind == SUSPEND_PASTE_REACQUIRE || kind == CANCEL_PASTE_REACQUIRE;
   int cycle = kind == WITHDRAW_NEXT_FORM;
   int slave, signal[2], paste = boundary_paste(kind);
-  const char *expected = cancel_chat_paste(kind) || kind == SUBMIT_CHAT_PASTE
+  const char *expected = cancel_chat_paste(kind) || submit_chat_paste(kind)
                              ? "!"
                          : kind == SUSPEND_PASTE_DELIMITER ? "start!"
                          : paste                           ? "startlx\nend!"
@@ -903,8 +919,12 @@ static int form_input_boundary(enum boundary_kind kind) {
   input.kind = kind;
   sl_config_init(&config);
   config.input_fd = config.output_fd = slave;
+  config.prompt_queue = kind == QUEUE_CHAT_PASTE;
   editor = sl_create_with_config(&config);
   CHECK(editor && (reacquire || sl_output_stream_begin(editor) == SL_OK));
+  if (kind == QUEUE_CHAT_PASTE)
+    CHECK(sl_set_prompt_queue_policy(editor, queue_paste_prefix, NULL) ==
+          SL_OK);
   CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
                      &input.host.provider) == SL_OK);
   if (cycle) {
@@ -924,12 +944,12 @@ static int form_input_boundary(enum boundary_kind kind) {
     line = sl_readline(editor, "> ");
     CHECK(line && !strcmp(line, "start"));
     sl_free_string(editor, line);
-  } else if (paste) {
+  } else if (paste && kind != QUEUE_CHAT_PASTE) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == (cancel_chat_paste(kind)
                                                   ? SL_READLINE_CANCELLED
                                                   : SL_READLINE_SUSPENDED));
-  } else if (kind != WITHDRAW_IDLE && !cycle) {
+  } else if (!paste && kind != WITHDRAW_IDLE && !cycle) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_CANCELLED);
     sl_form_close(input.host.provider);
@@ -949,6 +969,12 @@ static int form_input_boundary(enum boundary_kind kind) {
   CHECK(!input.failed && line && !strcmp(line, expected) &&
         input.host.responses == (paste || cycle));
   sl_free_string(editor, line);
+  if (kind == QUEUE_CHAT_PASTE) {
+    CHECK(sl_prompt_queue_count(editor) == 1);
+    CHECK(sl_prompt_queue_peek(editor, 0, &line) == SL_OK &&
+          !strcmp(line, "start"));
+    sl_free_string(editor, line);
+  }
   sl_form_close(input.host.preset);
   sl_form_close(input.host.provider);
   if (!reacquire)
@@ -1345,6 +1371,7 @@ int main(void) {
   failures += form_input_boundary(CANCEL_CHAT_PASTE);
   failures += form_input_boundary(CANCEL_CHAT_DELIMITER);
   failures += form_input_boundary(SUBMIT_CHAT_PASTE);
+  failures += form_input_boundary(QUEUE_CHAT_PASTE);
   failures += form_input_boundary(WITHDRAW_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_TIMEOUT);

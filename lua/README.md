@@ -363,7 +363,7 @@ live scroll regions, status lines, and spinners are off; the theme is
 - `sl:cancel_prompt_simulation()` cancels automation and leaves visible text
   editable.
 - `sl:cancel()` cancels the active `readline()`. If a callback cancels or
-  submits during a chat paste, the next read discards the remaining paste
+  submits during a chat paste, Softline discards the remaining paste
   before accepting fresh input or focusing a pending form.
 - `sl:bind_key(key, callback)` binds a decoded key to a callback. The callback
   receives the key code and returns a `softline.KEY_ACTION_*` value, or `nil`
@@ -874,7 +874,8 @@ Enter/queue keys hand off offers and keep the native editor/watch loop active.
 Alt-E opens a queued edit only after its hold is acknowledged. Enter requeues
 under that same identity; empty submission/Alt-N requests withdrawal.
 While removal is pending, a duplicate withdrawal of the same revision
-returns `nil, softline.ERROR_NOT_READY` without calling the bridge. Approval
+returns `nil, softline.ERROR_NOT_READY` without calling the bridge. A rejected
+withdrawal can be retried, including after submitting an empty edit. Approval
 markers change only with backend observations. Backend entries cannot be taken
 as local model input. Legacy synchronous mutation methods report unsupported in
 backend mode; use typed requests for clear, auto-approval, policy and intent.

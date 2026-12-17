@@ -107,8 +107,9 @@ The built-in editing keys are:
   must reacquire raw mode. A partial closing delimiter survives both
   suspension and input timeouts, including while discarding a withdrawn
   form's paste. If the host cancels or submits the chat draft mid-paste,
-  the next read discards the suffix through the closing delimiter before
-  accepting fresh input or applying pending form focus. The same applies
+  Softline discards the suffix through the closing delimiter before accepting
+  fresh input or applying pending form focus. This includes queue admission
+  that keeps the current read open. The same applies
   when the host cancels a read and withdraws a form mid-paste.
 - Input is limited by `line_max_len`.
 - The editable input viewport occupies at most half the terminal rows (at least

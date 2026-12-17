@@ -386,8 +386,10 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
     /* A pending withdrawal of a future revision lives only in the request
      * list. It must not hide the older revision still in the mirror. */
     for (index = 0; index < backend->pending_count; ++index) {
-      const sl_queue_request_t *request = &backend->pending[index].value;
-      if (request->operation == SL_QUEUE_WITHDRAW &&
+      const backend_pending_t *prior = backend->pending + index;
+      const sl_queue_request_t *request = &prior->value;
+      if ((prior->pending || prior->status == SL_QUEUE_UNKNOWN) &&
+          request->operation == SL_QUEUE_WITHDRAW &&
           !strcmp(request->item_id, input->item_id) &&
           !strcmp(request->item_revision, target))
         return error(self, SL_ERROR_NOT_READY,
@@ -1264,8 +1266,9 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
         !(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_APPROVE)))
       return sl_backend_unsupported(self);
   }
-  text = sl_prepare_prompt(self, impl->buf);
-  if (!text)
+  /* A withdrawal has no replacement draft to recover on rejection. */
+  text = empty ? NULL : sl_prepare_prompt(self, impl->buf);
+  if (!empty && !text)
     return SL_ERROR_NOMEM;
   request.text = text;
   status = sl_queue_backend_request_impl(self, &request, NULL);

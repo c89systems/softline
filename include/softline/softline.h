@@ -1194,7 +1194,7 @@ struct sl {
   int (*set_cursor)(sl_t *self, size_t cursor);
   /* Submit the active buffer or reverse-search match through queue admission.
    * Idle/watch submissions have ordinary queued intent. Submitting during
-   * a chat paste discards the remaining paste on the next read. */
+   * a chat paste discards its suffix even if queueing keeps the editor open. */
   int (*submit)(sl_t *self);
   /* Cancel the active readline() call from a callback or idle hook.
    * The next read discards any unfinished chat paste through its end. */
@@ -2007,7 +2007,8 @@ int sl_set_cursor(sl_t *self, size_t cursor);
 
 /* Submit the active readline() buffer or reverse-search match from a callback.
  * Queue admission applies. Idle/watch submissions have ordinary queued intent.
- * The next read discards any unfinished chat paste through its end. */
+ * Softline discards the rest of a chat paste after successful submission,
+ * including when queue admission keeps the editor open. */
 int sl_submit(sl_t *self);
 
 /* Enable or disable trimming of Unicode White_Space at both ends of a

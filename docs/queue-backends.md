@@ -60,7 +60,8 @@ confirms withdrawal, Softline hides the original revision until removal.
 Another withdrawal of that revision returns `SL_ERROR_NOT_READY` without
 calling the bridge, even when the first request fills the last slot or the
 subscription has yet to show the revision. This also applies after acceptance
-while removal is pending.
+while removal is pending. A rejected withdrawal can be retried. Submitting
+an empty edit requests withdrawal without retaining an empty recovery draft.
 An automatic approval waiting for capacity also skips that withdrawn
 revision, even if the withdrawal acknowledgement arrives before removal.
 If the owner withdraws a saved revision before the subscription delivers
