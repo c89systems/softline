@@ -190,7 +190,8 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
                  sl_form_t **out);
 
 /* Focus this pending TTY form on redraw after processing buffered keys,
- * deferred backend input and any unfinished paste in the current view.
+ * deferred backend input and any unfinished paste in the current view,
+ * including across suspension and resume.
  * Focusing a form leaves any open transcript. Call on
  * the editor owner thread, including from a watch callback. The first visit
  * selects the first field or action. Later visits preserve the form's edits,
@@ -202,6 +203,8 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
 int sl_form_focus(sl_form_t *self);
 
 /* Dismiss a native form without an operator decision and free the handle.
+ * Withdrawing the visible form discards its buffered input, including
+ * the remainder of an unfinished bracketed paste.
  * Call on the editor owner thread. NULL and calls inside the form's callback
  * are ignored. A completed form still needs to be closed by the host. */
 void sl_form_close(sl_form_t *self);

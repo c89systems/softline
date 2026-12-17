@@ -673,6 +673,101 @@ static int focus_response(void *context, const sl_form_result_t *result) {
   return SL_OK;
 }
 
+struct input_boundary {
+  struct focus_host host;
+  int paste, signal, phase, failed;
+};
+
+static int suspend_paste(sl_t *editor, const sl_watch_event_t *event,
+                         void *context) {
+  struct input_boundary *input = context;
+  char ch;
+  CHECK(read(event->fd, &ch, 1) == 1);
+  CHECK(!strcmp(sl_buffer(editor), "start"));
+  CHECK(sl_form_focus(input->host.provider) == SL_OK);
+  return sl_suspend(editor);
+}
+
+static int boundary_step(sl_t *editor, struct input_boundary *input) {
+  struct focus_host *host = &input->host;
+  const char *keys;
+  switch (input->phase++) {
+  case 0:
+    keys = input->paste ? "\033[200~start" : "draft\033a";
+    break;
+  case 1:
+    if (input->paste) {
+      CHECK(write(input->signal, "s", 1) == 1);
+      return 0;
+    }
+    /* Withdraw after the key read, with a burst already waiting. */
+    CHECK(write(host->master, "x\r", 2) == 2);
+    sl_form_close(host->provider);
+    host->provider = NULL;
+    return 0;
+  case 2:
+    /* Let the resumed editor poll once before delivering the suffix. */
+    keys = input->paste ? "lx\rend\033[201~" : "!\r";
+    break;
+  case 3:
+    CHECK(input->paste && !host->responses &&
+          !strcmp(sl_buffer(editor), "startlx\nend"));
+    keys = "lx!\r";
+    break;
+  default:
+    CHECK(0);
+  }
+  CHECK(write(host->master, keys, strlen(keys)) == (ssize_t)strlen(keys));
+  return 0;
+}
+
+static void boundary_idle(sl_t *editor, void *context) {
+  struct input_boundary *input = context;
+  if (boundary_step(editor, input)) {
+    input->failed = 1;
+    (void)sl_cancel(editor);
+  }
+}
+
+static int form_input_boundary(int paste) {
+  struct input_boundary input = {0};
+  struct winsize size = {18, 72, 0, 0};
+  sl_config_t config;
+  sl_watch_id_t watch;
+  int slave, signal[2];
+  sl_t *editor;
+  char *line;
+  CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
+  CHECK(!pipe(signal));
+  input.signal = signal[1];
+  input.paste = paste;
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  editor = sl_create_with_config(&config);
+  CHECK(editor && sl_output_stream_begin(editor) == SL_OK);
+  CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
+                     &input.host.provider) == SL_OK);
+  CHECK(sl_watch_add(editor, signal[0], SL_WATCH_READ, suspend_paste, &input,
+                     &watch) == SL_OK);
+  CHECK(sl_set_idle_callback(editor, boundary_idle, &input) == SL_OK);
+  if (paste)
+    CHECK(!sl_readline(editor, "> ") &&
+          sl_last_readline_status(editor) == SL_READLINE_SUSPENDED);
+  line = sl_readline(editor, "> ");
+  CHECK(!input.failed && line &&
+        !strcmp(line, paste ? "startlx\nend!" : "draft!") &&
+        input.host.responses == paste);
+  sl_free_string(editor, line);
+  sl_form_close(input.host.provider);
+  CHECK(sl_output_stream_end(editor) == SL_OK);
+  sl_destroy(editor);
+  close(signal[0]);
+  close(signal[1]);
+  close(input.host.master);
+  close(slave);
+  return 0;
+}
+
 static int focus_interrupt(sl_t *editor, sl_key_t key, void *context,
                            sl_key_action_t *action) {
   struct focus_host *host = context;
@@ -1013,6 +1108,8 @@ static int host_form_focus(int live_output) {
 }
 
 int main(void) {
-  return web_forms() || native_forms(0) || native_forms(1) ||
+  int failures = form_input_boundary(0);
+  failures += form_input_boundary(1);
+  return failures || web_forms() || native_forms(0) || native_forms(1) ||
          host_form_focus(1) || host_form_focus(0);
 }

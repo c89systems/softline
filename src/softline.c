@@ -8576,6 +8576,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   impl->prompt_queue.last_id = 0;
   if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
+    impl->bracketed_paste = 0;
     impl->draining_dialog = 0;
     impl->acquiring_approval_edit = 0;
   }
@@ -8623,7 +8624,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     free(impl->history_edit);
     impl->history_edit = NULL;
   }
-  impl->bracketed_paste = 0;
   impl->request_submit = 0;
   impl->request_cancel = 0;
   impl->request_suspend = 0;
@@ -8672,7 +8672,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_prompt_id_t modal_target = 0;
     int captured_draft = 0;
     int was_reviewing, was_in_form, in_transcript;
-    unsigned long form_epoch;
     sl_completion_match_t completion;
     sl_key_action_t action;
     int redraw_backend = sl_backend_pump(self);
@@ -8714,7 +8713,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     was_reviewing = !in_transcript && !impl->acquiring_approval_edit &&
                     sl_queue_reviewing(impl);
     was_in_form = !in_transcript && impl->form;
-    form_epoch = impl->form_epoch;
     if (!impl->draining_dialog &&
         (!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
@@ -8744,11 +8742,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           key >= 128 && key < 256)
         (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
     }
-    /* A watch may withdraw a dialog in the middle of a burst of input.
+    /* A host may withdraw a dialog in the middle of a burst of input.
      * Poll without waiting until its typeahead is exhausted. Decode whole
      * keys and pastes, keeping Ctrl-C available outside pasted text. */
-    if ((was_reviewing && !sl_queue_reviewing(impl)) ||
-        (was_in_form && form_epoch != impl->form_epoch))
+    if (was_reviewing && !sl_queue_reviewing(impl))
       impl->draining_dialog = 1;
     if (impl->draining_dialog) {
       if (idle_read)

@@ -66,7 +66,6 @@ static int write_question(void *context, const char *bytes, size_t length) {
 
 static void sl_form_set_active(sl_impl_t *impl, sl_form_live_t *form) {
   impl->form = form;
-  ++impl->form_epoch;
   impl->control_x_pending = 0;
   impl->form_preview_deadline = 0;
   if (form && !form->focus)
@@ -560,6 +559,16 @@ static void close_form(sl_form_t *self) {
   size_t i;
   if (form->callback_active)
     return;
+  /* Only host withdrawal invalidates typeahead. Normal completion detaches
+   * directly, so the operator can keep typing after answering a form. */
+  if (form->editor) {
+    sl_impl_t *impl = form->editor->impl;
+    if (impl->form == form && !sl_transcript_visible(form->editor)) {
+      impl->draining_dialog = 1;
+      if (impl->form_paste)
+        impl->form_paste = SL_FORM_PASTE_DISCARD;
+    }
+  }
   sl_form_detach(form);
   for (i = 0; i < SL_FORM_FIELDS_MAX; ++i) {
     free(form->values[i]);
