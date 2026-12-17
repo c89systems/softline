@@ -34,6 +34,8 @@ enum approval_outcome {
   APPROVAL_REHELD,
   APPROVAL_EXPLICIT,
   APPROVAL_EXPLICIT_REJECTED,
+  APPROVAL_BEFORE_DELTA,
+  APPROVAL_REJECTED_BEFORE_DELTA,
   APPROVAL_WITHDRAWN
 };
 
@@ -2154,7 +2156,10 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   sl_queue_result_t result = {0};
   int replaced = bridge->approval_outcome == APPROVAL_REPLACED;
   int withdrawn = bridge->approval_outcome == APPROVAL_WITHDRAWN;
-  int manual_rejected = bridge->approval_outcome == APPROVAL_EXPLICIT_REJECTED;
+  int reject_first = bridge->approval_outcome == APPROVAL_REJECTED_BEFORE_DELTA;
+  int ahead = bridge->approval_outcome == APPROVAL_BEFORE_DELTA || reject_first;
+  int manual_rejected =
+      bridge->approval_outcome == APPROVAL_EXPLICIT_REJECTED || ahead;
   int manual = bridge->approval_outcome == APPROVAL_EXPLICIT || manual_rejected;
   int retry = bridge->approval_outcome == APPROVAL_WITHDRAW_REJECTED;
   int reheld = bridge->approval_outcome == APPROVAL_REHELD;
@@ -2395,6 +2400,16 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
       entry.held = 0;
       entry.revision = "v4";
     }
+    if (ahead) {
+      /* The save result gives the owner a usable revision even though
+       * the subscription still shows the acquired edit hold. */
+      sl_queue_request_t request = {0};
+      request.operation = SL_QUEUE_APPROVE;
+      request.item_id = entry.id;
+      request.item_revision = entry.revision;
+      CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+      return SL_OK;
+    }
     if (skipped) {
       /* The first recovery snapshot is already past the accepted edit. */
       entry.revision = "v4";
@@ -2465,7 +2480,18 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
         result.status = SL_QUEUE_REJECTED;
       result.item_id = entry.id;
       result.item_revision = "v4";
-      CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      if (reject_first)
+        CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+      if (ahead) {
+        entry.text = "original!";
+        entry.revision = "v3";
+        change.previous_revision = "q2";
+        change.revision = "q3";
+        change.request_id = 0;
+        CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      }
+      if (!reject_first)
+        CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
       CHECK(write(bridge->signal[1], "w", 1) == 1);
       return SL_OK;
     }
@@ -2561,10 +2587,13 @@ static int recover_saved_edit(int state_before_save,
   sl_prompt_source_t source;
   sl_watch_id_t watch;
   int slave;
-  int superseded =
-      outcome == APPROVAL_SUPERSEDED || outcome == APPROVAL_LIFTED ||
-      outcome == APPROVAL_REHELD || outcome == APPROVAL_WITHDRAWN ||
-      outcome == APPROVAL_EXPLICIT || outcome == APPROVAL_EXPLICIT_REJECTED;
+  int explicit_decision = outcome == APPROVAL_EXPLICIT ||
+                          outcome == APPROVAL_EXPLICIT_REJECTED ||
+                          outcome == APPROVAL_BEFORE_DELTA ||
+                          outcome == APPROVAL_REJECTED_BEFORE_DELTA;
+  int superseded = outcome == APPROVAL_SUPERSEDED ||
+                   outcome == APPROVAL_LIFTED || outcome == APPROVAL_REHELD ||
+                   outcome == APPROVAL_WITHDRAWN || explicit_decision;
   int check_capacity = outcome == APPROVAL_ACCEPTED &&
                        (sync == SYNC_REFUSED || sync == SYNC_REJECTED);
   CHECK(openpty(&bridge.master, &slave, NULL, NULL, &size) == 0);
@@ -2600,9 +2629,7 @@ static int recover_saved_edit(int state_before_save,
         info.held ==
             (outcome == APPROVAL_REPLACED || outcome == APPROVAL_SUPERSEDED ||
              outcome == APPROVAL_REHELD || outcome == APPROVAL_WITHDRAWN ||
-             outcome == APPROVAL_EXPLICIT ||
-             outcome == APPROVAL_EXPLICIT_REJECTED ||
-             outcome == APPROVAL_WITHDRAW_REJECTED));
+             explicit_decision || outcome == APPROVAL_WITHDRAW_REJECTED));
   if (outcome == APPROVAL_SUPERSEDED) {
     CHECK(sl_queue_backend_entry(bridge.sl, 0, &entry) == SL_OK);
     CHECK(!strcmp(entry.revision, "v4") &&
@@ -3562,6 +3589,9 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "reconcile")) {
     int failures = recover_saved_edit(0, APPROVAL_WITHDRAWN, SYNC_REJECTED);
     failures += recover_saved_edit(0, APPROVAL_EXPLICIT, SYNC_REJECTED);
+    failures += recover_saved_edit(0, APPROVAL_BEFORE_DELTA, SYNC_REJECTED);
+    failures +=
+        recover_saved_edit(0, APPROVAL_REJECTED_BEFORE_DELTA, SYNC_REJECTED);
     failures +=
         recover_saved_edit(0, APPROVAL_EXPLICIT_REJECTED, SYNC_REJECTED);
     failures += native_edit(DISCARD_RESOLVED);

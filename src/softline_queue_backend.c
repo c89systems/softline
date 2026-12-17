@@ -5,12 +5,17 @@
 enum { TOKEN_CAP = 128 };
 
 typedef struct {
+  sl_queue_request_id_t request_id;
+  int failed;
+  char waiting_revision[TOKEN_CAP];
+} saved_approval_t;
+
+typedef struct {
   sl_queue_entry_t value;
   sl_prompt_id_t local_id;
   int64_t display_started;
   sl_queue_request_id_t withdrawal_id;
-  sl_queue_request_id_t automatic_approval_id;
-  int automatic_approval_failed;
+  saved_approval_t approval;
 } backend_entry_t;
 
 typedef struct {
@@ -303,6 +308,20 @@ static void mark_withdrawal(backend_entry_t *entry,
     entry->withdrawal_id = request->request_id;
 }
 
+static void track_approval(backend_entry_t *entry,
+                           const sl_queue_request_t *request) {
+  saved_approval_t *approval = &entry->approval;
+  memset(approval, 0, sizeof(*approval));
+  if (!request) {
+    approval->failed = 1;
+    return;
+  }
+  approval->request_id = request->request_id;
+  if (strcmp(entry->value.revision, request->item_revision))
+    memcpy(approval->waiting_revision, request->item_revision,
+           strlen(request->item_revision) + 1);
+}
+
 int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
                                   sl_queue_request_id_t *out) {
   sl_impl_t *impl = editor(self);
@@ -436,8 +455,7 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
       if (awaiting_approval(save) &&
           !strcmp(save->result_id, pending.value.item_id) &&
           !strcmp(save->result_revision, pending.value.item_revision)) {
-        if (!strcmp(entry->value.revision, save->result_revision))
-          entry->automatic_approval_id = pending.value.request_id;
+        track_approval(entry, &pending.value);
         request_remove(backend, index);
         break;
       }
@@ -543,8 +561,8 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
       pending->value.operation == SL_QUEUE_APPROVE) {
     backend_entry_t *entry = find(backend, pending->value.item_id);
     if (entry && entry->value.held &&
-        entry->automatic_approval_id == result->request_id)
-      entry->automatic_approval_failed = 1;
+        entry->approval.request_id == result->request_id)
+      entry->approval.failed = 1;
   }
   if (result->status == SL_QUEUE_ACCEPTED) {
     int history_status = SL_OK;
@@ -597,11 +615,16 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
       if (before->withdrawal_id &&
           !strcmp(before->value.revision, entries[index].value.revision))
         entries[index].withdrawal_id = before->withdrawal_id;
+      /* An explicit approval and its rejection can both precede the
+       * saved text. Only attach the notice to the acknowledged revision.
+       * After that, metadata-only changes keep it with the same text. */
       if (entries[index].value.held &&
-          !strcmp(before->value.text, entries[index].value.text)) {
-        entries[index].automatic_approval_id = before->automatic_approval_id;
-        entries[index].automatic_approval_failed =
-            before->automatic_approval_failed;
+          (*before->approval.waiting_revision ||
+           !strcmp(before->value.text, entries[index].value.text))) {
+        entries[index].approval = before->approval;
+        if (!strcmp(before->approval.waiting_revision,
+                    entries[index].value.revision))
+          entries[index].approval.waiting_revision[0] = '\0';
       }
       if (before->local_id == head || before->local_id == queue->approval_id ||
           before->local_id == queue->approval_preview_id) {
@@ -1383,12 +1406,12 @@ int sl_backend_pump(sl_t *self) {
       request_remove(backend, index--);
       if (approve &&
           sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
-        entry->automatic_approval_id =
-            backend->pending[backend->pending_count - 1].value.request_id;
+        track_approval(entry,
+                       &backend->pending[backend->pending_count - 1].value);
         continue;
       }
       if (approve)
-        entry->automatic_approval_failed = 1;
+        track_approval(entry, NULL);
       redraw = 1;
       continue;
     }
@@ -1485,7 +1508,8 @@ const char *sl_backend_approval_notice(const sl_impl_t *impl) {
   size_t index;
   if (backend)
     for (index = 0; index < backend->count; ++index)
-      if (backend->entries[index].automatic_approval_failed &&
+      if (backend->entries[index].approval.failed &&
+          !*backend->entries[index].approval.waiting_revision &&
           !backend->entries[index].withdrawal_id)
         return "Edit saved. Approval failed. Alt+A to review.";
   return NULL;

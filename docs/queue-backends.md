@@ -114,6 +114,8 @@ also show the saved revision before the acknowledgement identifies it.
 If the bridge accepts an explicit approval request for that same item and
 saved revision first, its result completes the decision. Softline sends
 no second approval while waiting for the subscription to catch up.
+If that approval is rejected before the saved revision arrives, its notice
+appears when the subscription shows that revision.
 If another update supersedes that revision before dispatch, Softline releases
 the request slot. Superseded and rejected saves both leave approval
 to the operator.
