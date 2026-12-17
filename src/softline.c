@@ -643,8 +643,9 @@ static int sl_queue_reviewing(const sl_impl_t *impl) {
 }
 
 static void sl_focus_approval(sl_prompt_queue_t *queue, int index, int modal) {
-  /* Even an unchanged item needs a fresh decision after leaving its view. */
-  ++queue->approval_epoch;
+  /* Refocusing invalidates decisions, but Alt-E can edit the same revision
+   * before or after focus. */
+  ++queue->focus_epoch;
   queue->approval_id = queue->items[index].info.id;
   queue->approval_focused = 1;
   queue->approval_review = modal;
@@ -5266,6 +5267,7 @@ static void sl_queue_rendered(sl_prompt_queue_t *queue,
   queue->display_deadline = render->queue_deadline;
   queue->display_visible = render->queue_visible;
   queue->approval_rendered_epoch = queue->approval_epoch;
+  queue->rendered_focus_epoch = queue->focus_epoch;
 }
 
 static int sl_render_apply_frame(sl_t *self, const char *prompt, int reset) {
@@ -8468,6 +8470,13 @@ static int sl_approval_answer_key(int key) {
          key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N';
 }
 
+static int sl_same_approval(const sl_impl_t *impl, sl_review_target_t review) {
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  return review.id && review.id == queue->approval_id &&
+         review.epoch == queue->approval_epoch &&
+         sl_prompt_approval_index(impl, review.id) >= 0;
+}
+
 /* A change of review target invalidates all input reserved for the old
  * dialog. A paste may still have bytes in the terminal after replay. */
 static void sl_discard_review_input(sl_impl_t *impl) {
@@ -8705,11 +8714,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     in_transcript = sl_transcript_visible(self);
     /* While acquiring a hold the old row is still painted, but typeahead
      * belongs to the edit, not to the formerly focused approval. */
-    review.id = impl->prompt_queue.approval_focused && !impl->form &&
-                        !in_transcript && !impl->acquiring_approval_edit
-                    ? impl->prompt_queue.approval_id
-                    : 0;
+    review.id = 0;
     review.epoch = impl->prompt_queue.approval_rendered_epoch;
+    review.focus_epoch = impl->prompt_queue.rendered_focus_epoch;
     review.over_draft = 0;
     was_reviewing = !in_transcript && !impl->acquiring_approval_edit &&
                     sl_queue_reviewing(impl);
@@ -8723,6 +8730,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
              (waiting_edit && sl_backend_reading_paste(impl)))
       key = sl_read_paste_input(self, paste_bytes, &paste_len, &idle_read);
     else {
+      sl_prompt_id_t offered = 0;
+      if (!in_transcript && !was_in_form && !impl->acquiring_approval_edit) {
+        if (impl->prompt_queue.approval_focused)
+          review.id = impl->prompt_queue.approval_id;
+        if (!impl->len && !impl->history_search_active &&
+            !impl->prompt_queue.editing.info.id)
+          offered = impl->prompt_queue.approval_id;
+      }
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
       if (impl->backend && impl->len && !in_transcript && !was_reviewing &&
@@ -8733,6 +8748,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           modal_target = impl->prompt_queue.items[index].info.id;
       }
       key = sl_read_key(self, &idle_read);
+      if (key == SL_KEY_ALT_E && offered)
+        review.id = offered;
       /* Alt-A and its typeahead belong to the same FIFO head. If it
        * vanished during the read, drain just as for an open dialog. */
       if (key == SL_KEY_ALT_A && modal_target && !impl->forms &&
@@ -8786,16 +8803,24 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         errno = 0;
       }
     }
+    /* The inline Alt-E hint is actionable even without Alt-A. Never let a
+     * stale edit or its typeahead fall through to a different prompt. */
+    if (key == SL_KEY_ALT_E && review.id && !sl_same_approval(impl, review)) {
+      if (replayed)
+        sl_discard_review_input(impl);
+      else
+        impl->draining_dialog = 1;
+      key = SL_KEY_NONE;
+      errno = 0;
+    }
     /* A deferred Alt-A can establish focus only during replay. An answer
      * typed before that focus had no reviewed target. Keep ordinary draft
      * shortcuts available when no approval is focused. */
     if ((review.id || (replayed && impl->prompt_queue.approval_focused)) &&
-        (sl_approval_answer_key(key) || (key == 'x' && was_reviewing) ||
-         (key == SL_KEY_ALT_E && review.id)) &&
-        (!review.id || review.epoch != impl->prompt_queue.approval_epoch ||
-         review.id != impl->prompt_queue.approval_id ||
-         !impl->prompt_queue.approval_focused ||
-         sl_prompt_approval_index(impl, review.id) < 0)) {
+        (sl_approval_answer_key(key) || (key == 'x' && was_reviewing)) &&
+        (!sl_same_approval(impl, review) ||
+         review.focus_epoch != impl->prompt_queue.focus_epoch ||
+         !impl->prompt_queue.approval_focused)) {
       key = SL_KEY_NONE;
       errno = 0;
     }

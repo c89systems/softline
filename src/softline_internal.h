@@ -67,6 +67,7 @@ typedef struct sl_prompt_queue {
   sl_prompt_id_t approval_id;
   sl_prompt_id_t approval_preview_id;
   unsigned long approval_epoch, approval_rendered_epoch;
+  unsigned int focus_epoch, rendered_focus_epoch;
   int approval_overflow;
   int approval_focused;
   int approval_review;
@@ -334,6 +335,7 @@ int sl_backend_review_pending(const sl_impl_t *impl);
 typedef struct {
   sl_prompt_id_t id;
   unsigned long epoch;
+  unsigned int focus_epoch;
   int over_draft;
 } sl_review_target_t;
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,

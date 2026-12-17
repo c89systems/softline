@@ -1021,6 +1021,9 @@ enum {
   REVIEW_NEXT,
   REVIEW_EDIT_REMOVED,
   REVIEW_EDIT_CHANGED,
+  OFFER_EDIT_REMOVED,
+  OFFER_EDIT_CHANGED,
+  OFFER_EDIT_SAME,
   REVIEW_LATE,
   REVIEW_LATE_CLEAR,
   REVIEW_LIVE_NEXT,
@@ -1328,6 +1331,7 @@ static int change_review_target(sl_t *sl, struct deferred_review *review) {
   change.previous_revision = "q1";
   change.revision = "q2";
   if (review->modal == REVIEW_EDIT_REMOVED ||
+      review->modal == OFFER_EDIT_REMOVED ||
       review->modal == REVIEW_LIVE_NEXT) {
     change.kind = SL_QUEUE_REMOVE;
     change.item_id = "held";
@@ -1517,6 +1521,9 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   struct bridge *bridge = &review->bridge;
   int late = review->modal == REVIEW_LATE;
   int clear = review->modal == REVIEW_LATE_CLEAR;
+  int offered = review->modal == OFFER_EDIT_REMOVED ||
+                review->modal == OFFER_EDIT_CHANGED ||
+                review->modal == OFFER_EDIT_SAME;
   if (review->modal == REVIEW_LIVE_NEXT || review->modal == REVIEW_LIVE_LATE) {
     const char *draft = review->modal == REVIEW_LIVE_NEXT ? "draft" : "draftz";
     switch (bridge->stage++) {
@@ -1542,19 +1549,21 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   case 0:
     if (late || clear)
       CHECK(sl_set_buffer(sl, "draft") == SL_OK);
-    else
+    else if (!offered)
       CHECK(write(bridge->master, "\033a", 2) == 2);
     break;
   case 1:
     return start_review_mutation(sl, review);
   case 2: {
     sl_queue_result_t result = {0};
-    /* Wait for all three keys, including any edits preceding Alt-A. */
-    if ((late || clear) && review->focus_deferred++ < 2) {
+    /* Include typeahead behind Alt-E and any edits preceding Alt-A. */
+    if ((late || clear || offered) &&
+        review->focus_deferred++ < (review->modal == OFFER_EDIT_SAME ? 1 : 2)) {
       --bridge->stage;
       break;
     }
-    CHECK(change_review_target(sl, review) == SL_OK);
+    if (review->modal != OFFER_EDIT_SAME)
+      CHECK(change_review_target(sl, review) == SL_OK);
     result.request_id = bridge->request.request_id;
     result.item_id = "held";
     result.item_revision = "v1";
@@ -1562,14 +1571,20 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     break;
   }
   case 3:
-    if (clear) {
+    if (review->modal == OFFER_EDIT_SAME) {
+      CHECK(bridge->calls == 2 &&
+            bridge->request.operation == SL_QUEUE_BEGIN_EDIT &&
+            !strcmp(bridge->revision, "v1"));
+      bridge->stage = 6;
+      return sl_suspend(sl);
+    } else if (clear) {
       CHECK(!*sl_buffer(sl) && bridge->calls == 1);
       CHECK(write(bridge->master, "\033y", 2) == 2);
     } else if (late) {
       CHECK(bridge->calls == 2 && bridge->request.operation == SL_QUEUE_OFFER &&
             !strcmp(bridge->text, "draftz"));
     } else {
-      CHECK(bridge->calls == 1);
+      CHECK(bridge->calls == 1 && !*sl_buffer(sl));
       CHECK(write(bridge->master, "\033e", 2) == 2);
     }
     break;
@@ -1577,10 +1592,13 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     if (clear)
       CHECK(bridge->calls == 1);
     else if (!late)
-      CHECK(bridge->calls == 2 &&
-            bridge->request.operation == SL_QUEUE_BEGIN_EDIT &&
-            !strcmp(bridge->revision,
-                    review->modal == REVIEW_EDIT_REMOVED ? "other1" : "v2"));
+      CHECK(
+          bridge->calls == 2 &&
+          bridge->request.operation == SL_QUEUE_BEGIN_EDIT &&
+          !strcmp(bridge->revision, review->modal == REVIEW_EDIT_REMOVED ||
+                                            review->modal == OFFER_EDIT_REMOVED
+                                        ? "other1"
+                                        : "v2"));
     bridge->stage = 6;
     return sl_suspend(sl);
   default:
@@ -1620,7 +1638,8 @@ static int deferred_review_keys(const char *keys, int modal) {
   entries[1].id = "other";
   entries[1].revision = "other1";
   entries[1].text = "Other";
-  entries[1].held = modal == REVIEW_NEXT || modal == REVIEW_LIVE_NEXT;
+  entries[1].held = modal == REVIEW_NEXT || modal == REVIEW_LIVE_NEXT ||
+                    modal == OFFER_EDIT_REMOVED;
   CHECK(snapshot(bridge->sl, "q1", entries, 2) == SL_OK);
   if (watched) {
     CHECK(!pipe(bridge->signal));
@@ -3182,6 +3201,9 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "reconcile")) {
     int failures = native_edit(DISCARD_RESOLVED);
     failures += native_edit(DISCARD_RESOLVED_REPLACED);
+    failures += deferred_review_keys("\033ez\r", OFFER_EDIT_REMOVED);
+    failures += deferred_review_keys("\033ez\r", OFFER_EDIT_CHANGED);
+    failures += deferred_review_keys("\033a\033e", OFFER_EDIT_SAME);
     return failures || delayed_edit(7) || delayed_edit(8) || delayed_edit(9) ||
            delayed_edit(10);
   }

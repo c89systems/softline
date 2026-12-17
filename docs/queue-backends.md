@@ -157,9 +157,11 @@ paste. From the approval dialog, Alt-E transfers input to the edit immediately
 even while the dialog remains on screen. Typing `x` during that wait inserts
 it into the edit. If there is a chat draft, Alt-E leaves review focused.
 Subsequent edit/approval keys wait for the preceding item operation's
-outcome. A deferred decision or Alt-E on a focused approval applies only to
-the revision focused when the operator pressed the key. Cycling away and
-returning requires a new decision even if the revision is unchanged.
+outcome. Alt-E targets the revision shown when the operator pressed the key,
+including an inline offer before Alt-A. If that target changes, Softline
+discards the edit shortcut and its buffered input. Decisions also require
+continuous focus. Cycling away and returning requires a new decision even
+if the revision is unchanged.
 In the review dialog, `x` retains the button selected at keypress even if
 the selection moves while the operation finishes.
 Decisions keep their input order when a backend acknowledgement arrives
