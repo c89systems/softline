@@ -213,9 +213,10 @@ In the TUI, Tab and Shift+Tab cycle only through answers, including the
 write-in. Enter sends the selected label or typed text directly. If the
 host supplies Decline actions, Alt+D reveals them in the prompt. Use h/l
 or Left/Right to move, `x` to choose and Tab to return to the answer.
-Moving away and back keeps the draft and caret. Choosing a different answer
-or editing the write-in clears the previous rejection. Use `SL_FORM_SELECT`
-for a closed list of option IDs.
+Moving away and back keeps the draft and caret, even if the host rejects
+a preset in between. Choosing a different answer or editing the write-in
+clears the previous rejection. Use `SL_FORM_SELECT` for a closed list of
+option IDs.
 
 On the WebUI, send the same descriptor with `sl_www_show_form()` to the
 selected peer. Decode responses with `sl_www_form_result()`. The host binds

@@ -315,6 +315,17 @@ static int native_action(void *context, const sl_form_result_t *result) {
   return SL_OK;
 }
 
+static int reject_first_preset(void *context, const sl_form_result_t *result) {
+  native_t *host = context;
+  if (host->calls)
+    return native_action(context, result);
+  ++host->calls;
+  if (result->count != 1 || strcmp(result->values[0].text, "Alpha") ||
+      sl_form_set_error(host->form, "answer", "Try again") != SL_OK)
+    host->failed = 1;
+  return SL_ERROR_INVALID;
+}
+
 static int background_output(sl_t *editor, void *context, const char **text,
                              size_t *length) {
   int *wrote = context;
@@ -528,6 +539,21 @@ static int native_read(int master, int slave, int live_output) {
     CHECK(line && !strcmp(line, "unsent") && !host.failed && host.calls == 1);
     sl_free_string(host.editor, line);
     sl_form_close(form);
+  }
+  {
+    /* Leave the caret between a and c while submitting Alpha. A field
+     * rejection must not move it before we return to Other and insert b. */
+    preset_input_t input = {&host, "\033a\033[Zac\033[D\t\r\033[Zb\r"};
+    host.calls = 0;
+    host.expected_answer = "abc";
+    CHECK(sl_form_open(host.editor, &preset_question, reject_first_preset, NULL,
+                       &host, &host.form) == SL_OK);
+    CHECK(sl_set_idle_callback(host.editor, preset_idle, &input) == SL_OK);
+    line = sl_readline(host.editor, "> ");
+    CHECK(line && !strcmp(line, "unsent") && !host.failed && host.calls == 2);
+    sl_free_string(host.editor, line);
+    sl_form_close(host.form);
+    host.form = NULL;
   }
   {
     static const sl_form_action_t choices[] = {

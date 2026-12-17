@@ -19,10 +19,13 @@ static void sl_form_select_focus(sl_form_live_t *form, size_t focus) {
   form->focus = focus;
   if (focus && focus <= form->request->field_count) {
     form->field = focus - 1;
+    /* A preset question has one persistent write-in editor. Refocusing
+     * after a field error must preserve its caret, viewport and choice. */
+    if (form->request->fields[form->field].type == SL_FORM_TEXT &&
+        form->request->fields[form->field].option_count)
+      return;
     form->cursor = strlen(form->values[form->field]);
-    if (form->request->fields[form->field].type != SL_FORM_TEXT ||
-        !form->request->fields[form->field].option_count)
-      form->option = 0;
+    form->option = 0;
     form->editor_view_first = 0;
   }
 }
@@ -749,6 +752,8 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
       return SL_ERROR_NOMEM;
     }
   }
+  if (presets)
+    form->cursor = strlen(form->values[0]);
   form->editor = editor;
   /* A watch may close and reopen a request with the same public ID. */
   if (!++impl->form_serial)

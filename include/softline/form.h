@@ -215,8 +215,9 @@ void sl_form_close(sl_form_t *self);
 
 /* Set a field-specific error or, with NULL field, a form-wide error. Pass
  * NULL or an empty message to clear it. Text is copied, up to 1024 bytes.
- * On questions with presets, changing the selected answer or editing the
- * write-in clears both the field and form-wide errors. */
+ * On questions with presets, a field error preserves the selected answer
+ * and write-in caret. Changing the answer or editing the write-in clears
+ * both the field and form-wide errors. */
 int sl_form_set_error(sl_form_t *self, const char *field, const char *message);
 
 /* Format one conversational prompt with every question line quoted using
