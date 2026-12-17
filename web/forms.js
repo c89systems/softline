@@ -131,6 +131,8 @@ export class FormPanel {
         if (text) field.selection = [text.selectionStart, text.selectionEnd, text.selectionDirection];
       }
       this.active.errorText = this.error.textContent;
+      if (this.fields.contains(this.error))
+        this.panel.insertBefore(this.error, this.actions.closest('.request-footer'));
     }
     this.active = null;
     this.panel.inert = true;
@@ -193,7 +195,7 @@ export class FormPanel {
         if (field) this.fieldError(field, event.text || '', this.panel.contains(this.document.activeElement));
         else {
           this.error.textContent = event.text || '';
-          if (this.error.textContent) this.reveal(this.error);
+          this.revealRequestError();
         }
       } else if (field) field.errorText = event.text || '';
       else form.errorText = event.text || '';
@@ -291,6 +293,15 @@ export class FormPanel {
     this.panel.scrollTop = 0;
     this.updateList();
     this.focusRequest(form);
+    this.revealRequestError();
+  }
+
+  revealRequestError() {
+    if (!this.error.textContent) return;
+    const field = this.active.fields.values().next().value;
+    const row = field?.input.closest('.answer-choice');
+    if (row) row.closest('fieldset').insertBefore(this.error, row);
+    this.reveal(row || this.error, this.error);
   }
 
   focusRequest(form) {
@@ -312,13 +323,13 @@ export class FormPanel {
   }
 
   reveal(last, first = last) {
-    const bounds = last.getBoundingClientRect();
+    const bounds = first.getBoundingClientRect();
     const panel = this.panel.getBoundingClientRect();
-    const top = first === last ? bounds.top : first.getBoundingClientRect().top;
-    if (top < panel.top || bounds.bottom - top > panel.height)
-      this.panel.scrollTop += top - panel.top;
-    else if (bounds.bottom > panel.bottom)
-      this.panel.scrollTop += bounds.bottom - panel.bottom;
+    const bottom = first === last ? bounds.bottom : Math.max(bounds.bottom, last.getBoundingClientRect().bottom);
+    if (bounds.top < panel.top || bottom - bounds.top > panel.height)
+      this.panel.scrollTop += bounds.top - panel.top;
+    else if (bottom > panel.bottom)
+      this.panel.scrollTop += bottom - panel.bottom;
   }
 
   renderAnswerChoices(field, element, error) {

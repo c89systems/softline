@@ -347,8 +347,10 @@ placeholder. Use ↑/↓ to move. Selecting the last row focuses it immediately.
 Opening or returning to a choice question scrolls its selected answer into
 view within the panel. A validation error appears immediately above the
 selected answer and stays with it when the question reopens.
-If the host rejects the whole request, the panel scrolls to the message
-without moving the surrounding conversation.
+If the host rejects the whole request, the panel reveals the message
+without moving the surrounding conversation. On a choice question the
+message appears beside the selected answer, including when the operator
+reopens the question after a rejection.
 Cycling to another request preserves the write-in
 text and caret even when a preset is selected.
 Enter sends the selected label or typed answer as the field text.

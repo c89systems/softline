@@ -171,6 +171,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     const get = document.getElementById;
     get('requests').append(get('request-list'), get('request-form'));
     const requestFooter = document.createElement('div');
+    requestFooter.className = 'request-footer';
     requestFooter.append(get('request-back'), get('request-actions'));
     get('request-form').append(get('request-message'), get('request-fields'), get('request-error'), requestFooter);
     get('requests').hidden = get('request-form').hidden = true;
@@ -696,7 +697,8 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       const notice = ui.get('request-error'), feed = ui.get('feed');
       const before = feed.scrollTop;
       notice.getBoundingClientRect = () => {
-        const top = 1300 - panel.scrollTop;
+        const top = (notice.closest('fieldset')
+          ? 140 + (notice.parent.children.indexOf(notice) - 1) * 40 : 1300) - panel.scrollTop;
         const height = initial === 'custom' ? 360 : 40;
         return { top, bottom: top + height, height };
       };
@@ -706,6 +708,16 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         bounds.top + Math.min(bounds.height, panel.clientHeight) <= panel.rect.bottom,
         'request rejection is outside the visible panel');
       assert(feed.scrollTop === before, 'request rejection scrolled the conversation');
+      panel.fire('keydown', { key: 'Escape', target: ui.document.activeElement });
+      ui.event({ type: 'form_error', id, text: 'Rejection while away' });
+      open();
+      const restored = notice.getBoundingClientRect();
+      assert(notice.textContent === 'Rejection while away' && restored.top >= panel.rect.top &&
+        restored.top + Math.min(restored.height, panel.clientHeight) <= panel.rect.bottom,
+        'restored request rejection is outside the visible panel');
+      const row = ui.document.activeElement.closest('.answer-choice').getBoundingClientRect();
+      if (restored.height + 40 < panel.clientHeight)
+        assert(row.top >= panel.rect.top && row.top + 24 <= panel.rect.bottom, 'restored rejection hid the answer');
     });
   }
   await check('requests queue without stealing focus and Enter sends an answer', ui => {
