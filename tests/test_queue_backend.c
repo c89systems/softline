@@ -1304,6 +1304,9 @@ enum {
   REVIEW_LATE,
   REVIEW_LATE_CLEAR,
   INLINE_ESCAPE,
+  FOCUSED_ESCAPE,
+  MODAL_EDIT,
+  MODAL_EDIT_CHANGED,
   REVIEW_LIVE_NEXT,
   REVIEW_LIVE_LATE,
   CYCLE_NEXT,
@@ -1347,6 +1350,30 @@ static int review_response(void *context, const sl_form_result_t *result) {
   return SL_OK;
 }
 
+static int grant_review_edit(sl_t *sl, struct bridge *bridge, size_t total) {
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_result_t result = {0};
+  entry.id = "held";
+  entry.revision = "v2";
+  entry.text = "Original";
+  entry.held = entry.edit_held = 1;
+  entry.edit_token = "lease";
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q1";
+  change.revision = "q2";
+  change.entries = &entry;
+  change.count = 1;
+  change.total_count = total;
+  change.request_id = result.request_id = bridge->request.request_id;
+  result.item_id = entry.id;
+  result.item_revision = entry.revision;
+  result.edit_token = entry.edit_token;
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  return SL_OK;
+}
+
 /* Exercise typeahead on both sides of a watch waking the terminal read.
  * Alt-A cycles through the form to reach the modal queue with an empty draft.
  */
@@ -1364,27 +1391,7 @@ static int transition_watch(sl_t *sl, const sl_watch_event_t *event,
     return sl_suspend(sl);
   }
   CHECK(bridge->calls == 1 && bridge->request.operation == SL_QUEUE_BEGIN_EDIT);
-  {
-    sl_queue_entry_t entry = {0};
-    sl_queue_change_t change = {0};
-    sl_queue_result_t result = {0};
-    entry.id = "held";
-    entry.revision = "v2";
-    entry.text = "Original";
-    entry.held = entry.edit_held = 1;
-    entry.edit_token = "lease";
-    change.kind = SL_QUEUE_UPSERT;
-    change.previous_revision = "q1";
-    change.revision = "q2";
-    change.entries = &entry;
-    change.count = change.total_count = 1;
-    change.request_id = result.request_id = bridge->request.request_id;
-    result.item_id = entry.id;
-    result.item_revision = entry.revision;
-    result.edit_token = entry.edit_token;
-    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
-    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-  }
+  CHECK(grant_review_edit(sl, bridge, 1) == SL_OK);
   CHECK(write(bridge->master, "x", 1) == 1);
   return SL_OK;
 }
@@ -1866,6 +1873,83 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
   return 0;
 }
 
+/* Start with focus already visible, then block the shortcut behind a
+ * mutation of a different item. Release it only after the whole burst. */
+static int focused_shortcut_step(sl_t *sl, struct deferred_review *review) {
+  static const sl_form_request_t form = {
+      "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
+  struct bridge *bridge = &review->bridge;
+  int edit = review->modal != FOCUSED_ESCAPE;
+  int paste = strstr(review->keys, "\033[200~") != NULL;
+  sl_queue_request_t request = {0};
+  sl_queue_result_t result = {0};
+  switch (bridge->stage++) {
+  case 0:
+    if (edit)
+      CHECK(sl_form_open(sl, &form, review_response, NULL, review,
+                         &review->form) == SL_OK);
+    CHECK(write(bridge->master, "\033a\033a", edit ? 4 : 2) == (edit ? 4 : 2));
+    break;
+  case 1:
+    request.operation = SL_QUEUE_SET_INTENT;
+    request.item_id = "other";
+    CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+    CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
+          (ssize_t)strlen(review->keys));
+    break;
+  case 2:
+    /* Each deferred key can invoke this callback, including both paste
+     * delimiters. Wait for an idle poll after the three-key burst. */
+    if (review->focus_deferred++ < (paste ? 5 : 3)) {
+      --bridge->stage;
+      break;
+    }
+    CHECK(bridge->calls == 1 && !*sl_buffer(sl));
+    if (review->modal == MODAL_EDIT_CHANGED)
+      CHECK(change_review_target(sl, review) == SL_OK);
+    result.request_id = bridge->request.request_id;
+    result.item_id = "other";
+    result.item_revision = "other1";
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    break;
+  case 3:
+    if (review->modal == MODAL_EDIT) {
+      CHECK(bridge->calls == 2 &&
+            bridge->request.operation == SL_QUEUE_BEGIN_EDIT);
+      CHECK(!strcmp(bridge->id, "held") && !strcmp(bridge->revision, "v1"));
+      CHECK(grant_review_edit(sl, bridge, 2) == SL_OK);
+    } else {
+      CHECK(bridge->calls == 1 && !*sl_buffer(sl));
+      if (!edit)
+        CHECK(write(bridge->master, "\033y", 2) == 2);
+    }
+    break;
+  case 4:
+    CHECK(!review->responses);
+    if (review->modal == MODAL_EDIT) {
+      sl_prompt_queue_entry_info_t draft;
+      CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
+      CHECK(bridge->calls == 2 && draft.id && draft.held);
+      CHECK(!strcmp(sl_buffer(sl), "OriginalZx"));
+    } else
+      CHECK(bridge->calls == 1 && !*sl_buffer(sl));
+    if (!edit) {
+      /* Only a fresh focus and decision can approve the original item. */
+      CHECK(write(bridge->master, "\033a\033y", 4) == 4);
+      break;
+    }
+    bridge->stage = 6;
+    return sl_suspend(sl);
+  case 5:
+    CHECK(bridge->calls == 2 && bridge->request.operation == SL_QUEUE_APPROVE);
+    CHECK(!strcmp(bridge->id, "held") && !strcmp(bridge->revision, "v1"));
+    return sl_suspend(sl);
+  default:
+    CHECK(0);
+  }
+  return SL_OK;
+}
+
 static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   struct bridge *bridge = &review->bridge;
   int late = review->modal == REVIEW_LATE;
@@ -1873,6 +1957,8 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
   int offered = review->modal == OFFER_EDIT_REMOVED ||
                 review->modal == OFFER_EDIT_CHANGED ||
                 review->modal == OFFER_EDIT_SAME;
+  if (review->modal >= FOCUSED_ESCAPE && review->modal <= MODAL_EDIT_CHANGED)
+    return focused_shortcut_step(sl, review);
   if (review->modal == INLINE_ESCAPE) {
     int typing = review->keys[2] == 'z';
     sl_queue_result_t result = {0};
@@ -2310,6 +2396,11 @@ static int review_revision(void) {
   failures += deferred_review_keys("\033a\033y", INLINE_LATE);
   failures += deferred_review_keys("\033a\033", INLINE_ESCAPE);
   failures += deferred_review_keys("\033az\033", INLINE_ESCAPE);
+  failures += deferred_review_keys("\033a\033y\033", FOCUSED_ESCAPE);
+  failures += deferred_review_keys("\033a\033n\033", FOCUSED_ESCAPE);
+  failures += deferred_review_keys("\033eZx", MODAL_EDIT);
+  failures += deferred_review_keys("\033e\033[200~Zx\033[201~", MODAL_EDIT);
+  failures += deferred_review_keys("\033eZx", MODAL_EDIT_CHANGED);
   CHECK(!failures);
   CHECK(!deferred_review_keys("\033a\033a\r", 0));
   CHECK(!deferred_review_keys("\033a\033ax", 0));

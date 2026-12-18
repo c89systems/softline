@@ -663,7 +663,7 @@ static int sl_queue_reviewing(const sl_impl_t *impl) {
 
 static sl_prompt_id_t sl_review_input_owner(const sl_impl_t *impl,
                                             int in_transcript) {
-  if (in_transcript || impl->acquiring_approval_edit)
+  if (in_transcript || impl->approval_edit)
     return 0;
   return sl_modal_review_id(&impl->prompt_queue);
 }
@@ -8759,7 +8759,11 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
       return SL_OK;
   } else if (impl->form && *key != SL_KEY_CTRL_C && *key != SL_KEY_CTRL_T)
     result = sl_form_key(self, *key, bytes, length);
-  else if (*key != SL_KEY_ESCAPE || !sl_backend_dismiss_review(impl))
+  else if (*key == SL_KEY_ESCAPE && sl_backend_dismiss_review(impl)) {
+    /* The queued Alt-A may have been leaving inline focus. Removing it
+     * must not make a later deferred answer valid again. */
+    impl->prompt_queue.approval_focused = 0;
+  } else
     return SL_OK;
   *key = SL_KEY_NONE;
   errno = 0;
@@ -8792,7 +8796,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     impl->bracketed_paste = 0;
     if (!impl->form_paste)
       impl->paste_end_prefix = 0;
-    impl->acquiring_approval_edit = 0;
+    impl->approval_edit = SL_APPROVAL_EDIT_NONE;
   }
   if (source)
     *source = SL_PROMPT_SOURCE_NONE;
@@ -8902,8 +8906,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       impl->prompt_queue.approval_id = 0;
     /* Alt-E transfers input to the edit. A refused or lost hold must
      * never turn a following discard into rejection of the old approval. */
-    if (impl->acquiring_approval_edit && !sl_backend_wait_edit(impl)) {
-      impl->acquiring_approval_edit = 0;
+    if (impl->approval_edit == SL_APPROVAL_EDIT_ACQUIRING &&
+        !sl_backend_wait_edit(impl)) {
+      impl->approval_edit = SL_APPROVAL_EDIT_NONE;
       if (impl->prompt_queue.approval_focused && impl->prompt_queue.approval_id)
         redraw_backend = 1;
       impl->prompt_queue.approval_focused = 0;
@@ -8921,6 +8926,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
+    /* Replay the original shortcuts in order, including Alt-E's revision
+     * check, before the edit can advance to an actual hold request. */
+    if (impl->approval_edit == SL_APPROVAL_EDIT_QUEUED && !waiting_edit)
+      impl->approval_edit = SL_APPROVAL_EDIT_NONE;
     in_transcript = sl_transcript_visible(self);
     /* While acquiring a hold the old row is still painted, but typeahead
      * belongs to the edit, not to the formerly focused approval. */
@@ -8940,7 +8949,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       sl_prompt_id_t offered = 0;
       sl_prompt_id_t cycle_target;
       unsigned long before = impl->prompt_queue.approval_epoch;
-      if (!in_transcript && !was_in_form && !impl->acquiring_approval_edit) {
+      if (!in_transcript && !was_in_form && !impl->approval_edit) {
         if (impl->prompt_queue.approval_focused)
           review.id = impl->prompt_queue.approval_id;
         if (!impl->len && !impl->history_search_active &&
@@ -8956,7 +8965,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       /* A watch can start a mutation during the read. Capture the target
        * of a possible Alt-A before dispatching watches, even when idle. */
-      if (!in_transcript && !review_owner && !impl->acquiring_approval_edit) {
+      if (!in_transcript && !review_owner && !impl->approval_edit) {
         if (was_in_form || impl->len)
           modal_target = sl_next_review_approval(impl);
         else if (!impl->forms)
@@ -8970,8 +8979,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         review.id = offered;
       /* Neither an inline offer nor a form cycle may redirect typeahead
        * to a new approval, even if it has the same item ID. */
-      if (key == SL_KEY_ALT_A && !in_transcript &&
-          !impl->acquiring_approval_edit) {
+      if (key == SL_KEY_ALT_A && !in_transcript && !impl->approval_edit) {
         if (cycle_target) {
           if (sl_review_target_changed(impl, cycle_target, before))
             impl->draining_dialog = 1;
@@ -8990,8 +8998,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     if (!replayed)
       sl_check_review_owner(impl, review_owner, review.epoch);
     if (!replayed && impl->prompt_queue.draining_inline && !in_transcript &&
-        !was_in_form && !impl->acquiring_approval_edit &&
-        !impl->bracketed_paste) {
+        !was_in_form && !impl->approval_edit && !impl->bracketed_paste) {
       /* Keep ordinary typing with chat. Only shortcuts that would transfer
        * the following input to a different editor need a full drain. */
       if (key == SL_KEY_ALT_A || key == SL_KEY_ALT_E)
@@ -9065,7 +9072,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       replaying_review_paste = replayed && review_owner;
     else if (key == SL_KEY_PASTE_END)
       replaying_review_paste = 0;
-    if ((!impl->acquiring_approval_edit || impl->form) &&
+    if ((!impl->approval_edit || impl->form) &&
         sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
                             review) != SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
@@ -9121,6 +9128,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         key != SL_KEY_ESCAPE &&
         (impl->bracketed_paste || sl_backend_reading_paste(impl) ||
          !sl_find_key_binding(impl, (sl_key_t)key) || key == SL_KEY_ENTER ||
+         (review_owner && key == SL_KEY_ALT_E) ||
          (key != SL_KEY_CTRL_T && sl_backend_review_pending(impl)) ||
          (key == SL_KEY_TAB && impl->completion.provider_count) ||
          key == (int)impl->prompt_queue.keys.enqueue_draft ||
@@ -9132,6 +9140,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         failed = done = 1;
         break;
       }
+      /* While Alt-E waits behind another mutation, the visible dialog
+       * no longer owns live input. Keep typeahead with the queued edit. */
+      if (review_owner && key == SL_KEY_ALT_E)
+        impl->approval_edit = SL_APPROVAL_EDIT_QUEUED;
       key = SL_KEY_NONE;
       deferred_input = 1;
       ++deferred_since_render;
@@ -9315,7 +9327,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           /* A remote edit takes over the row only once its hold opens.
            * Keep the offered approval stable during the round trip. */
           if (key == SL_KEY_ALT_E && impl->backend)
-            impl->acquiring_approval_edit = queue->approval_focused;
+            impl->approval_edit = queue->approval_focused
+                                      ? SL_APPROVAL_EDIT_ACQUIRING
+                                      : SL_APPROVAL_EDIT_NONE;
           else {
             queue->approval_id = 0;
             queue->approval_focused = 0;

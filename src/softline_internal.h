@@ -266,7 +266,11 @@ typedef struct sl_impl {
   int readline_suspended;
   /* Input ownership survives a suspended read, including a partial paste. */
   int draining_dialog;
-  int acquiring_approval_edit;
+  enum {
+    SL_APPROVAL_EDIT_NONE,
+    SL_APPROVAL_EDIT_QUEUED,
+    SL_APPROVAL_EDIT_ACQUIRING
+  } approval_edit;
   sl_prompt_id_t suspended_review_id;
   unsigned long suspended_review_epoch;
   sl_history_search_t suspended_search;

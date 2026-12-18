@@ -184,9 +184,10 @@ editable and submittable; the recovered hold opens only once the editor is empty
 Immediate Enter → Alt-E and Alt-Enter promotion preserve that intent while
 admission is pending. Input typed while the edit hold is being acquired stays
 in a bounded frontend key queue, including whole UTF-8 characters and bracketed
-paste. From the approval dialog, Alt-E transfers input to the edit immediately
-even while the dialog remains on screen. Typing `x` during that wait inserts
-it into the edit. If there is a chat draft, Alt-E leaves review focused.
+paste. From the approval dialog, Alt-E transfers input to the edit immediately,
+even when another operation delays the edit request and the dialog remains
+on screen. Typing `x` during that wait inserts it into the edit. If there is
+a chat draft, Alt-E leaves review focused.
 Subsequent edit/approval keys wait for the preceding item operation's
 outcome. Alt-E targets the revision shown when the operator pressed the key,
 including an inline offer before Alt-A. If that target changes, Softline
@@ -206,8 +207,9 @@ While a modal review is waiting to open, dialog keys also wait, even if the
 host binds them in chat. Ctrl-C, Ctrl-L and a bound Ctrl-T remain available.
 Escape dismisses a pending Alt-A immediately. Over a draft, Softline discards
 the opener and any dialog input queued behind it. At an empty prompt, Escape
-cancels pending inline focus and preserves chat typing. Earlier queued keys
-retain their order, and subsequent typing edits the draft.
+clears both pending and active inline focus and preserves chat typing.
+Deferred answers lose their target. Approving or rejecting the item requires
+fresh focus and a new decision. Other queued keys retain their order.
 If the original item changes revision or loses its place at the head of
 the approval queue while Softline reads or replays Alt-A, Softline discards
 the opener and its buffered input. This applies at an empty prompt too,
