@@ -1305,6 +1305,8 @@ enum {
   REVIEW_LATE_CLEAR,
   INLINE_ESCAPE,
   FOCUSED_ESCAPE,
+  INLINE_BOUND_EDIT,
+  INLINE_BOUND_EDIT_ONLY,
   MODAL_EDIT,
   MODAL_EDIT_CHANGED,
   REVIEW_LIVE_NEXT,
@@ -1873,18 +1875,28 @@ static int modal_review_step(sl_t *sl, struct deferred_review *review) {
   return 0;
 }
 
-/* Start with focus already visible, then block the shortcut behind a
- * mutation of a different item. Release it only after the whole burst. */
+/* Block the shortcut behind a mutation until the whole burst arrives. */
 static int focused_shortcut_step(sl_t *sl, struct deferred_review *review) {
   static const sl_form_request_t form = {
       "confirm", "Service", "Confirm operation?", NULL, 0, NULL, 0};
   struct bridge *bridge = &review->bridge;
   int edit = review->modal != FOCUSED_ESCAPE;
+  int bound = review->modal == INLINE_BOUND_EDIT ||
+              review->modal == INLINE_BOUND_EDIT_ONLY;
   int paste = strstr(review->keys, "\033[200~") != NULL;
   sl_queue_request_t request = {0};
   sl_queue_result_t result = {0};
   switch (bridge->stage++) {
   case 0:
+    if (bound) {
+      if (review->modal == INLINE_BOUND_EDIT_ONLY) {
+        /* Alt-E on an approval is independent of the edit-newest key. */
+        sl_prompt_queue_keys_t keys = {0};
+        CHECK(sl_set_prompt_queue_keys(sl, &keys) == SL_OK);
+      }
+      CHECK(sl_bind_key(sl, SL_KEY_ALT_E, review_draft_key, review) == SL_OK);
+      break; /* Inline offers can be edited without Alt-A. */
+    }
     if (edit)
       CHECK(sl_form_open(sl, &form, review_response, NULL, review,
                          &review->form) == SL_OK);
@@ -1892,7 +1904,7 @@ static int focused_shortcut_step(sl_t *sl, struct deferred_review *review) {
     break;
   case 1:
     request.operation = SL_QUEUE_SET_INTENT;
-    request.item_id = "other";
+    request.item_id = bound ? "held" : "other";
     CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
     CHECK(write(bridge->master, review->keys, strlen(review->keys)) ==
           (ssize_t)strlen(review->keys));
@@ -1908,12 +1920,12 @@ static int focused_shortcut_step(sl_t *sl, struct deferred_review *review) {
     if (review->modal == MODAL_EDIT_CHANGED)
       CHECK(change_review_target(sl, review) == SL_OK);
     result.request_id = bridge->request.request_id;
-    result.item_id = "other";
-    result.item_revision = "other1";
+    result.item_id = bound ? "held" : "other";
+    result.item_revision = bound ? "v1" : "other1";
     CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
     break;
   case 3:
-    if (review->modal == MODAL_EDIT) {
+    if (bound || review->modal == MODAL_EDIT) {
       CHECK(bridge->calls == 2 &&
             bridge->request.operation == SL_QUEUE_BEGIN_EDIT);
       CHECK(!strcmp(bridge->id, "held") && !strcmp(bridge->revision, "v1"));
@@ -1925,8 +1937,8 @@ static int focused_shortcut_step(sl_t *sl, struct deferred_review *review) {
     }
     break;
   case 4:
-    CHECK(!review->responses);
-    if (review->modal == MODAL_EDIT) {
+    CHECK(!review->responses && !review->draft_bindings);
+    if (bound || review->modal == MODAL_EDIT) {
       sl_prompt_queue_entry_info_t draft;
       CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
       CHECK(bridge->calls == 2 && draft.id && draft.held);
@@ -2398,6 +2410,8 @@ static int review_revision(void) {
   failures += deferred_review_keys("\033az\033", INLINE_ESCAPE);
   failures += deferred_review_keys("\033a\033y\033", FOCUSED_ESCAPE);
   failures += deferred_review_keys("\033a\033n\033", FOCUSED_ESCAPE);
+  failures += deferred_review_keys("\033eZx", INLINE_BOUND_EDIT);
+  failures += deferred_review_keys("\033eZx", INLINE_BOUND_EDIT_ONLY);
   failures += deferred_review_keys("\033eZx", MODAL_EDIT);
   failures += deferred_review_keys("\033e\033[200~Zx\033[201~", MODAL_EDIT);
   failures += deferred_review_keys("\033eZx", MODAL_EDIT_CHANGED);

@@ -1164,7 +1164,7 @@ int sl_backend_wait_edit(const sl_impl_t *impl) {
 int sl_backend_reading_paste(const sl_impl_t *impl) {
   return impl->backend && impl->backend->reading_paste;
 }
-static int pending_item(const sl_impl_t *impl) {
+int sl_backend_item_pending(const sl_impl_t *impl) {
   size_t i;
   if (!impl->backend)
     return 0;
@@ -1184,17 +1184,7 @@ int sl_backend_review_pending(const sl_impl_t *impl) {
 }
 int sl_backend_wait_keys(const sl_impl_t *impl) {
   return sl_backend_wait_edit(impl) ||
-         (sl_backend_has_keys(impl) && pending_item(impl));
-}
-int sl_backend_wait_key(const sl_impl_t *impl, int key) {
-  if (!pending_item(impl))
-    return 0;
-  return key == SL_KEY_ALT_A || key == SL_KEY_ALT_Y ||
-         key == SL_KEY_ALT_BASE + 'Y' || key == SL_KEY_ALT_BASE + 'n' ||
-         key == SL_KEY_ALT_BASE + 'N' ||
-         key == (int)impl->prompt_queue.keys.edit_newest ||
-         (key == (int)impl->prompt_queue.keys.submit_or_promote_newest &&
-          sl_prompt_is_empty(impl));
+         (sl_backend_has_keys(impl) && sl_backend_item_pending(impl));
 }
 static int review_opener(int key, const sl_review_target_t *review) {
   return key == SL_KEY_ALT_A && (review->id || review->inline_id);

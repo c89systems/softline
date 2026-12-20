@@ -1270,8 +1270,8 @@ static tcflag_t sl_native_output_flags(tcflag_t flags) {
 }
 
 static int sl_paste_in_progress(const sl_impl_t *impl) {
-  return impl->form_paste || impl->bracketed_paste ||
-         sl_backend_reading_paste(impl);
+  return impl->paste_begin_prefix || impl->form_paste ||
+         impl->bracketed_paste || sl_backend_reading_paste(impl);
 }
 
 /* A host callback can finish a draft without leaving readline. Keep the
@@ -1318,7 +1318,7 @@ static int sl_enable_raw(sl_t *self) {
     return -1;
   }
   impl->raw_active = 1;
-  /* A paste can outlive a read. Never flush its closing delimiter while
+  /* A paste can outlive a read. Never flush a partial delimiter while
    * a decoder is waiting for it. */
   preserve_input = impl->terminal_active || impl->terminal_recovery_pending ||
                    sl_paste_in_progress(impl);
@@ -7544,16 +7544,44 @@ static ssize_t sl_read_key_start(sl_t *self, char *ch, int *idle_read) {
   return n;
 }
 
+/* Replay only a suspended paste opener through the ordinary key decoder.
+ * Its length identifies every consumed byte. A different suffix (for
+ * example F9 after ESC[20) still follows the normal escape rules. */
+static ssize_t sl_read_key_part(sl_t *self, char *ch, size_t *prefix) {
+  static const char opener[] = "\033[200";
+  sl_impl_t *impl = sl_impl(self);
+  ssize_t n;
+  if (*prefix < impl->paste_begin_prefix) {
+    *ch = opener[(*prefix)++];
+    return 1;
+  }
+  /* Resume an interrupted CSI on the next input byte. A lone Escape
+   * still uses the normal bounded wait so it can dismiss a dialog. */
+  n = impl->paste_begin_prefix > 1 ? sl_read_input_byte(self, ch, -1)
+                                   : sl_read_escape_byte(self, ch);
+  if (n == 1)
+    *prefix = *prefix && *prefix < sizeof(opener) - 1 && *ch == opener[*prefix]
+                  ? *prefix + 1
+                  : 0;
+  if (impl->request_suspend || impl->paste_begin_prefix > 1)
+    impl->paste_begin_prefix = *prefix;
+  else
+    impl->paste_begin_prefix = 0;
+  return n;
+}
+
 static int sl_read_key(sl_t *self, int *idle_read) {
+  sl_impl_t *impl = sl_impl(self);
+  size_t prefix = 1;
   char ch;
-  ssize_t n = sl_read_key_start(self, &ch, idle_read);
-  if (n <= 0)
-    return SL_KEY_NONE;
-  if (ch != '\033')
-    return (int)(unsigned char)ch;
-  n = sl_read_escape_byte(self, &ch);
-  if (n <= 0)
-    return SL_KEY_ESCAPE;
+  if (!impl->paste_begin_prefix) {
+    if (sl_read_key_start(self, &ch, idle_read) <= 0)
+      return SL_KEY_NONE;
+    if (ch != '\033')
+      return (int)(unsigned char)ch;
+  }
+  if (sl_read_key_part(self, &ch, &prefix) <= 0)
+    return impl->paste_begin_prefix ? SL_KEY_NONE : SL_KEY_ESCAPE;
   if (ch == 'b')
     return SL_KEY_ALT_B;
   if (ch == 'f')
@@ -7569,9 +7597,8 @@ static int sl_read_key(sl_t *self, int *idle_read) {
       return SL_KEY_ALT_BASE + (unsigned char)ch;
     return SL_KEY_UNKNOWN;
   }
-  n = sl_read_escape_byte(self, &ch);
-  if (n <= 0)
-    return SL_KEY_UNKNOWN;
+  if (sl_read_key_part(self, &ch, &prefix) <= 0)
+    return impl->paste_begin_prefix ? SL_KEY_NONE : SL_KEY_UNKNOWN;
   switch (ch) {
   case 'Z':
     return SL_KEY_BACKTAB;
@@ -7603,7 +7630,7 @@ static int sl_read_key(sl_t *self, int *idle_read) {
     code = ch - '0';
     modifier = 0;
     overflow = 0;
-    while (sl_read_escape_byte(self, &ch) == 1) {
+    while (sl_read_key_part(self, &ch, &prefix) == 1) {
       if (ch == '~')
         break;
       if (ch == ';') {
@@ -7620,6 +7647,8 @@ static int sl_read_key(sl_t *self, int *idle_read) {
       if (!overflow && sl_decimal_append_int(&code, ch) != 0)
         overflow = 1;
     }
+    if (impl->paste_begin_prefix)
+      return SL_KEY_NONE;
     if (overflow)
       return SL_KEY_UNKNOWN;
     if (ch == 'u') {
@@ -8668,6 +8697,18 @@ static int sl_approval_answer_key(int key) {
          key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N';
 }
 
+/* The editor owns shortcut precedence. The backend only reports whether
+ * the preceding item operation has finished. */
+static int sl_wait_for_queue_key(const sl_impl_t *impl, int key,
+                                 int approval_edit) {
+  const sl_prompt_queue_keys_t *keys = &impl->prompt_queue.keys;
+  return sl_backend_item_pending(impl) &&
+         (approval_edit || key == SL_KEY_ALT_A || sl_approval_answer_key(key) ||
+          key == (int)keys->edit_newest ||
+          (key == (int)keys->submit_or_promote_newest &&
+           sl_prompt_is_empty(impl)));
+}
+
 static int sl_same_approval(const sl_impl_t *impl, sl_review_target_t review) {
   const sl_prompt_queue_t *queue = &impl->prompt_queue;
   return review.id && review.id == queue->approval_id &&
@@ -8734,7 +8775,7 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
         /* A watch can acknowledge the operation during this read. A live
          * decision still belongs behind any keys awaiting replay. */
         if ((!replayed && sl_backend_has_keys(impl)) ||
-            sl_backend_wait_key(impl, answer))
+            sl_backend_item_pending(impl))
           result = sl_backend_push_key(self, answer, NULL, 0, 0, review);
         else {
           impl->prompt_queue.approval_id = 0;
@@ -8794,6 +8835,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
     impl->bracketed_paste = 0;
+    impl->paste_begin_prefix = 0;
     if (!impl->form_paste)
       impl->paste_end_prefix = 0;
     impl->approval_edit = SL_APPROVAL_EDIT_NONE;
@@ -8890,7 +8932,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int binding_done = 0;
     int completion_committed = 0;
     int idle_read = 0;
-    int review_key;
+    int review_key, approval_edit;
     sl_review_target_t review = {0};
     sl_prompt_id_t modal_target = 0;
     sl_prompt_id_t review_owner;
@@ -9121,14 +9163,16 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         key = SL_KEY_UNKNOWN;
       }
     }
+    /* Both inline and modal approval edits take precedence over bindings. */
+    approval_edit = key == SL_KEY_ALT_E && review.id && !review.recovery;
     /* A pending modal owns dialog keys even when chat binds them. Preserve
      * global controls and defer Tab until the draft is available. */
-    if ((waiting_edit || sl_backend_wait_key(impl, key)) &&
+    if ((waiting_edit || sl_wait_for_queue_key(impl, key, approval_edit)) &&
         key != SL_KEY_NONE && key != SL_KEY_CTRL_C && key != SL_KEY_CTRL_L &&
         key != SL_KEY_ESCAPE &&
         (impl->bracketed_paste || sl_backend_reading_paste(impl) ||
          !sl_find_key_binding(impl, (sl_key_t)key) || key == SL_KEY_ENTER ||
-         (review_owner && key == SL_KEY_ALT_E) ||
+         approval_edit ||
          (key != SL_KEY_CTRL_T && sl_backend_review_pending(impl)) ||
          (key == SL_KEY_TAB && impl->completion.provider_count) ||
          key == (int)impl->prompt_queue.keys.enqueue_draft ||
@@ -9142,7 +9186,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       /* While Alt-E waits behind another mutation, the visible dialog
        * no longer owns live input. Keep typeahead with the queued edit. */
-      if (review_owner && key == SL_KEY_ALT_E)
+      if (approval_edit)
         impl->approval_edit = SL_APPROVAL_EDIT_QUEUED;
       key = SL_KEY_NONE;
       deferred_input = 1;
@@ -9431,7 +9475,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
        * the callback twice. Submission keys retain their draft context above.
        */
       if (!replayed && key != SL_KEY_CTRL_C && key != SL_KEY_ESCAPE &&
-          (sl_backend_wait_keys(impl) || sl_backend_wait_key(impl, key))) {
+          (sl_backend_wait_keys(impl) ||
+           sl_wait_for_queue_key(impl, key, approval_edit))) {
         if (!paste_len && key >= 128 && key < 256)
           (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
         if (sl_backend_push_key(self, key, paste_bytes, paste_len, 1, review) !=

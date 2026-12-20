@@ -103,13 +103,14 @@ The built-in editing keys are:
   ring persists across these boundaries. Undo contains draft edits only.
 - Bracketed paste mode is enabled while editing; pasted carriage returns become
   buffer content instead of submitting the prompt. When readline resumes during
-  a paste, Softline keeps unread bytes and the closing delimiter even if it
-  must reacquire raw mode. A partial closing delimiter survives both
-  suspension and input timeouts, including while discarding a withdrawn
-  form's paste. If the host cancels or submits the chat draft mid-paste,
-  Softline discards the suffix through the closing delimiter before accepting
-  fresh input or applying pending form focus. This includes queue admission
-  that keeps the current read open. The same applies
+  a paste, Softline keeps unread bytes even if it must reacquire raw mode.
+  If suspension interrupts the opening delimiter, the decoder resumes the
+  escape sequence before a pending form can take focus. A partial closing
+  delimiter survives suspension and input timeouts, including while
+  discarding a withdrawn form's paste. If the host cancels or submits the
+  chat draft mid-paste, Softline discards the suffix through the closing
+  delimiter before accepting fresh input or applying pending form focus.
+  This also applies when queuing a draft keeps the current read open or
   when the host cancels a read and withdraws a form mid-paste.
 - Input is limited by `line_max_len`.
 - The editable input viewport occupies at most half the terminal rows (at least

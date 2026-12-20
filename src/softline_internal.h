@@ -233,7 +233,7 @@ typedef struct sl_impl {
   int history_index;
   char *history_edit;
   int bracketed_paste;
-  size_t paste_end_prefix;
+  size_t paste_begin_prefix, paste_end_prefix;
   int cursor_hidden;
   int rendered_rows;
   int rendered_dialog;
@@ -343,7 +343,7 @@ int sl_prompt_is_empty(const sl_impl_t *impl);
 int sl_backend_withdrawing(const sl_impl_t *impl, int index);
 int sl_backend_wait_edit(const sl_impl_t *impl);
 int sl_backend_wait_keys(const sl_impl_t *impl);
-int sl_backend_wait_key(const sl_impl_t *impl, int key);
+int sl_backend_item_pending(const sl_impl_t *impl);
 int sl_backend_reading_paste(const sl_impl_t *impl);
 int sl_backend_has_keys(const sl_impl_t *impl);
 int sl_backend_review_pending(const sl_impl_t *impl);

@@ -762,6 +762,8 @@ enum boundary_kind {
   SUSPEND_PASTE,
   SUSPEND_PASTE_REACQUIRE,
   CANCEL_PASTE_REACQUIRE,
+  SUSPEND_PASTE_OPENER,
+  SUSPEND_F9,
   SUSPEND_PASTE_DELIMITER,
   CANCEL_CHAT_PASTE,
   CANCEL_CHAT_DELIMITER,
@@ -775,8 +777,20 @@ enum boundary_kind {
 struct input_boundary {
   struct focus_host host;
   enum boundary_kind kind;
-  int signal, slave, phase, failed;
+  int signal, slave, phase, failed, resumed;
 };
+
+static int split_f9(sl_t *editor, sl_key_t key, void *context,
+                    sl_key_action_t *action) {
+  (void)context;
+  CHECK(key == SL_KEY_F9 && !strcmp(sl_buffer(editor), "start"));
+  *action = SL_KEY_ACTION_HANDLED;
+  return sl_set_buffer(editor, "F9");
+}
+
+static int split_escape(enum boundary_kind kind) {
+  return kind == SUSPEND_PASTE_OPENER || kind == SUSPEND_F9;
+}
 
 static int cancel_chat_paste(enum boundary_kind kind) {
   return kind == CANCEL_CHAT_PASTE || kind == CANCEL_CHAT_DELIMITER;
@@ -828,13 +842,14 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
 
 static int boundary_paste(enum boundary_kind kind) {
   return kind == SUSPEND_PASTE || kind == SUSPEND_PASTE_REACQUIRE ||
-         kind == SUSPEND_PASTE_DELIMITER || cancel_chat_paste(kind) ||
-         submit_chat_paste(kind);
+         split_escape(kind) || kind == SUSPEND_PASTE_DELIMITER ||
+         cancel_chat_paste(kind) || submit_chat_paste(kind);
 }
 
 static int boundary_step(sl_t *editor, struct input_boundary *input) {
   struct focus_host *host = &input->host;
   int paste = boundary_paste(input->kind);
+  int opening = split_escape(input->kind);
   int split = input->kind == SUSPEND_PASTE_DELIMITER ||
               input->kind == CANCEL_CHAT_DELIMITER;
   const char *keys;
@@ -842,6 +857,7 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
   case 0:
     keys = input->kind == APPEND_WHILE_CYCLING     ? "draft\033a\033a"
            : input->kind == CANCEL_PASTE_REACQUIRE ? "draft\033a\033[200~lost"
+           : opening                               ? "start"
            : paste                                 ? "\033[200~start"
                                                    : "draft\033a";
     break;
@@ -859,9 +875,9 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       return 0;
     }
     if (paste) {
-      if (split) {
+      if (opening || split) {
         /* Dispatch one watch event per prefix byte, then end the read while
-         * waiting for the fifth byte of the closing delimiter. */
+         * waiting for the fifth byte of the delimiter. */
         struct pollfd ready = {input->slave, POLLIN, 0};
         CHECK(write(host->master, "\033[20", 4) == 4);
         CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
@@ -907,7 +923,10 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
         input->kind == CANCEL_PASTE_REACQUIRE)
       return 0;
     /* Supply the suffix only after an idle poll in the new read. */
-    keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
+    if (opening)
+      keys = input->kind == SUSPEND_F9 ? "~" : "0~lx\rend\033[201~";
+    else
+      keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
     break;
   case 3:
     if (input->kind == CANCEL_PASTE_REACQUIRE) {
@@ -919,7 +938,9 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       break;
     }
     CHECK(paste && !host->responses);
-    if (cancel_chat_paste(input->kind) || submit_chat_paste(input->kind))
+    if (input->kind == SUSPEND_F9)
+      CHECK(!strcmp(sl_buffer(editor), "F9"));
+    else if (cancel_chat_paste(input->kind) || submit_chat_paste(input->kind))
       CHECK(!*sl_buffer(editor));
     else
       CHECK(!strcmp(sl_buffer(editor), split ? "start" : "startlx\nend"));
@@ -934,6 +955,9 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
 
 static void boundary_idle(sl_t *editor, void *context) {
   struct input_boundary *input = context;
+  /* The watch that suspends the read can itself trigger an idle callback. */
+  if (split_escape(input->kind) && input->phase == 2 && !input->resumed)
+    return;
   if (boundary_step(editor, input)) {
     input->failed = 1;
     (void)sl_cancel(editor);
@@ -952,6 +976,7 @@ static int form_input_boundary(enum boundary_kind kind) {
   const char *expected = cancel_chat_paste(kind) || submit_chat_paste(kind)
                              ? "!"
                          : kind == SUSPEND_PASTE_DELIMITER ? "start!"
+                         : kind == SUSPEND_F9              ? "F9!"
                          : paste                           ? "startlx\nend!"
                          : kind == WITHDRAW_IDLE || cycle  ? "draft!"
                                                            : "!";
@@ -967,6 +992,8 @@ static int form_input_boundary(enum boundary_kind kind) {
   config.prompt_queue = kind == QUEUE_CHAT_PASTE;
   editor = sl_create_with_config(&config);
   CHECK(editor && (reacquire || sl_output_stream_begin(editor) == SL_OK));
+  if (kind == SUSPEND_F9)
+    CHECK(sl_bind_key(editor, SL_KEY_F9, split_f9, NULL) == SL_OK);
   if (kind == QUEUE_CHAT_PASTE)
     CHECK(sl_set_prompt_queue_policy(editor, queue_paste_prefix, NULL) ==
           SL_OK);
@@ -1011,6 +1038,7 @@ static int form_input_boundary(enum boundary_kind kind) {
     CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
     input.phase = 3;
   }
+  input.resumed = 1;
   line = sl_readline(editor, "> ");
   CHECK(!input.failed && line && !strcmp(line, expected) &&
         input.host.responses == (paste || cycle));
@@ -1504,6 +1532,8 @@ int main(void) {
   failures += form_input_boundary(SUSPEND_PASTE);
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
   failures += form_input_boundary(CANCEL_PASTE_REACQUIRE);
+  failures += form_input_boundary(SUSPEND_PASTE_OPENER);
+  failures += form_input_boundary(SUSPEND_F9);
   failures += form_input_boundary(SUSPEND_PASTE_DELIMITER);
   failures += form_input_boundary(CANCEL_CHAT_PASTE);
   failures += form_input_boundary(CANCEL_CHAT_DELIMITER);
