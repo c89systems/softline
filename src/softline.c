@@ -1277,7 +1277,7 @@ static int sl_paste_in_progress(const sl_impl_t *impl) {
 /* A host callback can finish a draft without leaving readline. Keep the
  * decoder and any partial delimiter, but never feed the next draft. */
 static void sl_finish_chat_paste(sl_impl_t *impl) {
-  if (impl->bracketed_paste) {
+  if (impl->bracketed_paste || impl->paste_begin_prefix) {
     impl->bracketed_paste = 0;
     impl->form_paste = SL_FORM_PASTE_DISCARD;
   }
@@ -1851,7 +1851,7 @@ static int sl_cancel_prompt_simulation_method(sl_t *self) {
 static int sl_prompt_simulation_blocked(sl_t *self) {
   sl_impl_t *impl = sl_impl(self);
   return impl->history_search_active || impl->prompt_queue.editing.info.id ||
-         sl_image_pending(impl) || impl->bracketed_paste || impl->form ||
+         sl_image_pending(impl) || sl_paste_in_progress(impl) || impl->form ||
          sl_queue_reviewing(impl) || sl_transcript_visible(self);
 }
 
@@ -7328,7 +7328,7 @@ retry:
   if (poll_timeout_ms < 0 &&
       ((impl->request_queue_dispatch && !impl->len &&
         !impl->prompt_queue.editing.info.id && !impl->history_search_active &&
-        !impl->bracketed_paste &&
+        !sl_paste_in_progress(impl) &&
         sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) ||
        (!impl->prompt_queue.approval_id &&
         sl_prompt_approval_index(impl, 0) >= 0)))
@@ -7559,14 +7559,24 @@ static ssize_t sl_read_key_part(sl_t *self, char *ch, size_t *prefix) {
    * still uses the normal bounded wait so it can dismiss a dialog. */
   n = impl->paste_begin_prefix > 1 ? sl_read_input_byte(self, ch, -1)
                                    : sl_read_escape_byte(self, ch);
+  /* Inside CSI these bytes start a new key. In particular, the Escape
+   * may be the first byte of a fresh bracketed paste. */
+  if (n == 1 && *prefix != 1 && (*ch == '\033' || *ch == SL_KEY_CTRL_C)) {
+    impl->input_lookahead = (unsigned char)*ch + 1;
+    impl->paste_begin_prefix = 0;
+    return 0;
+  }
   if (n == 1)
     *prefix = *prefix && *prefix < sizeof(opener) - 1 && *ch == opener[*prefix]
                   ? *prefix + 1
                   : 0;
-  /* Once ESC [ has arrived, a timeout cannot settle the key or release
-   * its input to a newly focused form. */
+  /* Only a real timeout can resolve a lone Escape. A watch ending the
+   * read leaves even that first byte for the decoder to finish. */
   impl->paste_begin_prefix =
-      n != 1 && (*prefix > 1 || impl->request_suspend) ? *prefix : 0;
+      n != 1 && (*prefix > 1 || impl->request_suspend || impl->request_cancel ||
+                 impl->request_submit)
+          ? *prefix
+          : 0;
   return n;
 }
 
@@ -7634,7 +7644,7 @@ static int sl_read_key(sl_t *self, int *idle_read) {
       if (ch == '~')
         break;
       if (ch == ';') {
-        while (sl_read_escape_byte(self, &ch) == 1) {
+        while (sl_read_key_part(self, &ch, &prefix) == 1) {
           if (ch < '0' || ch > '9')
             break;
           if (!overflow && sl_decimal_append_int(&modifier, ch) != 0)
@@ -7704,6 +7714,14 @@ static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
   ssize_t n;
   size_t i;
   *len = 0;
+  /* The draft ended partway through a possible opener. Discard its paste
+   * through the terminator, but let a different key (e.g. F9) through. */
+  if (impl->paste_begin_prefix) {
+    int key = sl_read_key(self, idle_read);
+    if (!impl->paste_begin_prefix && key != SL_KEY_PASTE_BEGIN)
+      impl->form_paste = SL_FORM_PASTE_NONE;
+    return key;
+  }
   n = sl_read_key_start(self, &ch, idle_read);
   if (n <= 0)
     return SL_KEY_NONE;
@@ -8835,7 +8853,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
     impl->bracketed_paste = 0;
-    impl->paste_begin_prefix = 0;
     if (!impl->form_paste)
       impl->paste_end_prefix = 0;
     impl->approval_edit = SL_APPROVAL_EDIT_NONE;
@@ -9255,7 +9272,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     if (key == SL_KEY_NONE && queue_dispatch && impl->request_queue_dispatch &&
         !sl_image_pending(impl) && impl->len == 0 &&
         !impl->prompt_queue.editing.info.id && !impl->history_search_active &&
-        !impl->bracketed_paste && !impl->control_x_pending &&
+        !sl_paste_in_progress(impl) && !impl->control_x_pending &&
         sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) {
       queued = sl_prompt_queue_deliver_raw(
           &impl->prompt_queue,

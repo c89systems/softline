@@ -27,7 +27,7 @@
 static const char text[] = "e\314\201x";
 typedef struct {
   double start, first, full, deadline;
-  int steered, master, send_manual;
+  int steered, master, send_manual, paste_phase;
   sl_form_t *form;
   int focus_phase;
 } probe_t;
@@ -72,6 +72,30 @@ static void observe(sl_t *sl, void *userdata) {
     probe->send_manual = write(probe->master, "manual\r", 7) == 7 ? 0 : -1;
   if (probe->deadline && milliseconds() >= probe->deadline)
     (void)sl_cancel(sl);
+}
+
+static void delayed_paste(sl_t *sl, void *userdata) {
+  probe_t *probe = userdata;
+  if (milliseconds() >= probe->deadline) {
+    (void)sl_cancel(sl);
+    return;
+  }
+  if (!probe->paste_phase) {
+    probe->paste_phase = write(probe->master, "\033[20", 4) == 4 ? 1 : -1;
+  } else if (probe->paste_phase == 1 && milliseconds() >= probe->start + 350) {
+    /* A new simulation must also be refused while the opener is pending. */
+    if (sl_simulate_prompt(sl, "second", NULL) != SL_ERROR_NOT_READY ||
+        sl_prompt_queue_insert(sl, 0, "queued", 0, NULL) != SL_OK)
+      probe->paste_phase = -1;
+    else
+      probe->paste_phase = 2;
+  } else if (probe->paste_phase == 2) {
+    static const char suffix[] = "0~pasted\033[201~\r";
+    probe->paste_phase =
+        write(probe->master, suffix, sizeof(suffix) - 1) == sizeof(suffix) - 1
+            ? 3
+            : -1;
+  }
 }
 
 static int complete(sl_t *sl, char trigger, sl_completion_emit_t emit,
@@ -154,6 +178,20 @@ static int simulate(int master, int slave) {
   CHECK(!probe.send_manual && line && !strcmp(line, "manual"));
   sl_free_string(sl, line);
   CHECK(sl_cancel_prompt_simulation(sl) == SL_OK);
+  /* Hold the rest of the opener until after the simulated submission. */
+  options.start_delay_ms = 300;
+  probe.start = milliseconds();
+  probe.deadline = probe.start + 2000;
+  CHECK(sl_set_idle_callback(sl, delayed_paste, &probe) == SL_OK);
+  CHECK(sl_simulate_prompt(sl, "automatic", &options) == SL_OK);
+  line = sl_next_prompt(sl, "> ", &source);
+  CHECK(probe.paste_phase == 3 && source == SL_PROMPT_SOURCE_DIRECT && line &&
+        !strcmp(line, "pasted"));
+  sl_free_string(sl, line);
+  line = sl_next_prompt(sl, "> ", &source);
+  CHECK(source == SL_PROMPT_SOURCE_QUEUED && line && !strcmp(line, "queued"));
+  sl_free_string(sl, line);
+  CHECK(sl_set_idle_callback(sl, observe, &probe) == SL_OK);
   CHECK(sl_form_open(sl, &request, unexpected_answer, NULL, &probe,
                      &probe.form) == SL_OK);
   options.start_delay_ms = 0;

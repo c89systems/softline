@@ -105,12 +105,13 @@ The built-in editing keys are:
   buffer content instead of submitting the prompt. When readline resumes during
   a paste, Softline keeps unread bytes even if it must reacquire raw mode.
   A lone Escape keeps its normal timeout. Once `ESC [` arrives, a possible
-  paste opener survives input timeouts and suspension. The decoder resolves
-  the sequence before a pending form can take focus. A partial closing
-  delimiter survives suspension and input timeouts, including while
-  discarding a withdrawn form's paste. If the host cancels or submits the
-  chat draft mid-paste, Softline discards the suffix through the closing
-  delimiter before accepting fresh input or applying pending form focus.
+  paste opener survives input timeouts and suspension. A fresh Escape
+  starts a new sequence and Ctrl-C retains its interrupt behavior.
+  An unfinished opener stops prompt simulation and delays automatic queue
+  delivery and host-requested form focus.
+  If the host cancels or submits a draft during the opener or payload,
+  Softline discards the rest of that paste through its closing delimiter.
+  A partial closing delimiter survives suspension and input timeouts.
   This also applies when queuing a draft keeps the current read open or
   when the host cancels a read and withdraws a form mid-paste.
 - Input is limited by `line_max_len`.
