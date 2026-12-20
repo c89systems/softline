@@ -104,8 +104,9 @@ The built-in editing keys are:
 - Bracketed paste mode is enabled while editing; pasted carriage returns become
   buffer content instead of submitting the prompt. When readline resumes during
   a paste, Softline keeps unread bytes even if it must reacquire raw mode.
-  If suspension interrupts the opening delimiter, the decoder resumes the
-  escape sequence before a pending form can take focus. A partial closing
+  A lone Escape keeps its normal timeout. Once `ESC [` arrives, a possible
+  paste opener survives input timeouts and suspension. The decoder resolves
+  the sequence before a pending form can take focus. A partial closing
   delimiter survives suspension and input timeouts, including while
   discarding a withdrawn form's paste. If the host cancels or submits the
   chat draft mid-paste, Softline discards the suffix through the closing

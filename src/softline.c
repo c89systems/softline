@@ -7544,7 +7544,7 @@ static ssize_t sl_read_key_start(sl_t *self, char *ch, int *idle_read) {
   return n;
 }
 
-/* Replay only a suspended paste opener through the ordinary key decoder.
+/* Replay an interrupted paste opener through the ordinary key decoder.
  * Its length identifies every consumed byte. A different suffix (for
  * example F9 after ESC[20) still follows the normal escape rules. */
 static ssize_t sl_read_key_part(sl_t *self, char *ch, size_t *prefix) {
@@ -7563,10 +7563,10 @@ static ssize_t sl_read_key_part(sl_t *self, char *ch, size_t *prefix) {
     *prefix = *prefix && *prefix < sizeof(opener) - 1 && *ch == opener[*prefix]
                   ? *prefix + 1
                   : 0;
-  if (impl->request_suspend || impl->paste_begin_prefix > 1)
-    impl->paste_begin_prefix = *prefix;
-  else
-    impl->paste_begin_prefix = 0;
+  /* Once ESC [ has arrived, a timeout cannot settle the key or release
+   * its input to a newly focused form. */
+  impl->paste_begin_prefix =
+      n != 1 && (*prefix > 1 || impl->request_suspend) ? *prefix : 0;
   return n;
 }
 

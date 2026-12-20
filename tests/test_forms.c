@@ -763,6 +763,7 @@ enum boundary_kind {
   SUSPEND_PASTE_REACQUIRE,
   CANCEL_PASTE_REACQUIRE,
   SUSPEND_PASTE_OPENER,
+  TIMEOUT_PASTE_OPENER,
   SUSPEND_F9,
   SUSPEND_PASTE_DELIMITER,
   CANCEL_CHAT_PASTE,
@@ -789,7 +790,8 @@ static int split_f9(sl_t *editor, sl_key_t key, void *context,
 }
 
 static int split_escape(enum boundary_kind kind) {
-  return kind == SUSPEND_PASTE_OPENER || kind == SUSPEND_F9;
+  return kind == SUSPEND_PASTE_OPENER || kind == TIMEOUT_PASTE_OPENER ||
+         kind == SUSPEND_F9;
 }
 
 static int cancel_chat_paste(enum boundary_kind kind) {
@@ -876,11 +878,14 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     }
     if (paste) {
       if (opening || split) {
-        /* Dispatch one watch event per prefix byte, then end the read while
-         * waiting for the fifth byte of the delimiter. */
         struct pollfd ready = {input->slave, POLLIN, 0};
         CHECK(write(host->master, "\033[20", 4) == 4);
         CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+        /* With no watch, focus must wait even past the escape deadline. */
+        if (input->kind == TIMEOUT_PASTE_OPENER)
+          return sl_form_focus(host->provider);
+        /* Dispatch one watch event per prefix byte, then end the read while
+         * waiting for the fifth byte of the delimiter. */
         CHECK(write(input->signal, "....", 4) == 4);
       }
       CHECK(write(input->signal, "s", 1) == 1);
@@ -922,8 +927,10 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     if (input->kind == SUSPEND_PASTE_REACQUIRE ||
         input->kind == CANCEL_PASTE_REACQUIRE)
       return 0;
-    /* Supply the suffix only after an idle poll in the new read. */
-    if (opening)
+    /* Supply the suffix only after the timeout or an idle poll on resume. */
+    if (input->kind == TIMEOUT_PASTE_OPENER)
+      keys = "0~lx\033[201~";
+    else if (opening)
       keys = input->kind == SUSPEND_F9 ? "~" : "0~lx\rend\033[201~";
     else
       keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
@@ -938,7 +945,9 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       break;
     }
     CHECK(paste && !host->responses);
-    if (input->kind == SUSPEND_F9)
+    if (input->kind == TIMEOUT_PASTE_OPENER)
+      CHECK(!strcmp(sl_buffer(editor), "startlx"));
+    else if (input->kind == SUSPEND_F9)
       CHECK(!strcmp(sl_buffer(editor), "F9"));
     else if (cancel_chat_paste(input->kind) || submit_chat_paste(input->kind))
       CHECK(!*sl_buffer(editor));
@@ -976,6 +985,7 @@ static int form_input_boundary(enum boundary_kind kind) {
   const char *expected = cancel_chat_paste(kind) || submit_chat_paste(kind)
                              ? "!"
                          : kind == SUSPEND_PASTE_DELIMITER ? "start!"
+                         : kind == TIMEOUT_PASTE_OPENER    ? "startlx!"
                          : kind == SUSPEND_F9              ? "F9!"
                          : paste                           ? "startlx\nend!"
                          : kind == WITHDRAW_IDLE || cycle  ? "draft!"
@@ -1017,7 +1027,8 @@ static int form_input_boundary(enum boundary_kind kind) {
     line = sl_readline(editor, "> ");
     CHECK(line && !strcmp(line, "start"));
     sl_free_string(editor, line);
-  } else if (paste && kind != QUEUE_CHAT_PASTE) {
+  } else if (paste && kind != QUEUE_CHAT_PASTE &&
+             kind != TIMEOUT_PASTE_OPENER) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == (cancel_chat_paste(kind)
                                                   ? SL_READLINE_CANCELLED
@@ -1533,6 +1544,7 @@ int main(void) {
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
   failures += form_input_boundary(CANCEL_PASTE_REACQUIRE);
   failures += form_input_boundary(SUSPEND_PASTE_OPENER);
+  failures += form_input_boundary(TIMEOUT_PASTE_OPENER);
   failures += form_input_boundary(SUSPEND_F9);
   failures += form_input_boundary(SUSPEND_PASTE_DELIMITER);
   failures += form_input_boundary(CANCEL_CHAT_PASTE);
