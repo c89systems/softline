@@ -237,10 +237,12 @@ Before acknowledgement, either a removal delta or a replacement snapshot
 can evict an observed hold from a partial window without releasing it.
 Softline still requests one fresh snapshot. A matching
 subscription update or reconnect snapshot releases the exact owned hold
-with `ABORT_EDIT`. A fresh snapshot without the hold ends cleanup. If the
-subscription shows the owned hold and then replaces it before acknowledgement,
-Softline matches the recorded revision and token against the result and
-frees the request slot without releasing the replacement hold. Disconnecting
+with `ABORT_EDIT`. If a metadata change advances the item's revision while
+its edit token stays the same, cancellation uses the current revision.
+Opening the editor still requires the acknowledged revision and token.
+A fresh snapshot without the hold ends cleanup. If the subscription shows
+the owned hold and then replaces it before acknowledgement, Softline frees
+the request slot without releasing the replacement hold. Disconnecting
 invalidates those observations because edit ownership is attachment-specific.
 
 Custom control bindings still run while a hold is pending, so a host can

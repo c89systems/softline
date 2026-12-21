@@ -560,7 +560,7 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
     pending->seen = 1;
   if (result->status == SL_QUEUE_ACCEPTED &&
       pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
-      !strcmp(pending->observed_revision, revision) &&
+      (pending->abandoned || !strcmp(pending->observed_revision, revision)) &&
       !strcmp(pending->observed_token, edit_token))
     pending->seen = 1;
   if (pending->value.operation == SL_QUEUE_SYNCHRONIZE &&
@@ -606,9 +606,11 @@ static int matches_acquisition(const backend_pending_t *pending,
       accepted ? pending->result_revision : pending->observed_revision;
   const char *edit_token =
       accepted ? pending->result_token : pending->observed_token;
+  /* Metadata can advance the revision without changing ownership. Abort
+   * that token at the current revision, but only open the exact edit. */
   return entry && entry->value.edit_token &&
-         !strcmp(entry->value.revision, revision) &&
-         !strcmp(entry->value.edit_token, edit_token);
+         !strcmp(entry->value.edit_token, edit_token) &&
+         (pending->abandoned || !strcmp(entry->value.revision, revision));
 }
 
 /* Prepare a complete replacement before changing the current editor/cache. */
@@ -764,7 +766,9 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     /* Untagged subscription updates can expose and then supersede the
      * acquired revision before the next pump. Record it while visible. */
     if (acquisition && same_item &&
-        !strcmp(change->entries[0].revision, pending->result_revision))
+        (!strcmp(change->entries[0].revision, pending->result_revision) ||
+         (pending->abandoned &&
+          matches_acquisition(pending, entries + change->index))))
       pending->seen = 1;
     if (change->kind == SL_QUEUE_SNAPSHOT &&
         (acquisition || pending->sync_requested ||

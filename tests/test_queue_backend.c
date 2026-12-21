@@ -55,6 +55,7 @@ enum sync_outcome {
   SYNC_HOLD_BEFORE_ACK,
   SYNC_REMOVE_BEFORE_ACK,
   SYNC_EVICTED,
+  SYNC_EVICT_METADATA,
   SYNC_EVICT_BEFORE_ACK,
   SYNC_PARTIAL_BEFORE_ACK,
   SYNC_COMPLETE_BEFORE_ACK,
@@ -3042,13 +3043,14 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
   memset(&entry, 0, sizeof(entry));
   entry.id = "delayed";
   entry.text = "original";
-  /* Re-entering the window does not advance the owned hold's revision. */
+  /* Re-entry alone keeps the revision. An approval policy change can
+   * advance it while the same edit token is still owned. */
   entry.revision = hold && (d->cleanup_sync == SYNC_EVICT_BEFORE_ACK ||
                             d->cleanup_sync == SYNC_PARTIAL_BEFORE_ACK ||
                             d->cleanup_sync == SYNC_EVICT_AFTER_ACK)
                        ? "v2"
                        : item_revision;
-  entry.held = 1;
+  entry.held = d->cleanup_sync != SYNC_EVICT_METADATA || d->version < 3;
   entry.edit_held = hold;
   entry.edit_token = hold ? "owned" : NULL;
   memset(&change, 0, sizeof(change));
@@ -3302,12 +3304,20 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
     } else if (d->kind >= 3) {
       sl_queue_result_t result;
       CHECK(b->request.operation == SL_QUEUE_ABORT_EDIT);
+      if (d->cleanup_sync == SYNC_EVICT_METADATA)
+        CHECK(!strcmp(b->revision, "v3") && b->aborts == 1);
       CHECK(b->calls == 4 + (d->cleanup_sync != SYNC_SNAPSHOT) +
                             (d->cleanup_sync == SYNC_PARTIAL_BEFORE_ACK) &&
             b->stops == 1 && !strcmp(b->token, "owned"));
       memset(&result, 0, sizeof(result));
       result.request_id = b->request.request_id;
       CHECK(delayed_result(d, result.request_id, 0) == 0);
+      if (d->cleanup_sync == SYNC_EVICT_METADATA) {
+        sl_queue_request_t offer = {0};
+        offer.operation = SL_QUEUE_OFFER;
+        offer.text = "next prompt";
+        CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+      }
     } else
       CHECK(b->calls == 2);
     CHECK(write(b->master, "\004", 1) == 1);
@@ -3462,10 +3472,12 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
       CHECK(sl_queue_backend_result(d->bridge.sl, &acquired) == SL_OK);
       if (cleanup_sync == SYNC_EVICT_AFTER_ACK)
         CHECK(!delayed_result(d, 0, 1));
-      if (cleanup_sync == SYNC_EVICTED || cleanup_sync == SYNC_EVICT_AFTER_ACK)
+      if (cleanup_sync == SYNC_EVICTED || cleanup_sync == SYNC_EVICT_METADATA ||
+          cleanup_sync == SYNC_EVICT_AFTER_ACK)
         CHECK(remove_delayed_item(d, 1) == SL_OK);
       d->bridge.reject_sync = cleanup_sync == SYNC_REFUSED ||
                               cleanup_sync == SYNC_EVICTED ||
+                              cleanup_sync == SYNC_EVICT_METADATA ||
                               cleanup_sync == SYNC_EVICT_BEFORE_ACK ||
                               cleanup_sync == SYNC_PARTIAL_BEFORE_ACK ||
                               cleanup_sync == SYNC_EVICT_AFTER_ACK ||
@@ -4145,6 +4157,7 @@ int main(int argc, char **argv) {
          delayed_edit_case(3, SYNC_HOLD_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_REMOVE_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_EVICTED) ||
+         delayed_edit_case(3, SYNC_EVICT_METADATA) ||
          delayed_edit_case(3, SYNC_EVICT_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_PARTIAL_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_COMPLETE_BEFORE_ACK) ||
