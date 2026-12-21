@@ -129,13 +129,18 @@ static int entry_copy(backend_entry_t *out, const sl_queue_entry_t *in,
   return SL_OK;
 }
 
-static backend_entry_t *find(sl_backend_t *backend, const char *id) {
+static backend_entry_t *find_entry(backend_entry_t *entries, size_t count,
+                                   const char *id) {
   size_t index;
   if (id)
-    for (index = 0; index < backend->count; ++index)
-      if (!strcmp(backend->entries[index].value.id, id))
-        return backend->entries + index;
+    for (index = 0; index < count; ++index)
+      if (!strcmp(entries[index].value.id, id))
+        return entries + index;
   return NULL;
+}
+
+static backend_entry_t *find(sl_backend_t *backend, const char *id) {
+  return find_entry(backend->entries, backend->count, id);
 }
 
 static backend_entry_t *find_local(sl_backend_t *backend, sl_prompt_id_t id) {
@@ -721,13 +726,22 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     int acquisition = pending->value.operation == SL_QUEUE_BEGIN_EDIT;
     int same_item = changed_item && (acquisition || pending->want_approve) &&
                     !strcmp(changed_item, pending->value.item_id);
-    if (acquisition && same_item && change->kind == SL_QUEUE_REMOVE) {
+    /* A partial snapshot before acceptance can evict an observed hold
+     * just like a REMOVE delta. A fresh post-acceptance snapshot still
+     * reconciles the acquisition below. */
+    int evicted = acquisition && change->kind == SL_QUEUE_SNAPSHOT &&
+                  count < change->total_count &&
+                  (pending->pending || pending->status == SL_QUEUE_UNKNOWN) &&
+                  !find_entry(entries, count, pending->value.item_id);
+    if (evicted ||
+        (acquisition && same_item && change->kind == SL_QUEUE_REMOVE)) {
       /* A complete view proves removal even before BEGIN_EDIT returns.
        * Eviction only hides a hold. Forget the evicted observation while
        * preserving proof of a prior replacement. */
       if (count == change->total_count)
         pending->seen = 1;
-      else if (matches_acquisition(pending, find(backend, changed_item))) {
+      else if (matches_acquisition(pending,
+                                   find(backend, pending->value.item_id))) {
         pending->seen = 0;
         pending->observed_revision[0] = 0;
         pending->observed_token[0] = 0;

@@ -230,8 +230,8 @@ it cannot reopen the cancelled editor. If synchronization fails before the
 hold arrives, Softline retains the acquisition for cleanup. If a complete
 queue view reports the item removed before acknowledgement, Softline frees
 the slot on acceptance without requesting a snapshot or sending an abort.
-Removing an item from a partial window can hide an owned hold without
-releasing it, even if the editor saw the hold before the acknowledgement.
+Before acknowledgement, either a removal delta or a replacement snapshot
+can evict an observed hold from a partial window without releasing it.
 Softline still requests one fresh snapshot. A matching
 subscription update or reconnect snapshot releases the exact owned hold
 with `ABORT_EDIT`. A fresh snapshot without the hold ends cleanup. If the
