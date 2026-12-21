@@ -295,6 +295,19 @@ int sl_backend_callback_active(const sl_impl_t *impl) {
   return impl && impl->backend && impl->backend->callback_active;
 }
 
+/* An unresolved operation owns its item even while it is out of view. */
+static int item_busy(const sl_backend_t *backend, const char *id) {
+  size_t index;
+  for (index = 0; id && index < backend->pending_count; ++index) {
+    const backend_pending_t *pending = backend->pending + index;
+    if (pending->value.item_id && !strcmp(pending->value.item_id, id) &&
+        pending->value.operation != SL_QUEUE_OFFER &&
+        (pending->pending || pending->status == SL_QUEUE_UNKNOWN))
+      return 1;
+  }
+  return 0;
+}
+
 static int ordinary_slot_available(const sl_backend_t *backend) {
   size_t index, ordinary = 0;
   for (index = 0; index < backend->pending_count; ++index) {
@@ -371,19 +384,9 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
                    "RESOLVE needs an original unknown request identity");
   }
   entry = find(backend, input->item_id);
-  /* Only one operation may own an item at a time, even while the item
-   * is out of view. Check this before the ordinary request limit. */
-  {
-    size_t index;
-    for (index = 0; input->item_id && index < backend->pending_count; ++index)
-      if (backend->pending[index].value.item_id &&
-          !strcmp(backend->pending[index].value.item_id, input->item_id) &&
-          backend->pending[index].value.operation != SL_QUEUE_OFFER &&
-          (backend->pending[index].pending ||
-           backend->pending[index].status == SL_QUEUE_UNKNOWN))
-        return error(self, SL_ERROR_NOT_READY,
-                     "an item operation is awaiting its outcome");
-  }
+  if (item_busy(backend, input->item_id))
+    return error(self, SL_ERROR_NOT_READY,
+                 "an item operation is awaiting its outcome");
   if (input->operation == SL_QUEUE_WITHDRAW && entry) {
     const char *target =
         input->item_revision ? input->item_revision : entry->value.revision;
@@ -1488,8 +1491,10 @@ pump:
         (void)error(self, SL_ERROR_CONFLICT,
                     "saved draft changed before it could be approved");
       } else if (entry->value.held && !entry->withdrawn) {
-        /* A withdrawal owns this revision before REMOVE reaches the
-         * mirror. Releasing its request slot cannot revive Alt-Enter. */
+        /* A withdrawal of this revision supersedes Alt-Enter. An operation
+         * on the previous revision only delays it until we can recheck. */
+        if (item_busy(backend, entry->value.id))
+          continue;
         if (pending->deferred_approval && !ordinary_slot_available(backend)) {
           pending->seen = 1;
           capacity_wait = 1;

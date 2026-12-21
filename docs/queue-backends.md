@@ -156,8 +156,10 @@ that wait uses one continuation per visible item, separate from ordinary request
 capacity. The saved edit still contributes to `pending_count`. A late matching
 revision can be approved when a mutation slot is free. If processing another
 result frees that slot, Softline rechecks waiting approvals before it waits
-for more input. If an ordered update
-removes the item or lifts its hold, Softline immediately retires the pending
+for more input. If another operation on the same item is still in flight,
+Softline waits for its outcome and rechecks the saved revision, text and
+approval hold before sending `APPROVE`. If an ordered update removes the
+item or lifts its hold, Softline immediately retires the pending
 approval for the acknowledged save, even before it moves to deferred storage.
 This applies when the update omits the save request ID or skips the saved
 revision. A new hold requires a new decision, even within the same watch callback.

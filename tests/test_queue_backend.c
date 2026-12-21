@@ -47,6 +47,7 @@ enum sync_outcome {
   SYNC_REFUSED,
   SYNC_REJECTED,
   SYNC_RECONNECT,
+  SYNC_ITEM_BUSY,
   SYNC_GAP,
   SYNC_GAP_SKIPPED_SAVE,
   SYNC_GAP_BEFORE_ACK,
@@ -2686,6 +2687,20 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     result.item_revision = "v3";
     if (!early && !before_ack)
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+    if (bridge->save_sync == SYNC_ITEM_BUSY) {
+      /* The old revision is still visible when a second operation starts.
+       * Deliver the save before that operation gets its own result. */
+      sl_queue_request_t request = {0};
+      request.operation = SL_QUEUE_SET_INTENT;
+      request.item_id = entry.id;
+      CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+      CHECK(!strcmp(bridge->revision, "v2"));
+      entry.revision = "v3";
+      entry.text = "original!";
+      change.previous_revision = "q2";
+      change.revision = "q3";
+      return sl_queue_backend_update(sl, &change);
+    }
     if (gap || early) {
       /* Force recovery for the subscription, independently of the save. */
       change.kind = SL_QUEUE_STATE;
@@ -2712,6 +2727,23 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     }
     return SL_OK;
   case 3:
+    if (bridge->save_sync == SYNC_ITEM_BUSY) {
+      sl_queue_backend_info_t info;
+      CHECK(bridge->request.operation == SL_QUEUE_SET_INTENT);
+      CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
+            info.pending_count == 2);
+      if (superseded) {
+        entry.revision = "v4";
+        entry.text = "superseding edit";
+        change.previous_revision = "q3";
+        change.revision = "q4";
+        change.request_id = 0;
+        CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+        CHECK(write(bridge->signal[1], "o", 1) == 1);
+      }
+      result.status = SL_QUEUE_REJECTED;
+      return sl_queue_backend_result(sl, &result);
+    }
     if (before_ack && bridge->calls == 3) {
       /* Recovery was requested before the save was acknowledged. A stale
        * snapshot arriving after the acknowledgement must not retire it. */
@@ -2994,7 +3026,9 @@ static int recover_saved_edit(int state_before_save,
   bridge.approval_outcome = outcome;
   bridge.save_sync = sync;
   CHECK(create(&bridge, slave, slave,
-               sync == SYNC_RECONNECT || superseded || check_capacity ? 1 : 8));
+               sync == SYNC_ITEM_BUSY                                   ? 2
+               : sync == SYNC_RECONNECT || superseded || check_capacity ? 1
+                                                                        : 8));
   CHECK(sl_set_prompt_queue_profile(
             bridge.sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
   CHECK(sl_set_prompt_queue_display_delay(bridge.sl, 0) == SL_OK);
@@ -4151,6 +4185,8 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && !strcmp(argv[1], "reconcile")) {
     int failures = recover_saved_edit(0, APPROVAL_WITHDRAWN, SYNC_REJECTED);
+    failures += recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_ITEM_BUSY);
+    failures += recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_ITEM_BUSY);
     failures += recover_saved_edit(0, WITHDRAW_BEFORE_DELTA, SYNC_REJECTED);
     failures += recover_saved_edit(0, APPROVAL_EXPLICIT, SYNC_REJECTED);
     failures += recover_saved_edit(0, APPROVAL_BEFORE_DELTA, SYNC_REJECTED);
