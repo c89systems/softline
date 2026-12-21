@@ -190,8 +190,9 @@ on screen. Typing `x` during that wait inserts it into the edit. If there is
 a chat draft, Alt-E leaves review focused.
 Subsequent edit/approval keys wait for the preceding item operation's
 outcome. Alt-E targets the revision shown when the operator pressed the key,
-including an inline offer before Alt-A. If that target changes, Softline
-discards the edit shortcut and its buffered input. Decisions also require
+including an inline offer before Alt-A. If that target changes or a first
+approval arrives mid-shortcut, Softline discards the edit shortcut and
+its buffered input. Decisions also require
 continuous focus. Cycling away and returning requires a new decision even
 if the revision is unchanged.
 In the review dialog, `x` retains the button selected at keypress even if

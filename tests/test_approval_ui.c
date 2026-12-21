@@ -800,7 +800,9 @@ static void split_edit_idle(sl_t *sl, void *context) {
   (void)sl_suspend(sl);
 }
 
-static int suspended_inline_edit(int replace) {
+enum split_offer { SAME_OFFER, REPLACED_OFFER, LATE_OFFER, LATE_OFFER_NO_KEYS };
+
+static int suspended_inline_edit(enum split_offer offer) {
   struct local_review review = {0};
   struct ui *state = &review.ui;
   struct winsize size = {24, 80, 0, 0};
@@ -817,18 +819,25 @@ static int suspended_inline_edit(int replace) {
   config.prompt_queue = 1;
   sl = sl_create_with_config(&config);
   CHECK(sl && sl_output_stream_begin(sl) == SL_OK);
-  CHECK(sl_prompt_queue_append(sl, "first", 1, &state->id) == SL_OK);
+  if (offer == LATE_OFFER_NO_KEYS) {
+    sl_prompt_queue_keys_t keys = {0};
+    CHECK(sl_set_prompt_queue_keys(sl, &keys) == SL_OK);
+  }
+  if (offer == SAME_OFFER || offer == REPLACED_OFFER)
+    CHECK(sl_prompt_queue_append(sl, "first", 1, &state->id) == SL_OK);
   CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, split_edit_watch, state,
                      &watch) == SL_OK);
   CHECK(sl_set_idle_callback(sl, split_edit_idle, &review) == SL_OK);
   CHECK(!sl_readline(sl, "> ") &&
         sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
-  if (replace)
+  if (offer == REPLACED_OFFER)
     CHECK(sl_prompt_queue_replace(sl, 0, "replacement") == SL_OK);
+  else if (offer != SAME_OFFER)
+    CHECK(sl_prompt_queue_append(sl, "replacement", 1, &state->id) == SL_OK);
   CHECK(!sl_readline(sl, "> ") &&
         sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
   CHECK(!state->failed && sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
-  if (replace) {
+  if (offer != SAME_OFFER) {
     CHECK(!draft.id && !*sl_buffer(sl));
     CHECK(send_keys(state, "\033e!"));
     CHECK(!sl_readline(sl, "> ") &&
@@ -836,7 +845,8 @@ static int suspended_inline_edit(int replace) {
     CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
   }
   CHECK(draft.id == state->id && draft.held);
-  CHECK(!strcmp(sl_buffer(sl), replace ? "replacement!" : "firstZ"));
+  CHECK(
+      !strcmp(sl_buffer(sl), offer == SAME_OFFER ? "firstZ" : "replacement!"));
   CHECK(sl_output_stream_end(sl) == SL_OK);
   sl_destroy(sl);
   close(state->master);
@@ -914,7 +924,10 @@ int main(int argc, char **argv) {
   }
   if (argc > 1)
     return run(!strcmp(argv[1], "clear") ? AUTO_CLEAR : APPROVE, 0, 80);
-  CHECK(!suspended_inline_edit(0) && !suspended_inline_edit(1));
+  CHECK(!suspended_inline_edit(SAME_OFFER) &&
+        !suspended_inline_edit(REPLACED_OFFER));
+  CHECK(!suspended_inline_edit(LATE_OFFER_NO_KEYS) &&
+        !suspended_inline_edit(LATE_OFFER));
   {
     int failures = 0;
     for (native = 0; native < 2; native++)

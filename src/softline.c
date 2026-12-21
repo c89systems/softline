@@ -8724,6 +8724,13 @@ static int sl_wait_for_queue_key(const sl_impl_t *impl, int key,
            sl_prompt_is_empty(impl)));
 }
 
+/* Alt-E can edit the FIFO head before the idle callback assigns its inline
+ * ID. Resolve it at key start so zero always means there was no offer. */
+static sl_prompt_id_t sl_approval_edit_target(const sl_impl_t *impl) {
+  int index = sl_prompt_approval_index(impl, impl->prompt_queue.approval_id);
+  return index < 0 ? 0 : impl->prompt_queue.items[index].info.id;
+}
+
 static sl_review_input_t sl_capture_review_input(sl_t *self, int in_transcript,
                                                  sl_prompt_id_t owner) {
   sl_impl_t *impl = sl_impl(self);
@@ -8741,7 +8748,7 @@ static sl_review_input_t sl_capture_review_input(sl_t *self, int in_transcript,
       if (input.target.recovery && sl_prompt_held_index(impl, 0) < 0)
         input.target.recovery = 0;
       if (!input.target.recovery)
-        input.offered = queue->approval_id;
+        input.offered = sl_approval_edit_target(impl);
     }
   }
   input.cycle_epoch = queue->approval_epoch;
@@ -8751,7 +8758,7 @@ static sl_review_input_t sl_capture_review_input(sl_t *self, int in_transcript,
       input.modal = sl_next_review_approval(impl);
     else if (!impl->forms)
       input.target.inline_id =
-          input.offered ? input.offered : sl_next_review_approval(impl);
+          input.target.recovery ? sl_next_review_approval(impl) : input.offered;
   }
   return input;
 }
@@ -9115,7 +9122,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     }
     /* The inline Alt-E hint is actionable even without Alt-A. Never let a
      * stale edit or its typeahead fall through to a different prompt. */
-    if (key == SL_KEY_ALT_E && review.id && !sl_same_approval(impl, review)) {
+    if (key == SL_KEY_ALT_E && !review.recovery && !in_transcript &&
+        !impl->form && !impl->approval_edit &&
+        (review.id != sl_approval_edit_target(impl) ||
+         (review.id && review.epoch != impl->prompt_queue.approval_epoch))) {
       if (replayed)
         sl_discard_review_input(impl);
       else
@@ -9377,26 +9387,26 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       /* Alt-Y/N answers require explicit focus. Alt-E edits an offered approval
        * in either focus state; all other keys retain ordinary editing. */
-      if ((impl->prompt_queue.approval_id || key == SL_KEY_ALT_E) &&
-          sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0) {
+      if (approval_edit || impl->prompt_queue.approval_id) {
         sl_prompt_queue_t *queue = &impl->prompt_queue;
-        if (queue->approval_focused &&
+        sl_prompt_id_t id = approval_edit ? review.id : queue->approval_id;
+        int index = sl_prompt_approval_index(impl, id);
+        if (index >= 0 && queue->approval_focused &&
             (key == SL_KEY_ESCAPE || key == SL_KEY_ALT_A)) {
           queue->approval_focused = 0;
           break;
         }
-        if ((key == SL_KEY_ALT_E && !impl->len) ||
-            (queue->approval_focused && sl_approval_answer_key(key))) {
-          int index = sl_prompt_approval_index(impl, queue->approval_id);
-          sl_prompt_id_t id = queue->items[index].info.id;
+        if (index >= 0 &&
+            ((approval_edit && !impl->len) ||
+             (queue->approval_focused && sl_approval_answer_key(key)))) {
           int rc;
-          if (key == SL_KEY_ALT_E && sl_completion_finish(self) != SL_OK) {
+          if (approval_edit && sl_completion_finish(self) != SL_OK) {
             failed = done = 1;
             break;
           }
           /* A remote edit takes over the row only once its hold opens.
            * Keep the offered approval stable during the round trip. */
-          if (key == SL_KEY_ALT_E && impl->backend)
+          if (approval_edit && impl->backend)
             impl->approval_edit = queue->approval_focused
                                       ? SL_APPROVAL_EDIT_ACQUIRING
                                       : SL_APPROVAL_EDIT_NONE;
@@ -9404,7 +9414,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
             queue->approval_id = 0;
             queue->approval_focused = 0;
           }
-          rc = key == SL_KEY_ALT_E ? sl_prompt_queue_edit_at(self, index)
+          rc = approval_edit ? sl_prompt_queue_edit_at(self, index)
                : key == SL_KEY_ALT_BASE + 'y' || key == SL_KEY_ALT_BASE + 'Y'
                    ? sl_prompt_queue_approve(self, id)
                    : sl_prompt_queue_reject(self, id);
