@@ -53,6 +53,7 @@ enum sync_outcome {
   SYNC_EARLY_SNAPSHOT,
   SYNC_EARLY_DELTA,
   SYNC_HOLD_BEFORE_ACK,
+  SYNC_REMOVE_BEFORE_ACK,
   SYNC_EVICTED,
   SYNC_EVICT_BEFORE_ACK,
   SYNC_EVICT_AFTER_ACK
@@ -3069,17 +3070,17 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
   return 0;
 }
 
-static int evict_delayed_hold(struct delayed *d) {
-  sl_queue_change_t eviction = {0};
+static int remove_delayed_item(struct delayed *d, size_t total) {
+  sl_queue_change_t removal = {0};
   char previous[32], revision[32];
   snprintf(previous, sizeof(previous), "q%d", d->version);
   snprintf(revision, sizeof(revision), "q%d", ++d->version);
-  eviction.kind = SL_QUEUE_REMOVE;
-  eviction.item_id = "delayed";
-  eviction.previous_revision = previous;
-  eviction.revision = revision;
-  eviction.total_count = 1; /* Out of view, still at the owner. */
-  return sl_queue_backend_update(d->bridge.sl, &eviction);
+  removal.kind = SL_QUEUE_REMOVE;
+  removal.item_id = "delayed";
+  removal.previous_revision = previous;
+  removal.revision = revision;
+  removal.total_count = total;
+  return sl_queue_backend_update(d->bridge.sl, &removal);
 }
 
 static int replace_delayed_hold(sl_t *sl) {
@@ -3281,12 +3282,13 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
   } else if (d->phase == 4) {
     CHECK(!draft.id && !*sl_buffer(sl));
     if (d->cleanup_sync == SYNC_EARLY_DELTA ||
-        d->cleanup_sync == SYNC_HOLD_BEFORE_ACK) {
+        d->cleanup_sync == SYNC_HOLD_BEFORE_ACK ||
+        d->cleanup_sync == SYNC_REMOVE_BEFORE_ACK) {
       sl_queue_request_t offer = {0};
       sl_queue_backend_info_t info;
       CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count &&
             !b->aborts);
-      if (d->cleanup_sync == SYNC_HOLD_BEFORE_ACK)
+      if (d->cleanup_sync != SYNC_EARLY_DELTA)
         CHECK(b->calls ==
               3); /* The ordered updates already settled the hold. */
       offer.operation = SL_QUEUE_OFFER;
@@ -3412,13 +3414,20 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
     CHECK(sl_queue_backend_result(d->bridge.sl, &stopped) == SL_OK);
     if (cleanup_sync != SYNC_SNAPSHOT) {
       sl_queue_result_t acquired = {0};
+      int settled = cleanup_sync == SYNC_HOLD_BEFORE_ACK ||
+                    cleanup_sync == SYNC_REMOVE_BEFORE_ACK;
+      if (cleanup_sync == SYNC_REMOVE_BEFORE_ACK) {
+        /* No owned hold or request tag was ever visible. The complete
+         * queue alone proves there is nothing left to release. */
+        CHECK(remove_delayed_item(d, 0) == SL_OK);
+      }
       if (cleanup_sync == SYNC_HOLD_BEFORE_ACK) {
         CHECK(!delayed_result(d, 0, 1));
         CHECK(!replace_delayed_hold(d->bridge.sl));
       }
       if (cleanup_sync == SYNC_EVICT_BEFORE_ACK) {
         CHECK(!delayed_result(d, 0, 1));
-        CHECK(evict_delayed_hold(d) == SL_OK);
+        CHECK(remove_delayed_item(d, 1) == SL_OK);
       }
       acquired.request_id = d->original;
       acquired.item_id = "delayed";
@@ -3430,14 +3439,13 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
       if (cleanup_sync == SYNC_EVICT_AFTER_ACK)
         CHECK(!delayed_result(d, 0, 1));
       if (cleanup_sync == SYNC_EVICTED || cleanup_sync == SYNC_EVICT_AFTER_ACK)
-        CHECK(evict_delayed_hold(d) == SL_OK);
+        CHECK(remove_delayed_item(d, 1) == SL_OK);
       d->bridge.reject_sync = cleanup_sync == SYNC_REFUSED ||
                               cleanup_sync == SYNC_EVICTED ||
                               cleanup_sync == SYNC_EVICT_BEFORE_ACK ||
                               cleanup_sync == SYNC_EVICT_AFTER_ACK ||
-                              cleanup_sync == SYNC_EARLY_DELTA ||
-                              cleanup_sync == SYNC_HOLD_BEFORE_ACK;
-      d->phase = cleanup_sync == SYNC_HOLD_BEFORE_ACK ? 4 : 11;
+                              cleanup_sync == SYNC_EARLY_DELTA || settled;
+      d->phase = settled ? 4 : 11;
     } else {
       CHECK(delayed_result(d, d->original, kind >= 3) == 0);
       d->phase = 4;
@@ -4110,6 +4118,7 @@ int main(int argc, char **argv) {
          delayed_edit_case(3, SYNC_RECONNECT) ||
          delayed_edit_case(3, SYNC_EARLY_DELTA) ||
          delayed_edit_case(3, SYNC_HOLD_BEFORE_ACK) ||
+         delayed_edit_case(3, SYNC_REMOVE_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_EVICTED) ||
          delayed_edit_case(3, SYNC_EVICT_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_EVICT_AFTER_ACK) ||

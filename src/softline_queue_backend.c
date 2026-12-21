@@ -721,11 +721,13 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     int acquisition = pending->value.operation == SL_QUEUE_BEGIN_EDIT;
     int same_item = changed_item && (acquisition || pending->want_approve) &&
                     !strcmp(changed_item, pending->value.item_id);
-    if (acquisition && same_item && change->kind == SL_QUEUE_REMOVE &&
-        count < change->total_count) {
-      /* Eviction hides a hold without releasing it. Forget only the
-       * evicted observation, preserving proof of a prior replacement. */
-      if (matches_acquisition(pending, find(backend, changed_item))) {
+    if (acquisition && same_item && change->kind == SL_QUEUE_REMOVE) {
+      /* A complete view proves removal even before BEGIN_EDIT returns.
+       * Eviction only hides a hold. Forget the evicted observation while
+       * preserving proof of a prior replacement. */
+      if (count == change->total_count)
+        pending->seen = 1;
+      else if (matches_acquisition(pending, find(backend, changed_item))) {
         pending->seen = 0;
         pending->observed_revision[0] = 0;
         pending->observed_token[0] = 0;
@@ -747,8 +749,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     /* Untagged subscription updates can expose and then supersede the
      * acquired revision before the next pump. Record it while visible. */
     if (acquisition && same_item &&
-        (change->kind == SL_QUEUE_REMOVE ||
-         !strcmp(change->entries[0].revision, pending->result_revision)))
+        !strcmp(change->entries[0].revision, pending->result_revision))
       pending->seen = 1;
     if (change->kind == SL_QUEUE_SNAPSHOT &&
         (acquisition || pending->sync_requested ||
