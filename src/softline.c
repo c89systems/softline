@@ -9133,11 +9133,13 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       key = SL_KEY_NONE;
       errno = 0;
     }
-    /* A deferred Alt-A can establish focus only during replay. An answer
-     * typed before that focus had no reviewed target. Keep ordinary draft
-     * shortcuts available when no approval is focused. */
-    if ((review.id || (replayed && impl->prompt_queue.approval_focused)) &&
-        (sl_approval_answer_key(key) || (key == 'x' && review_owner)) &&
+    /* A deferred Alt-A cannot accept an answer before it establishes
+     * focus. Consume that answer now so dismissing the opener cannot
+     * replay it as a chat binding. Alt-E transfers input to the edit. */
+    if ((sl_approval_answer_key(key) || (key == 'x' && review_owner)) &&
+        (review.id || (replayed && impl->prompt_queue.approval_focused) ||
+         (!replayed && !impl->approval_edit &&
+          sl_backend_review_pending(impl))) &&
         (!sl_same_approval(impl, review) ||
          review.focus_epoch != impl->prompt_queue.focus_epoch ||
          !impl->prompt_queue.approval_focused)) {
@@ -9234,8 +9236,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       int approval_key =
           key == SL_KEY_ALT_A || key == SL_KEY_ALT_E ||
           (impl->prompt_queue.approval_focused &&
-           (key == SL_KEY_ALT_Y || key == SL_KEY_ALT_BASE + 'Y' ||
-            key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N')) ||
+           sl_approval_answer_key(key)) ||
           (impl->prompt_queue.editing.info.id &&
            (key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N'));
       impl->control_x_pending = 0;

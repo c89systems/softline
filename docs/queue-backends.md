@@ -209,7 +209,8 @@ host binds them in chat. Ctrl-C, Ctrl-L and a bound Ctrl-T remain available.
 Escape dismisses a pending Alt-A immediately. Over a draft, Softline discards
 the opener and any dialog input queued behind it. At an empty prompt, Escape
 clears both pending and active inline focus and preserves chat typing.
-Deferred answers lose their target. Approving or rejecting the item requires
+Alt-Y and Alt-N typed before focus opens are discarded and cannot run a
+chat binding after dismissal. Approving or rejecting the item requires
 fresh focus and a new decision. Other queued keys retain their order.
 If the original item changes revision or loses its place at the head of
 the approval queue while Softline reads or replays Alt-A, Softline discards

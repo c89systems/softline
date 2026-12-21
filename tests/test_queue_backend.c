@@ -1983,7 +1983,9 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
     case 0:
       return start_review_mutation(sl, review);
     case 1:
-      if (typing && !review->focus_deferred++)
+      /* Each deferred key can run the idle callback. Allow the answer
+       * and Escape to arrive before completing the mutation. */
+      if (review->focus_deferred++ < 2)
         --bridge->stage;
       return SL_OK;
     case 2:
@@ -1992,11 +1994,12 @@ static int deferred_target_step(sl_t *sl, struct deferred_review *review) {
       result.item_revision = "v1";
       return sl_queue_backend_result(sl, &result);
     case 3:
+      CHECK(!review->draft_bindings);
       CHECK(!strcmp(sl_buffer(sl), typing ? "z" : ""));
       CHECK(write(bridge->master, "\033y", 2) == 2);
       return SL_OK;
     case 4:
-      CHECK(bridge->calls == 1);
+      CHECK(bridge->calls == 1 && review->draft_bindings == 1);
       bridge->stage = 6;
       return sl_suspend(sl);
     default:
@@ -2171,6 +2174,12 @@ static int deferred_review_keys(const char *keys, int modal) {
                     modal == OFFER_EDIT_REMOVED || modal == CYCLE_NEXT ||
                     modal == INLINE_NEXT;
   CHECK(snapshot(bridge->sl, "q1", entries, 2) == SL_OK);
+  if (modal == INLINE_ESCAPE) {
+    CHECK(sl_bind_key(bridge->sl, SL_KEY_ALT_Y, review_draft_key, &review) ==
+          SL_OK);
+    CHECK(sl_bind_key(bridge->sl, SL_KEY_ALT_BASE + 'n', review_draft_key,
+                      &review) == SL_OK);
+  }
   if (watched) {
     CHECK(!pipe(bridge->signal));
     CHECK(sl_watch_add(bridge->sl, bridge->signal[0], SL_WATCH_READ,
@@ -2413,6 +2422,9 @@ static int review_revision(void) {
   failures += deferred_review_keys("\033a\033y", INLINE_LATE);
   failures += deferred_review_keys("\033a\033", INLINE_ESCAPE);
   failures += deferred_review_keys("\033az\033", INLINE_ESCAPE);
+  failures += deferred_review_keys("\033a\033n\033", INLINE_ESCAPE);
+  failures += deferred_review_keys("\033az\033y\033", INLINE_ESCAPE);
+  failures += deferred_review_keys("\033az\033n\033", INLINE_ESCAPE);
   failures += deferred_review_keys("\033a\033y\033", FOCUSED_ESCAPE);
   failures += deferred_review_keys("\033a\033n\033", FOCUSED_ESCAPE);
   failures += deferred_review_keys("\033eZx", INLINE_BOUND_EDIT);
