@@ -56,6 +56,7 @@ enum sync_outcome {
   SYNC_REMOVE_BEFORE_ACK,
   SYNC_EVICTED,
   SYNC_EVICT_METADATA,
+  SYNC_EVICT_BEFORE_CANCEL,
   SYNC_EVICT_BEFORE_ACK,
   SYNC_PARTIAL_BEFORE_ACK,
   SYNC_COMPLETE_BEFORE_ACK,
@@ -3031,6 +3032,11 @@ struct delayed {
   int control_calls;
 };
 
+static int metadata_changed(const struct delayed *d) {
+  return d->cleanup_sync == SYNC_EVICT_METADATA ||
+         d->cleanup_sync == SYNC_EVICT_BEFORE_CANCEL;
+}
+
 static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
                           int hold) {
   sl_queue_entry_t entry;
@@ -3050,7 +3056,9 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
                             d->cleanup_sync == SYNC_EVICT_AFTER_ACK)
                        ? "v2"
                        : item_revision;
-  entry.held = d->cleanup_sync != SYNC_EVICT_METADATA || d->version < 3;
+  entry.held = !metadata_changed(d) || d->version < 3;
+  if (hold && !entry.held)
+    entry.revision = "v3";
   entry.edit_held = hold;
   entry.edit_token = hold ? "owned" : NULL;
   memset(&change, 0, sizeof(change));
@@ -3065,7 +3073,7 @@ static int delayed_result(struct delayed *d, sl_queue_request_id_t id,
   else
     CHECK(sl_queue_backend_update(d->bridge.sl, &change) == SL_OK);
   if (hold && d->cleanup_sync != SYNC_SNAPSHOT)
-    return 0; /* The cancelled acquisition was already acknowledged. */
+    return 0; /* The edit acknowledgement is delivered separately. */
   memset(&result, 0, sizeof(result));
   result.request_id = id;
   result.item_id = entry.id;
@@ -3217,6 +3225,13 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
       CHECK(delayed_result(d, d->original, 1) == 0);
       d->phase = 3;
     } else if (d->kind >= 3) {
+      if (d->cleanup_sync == SYNC_EVICT_BEFORE_CANCEL) {
+        /* Observe the same token at v2 and v3, then lose sight of it
+         * while BEGIN_EDIT is still live. Cancellation precedes the ACK. */
+        CHECK(!delayed_result(d, 0, 1));
+        CHECK(!delayed_result(d, 0, 1));
+        CHECK(remove_delayed_item(d, 1) == SL_OK);
+      }
       if (d->kind == 4)
         CHECK(write(b->master, "\033", 1) == 1);
       else
@@ -3304,7 +3319,7 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
     } else if (d->kind >= 3) {
       sl_queue_result_t result;
       CHECK(b->request.operation == SL_QUEUE_ABORT_EDIT);
-      if (d->cleanup_sync == SYNC_EVICT_METADATA)
+      if (metadata_changed(d))
         CHECK(!strcmp(b->revision, "v3") && b->aborts == 1);
       CHECK(b->calls == 4 + (d->cleanup_sync != SYNC_SNAPSHOT) +
                             (d->cleanup_sync == SYNC_PARTIAL_BEFORE_ACK) &&
@@ -3312,7 +3327,7 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
       memset(&result, 0, sizeof(result));
       result.request_id = b->request.request_id;
       CHECK(delayed_result(d, result.request_id, 0) == 0);
-      if (d->cleanup_sync == SYNC_EVICT_METADATA) {
+      if (metadata_changed(d)) {
         sl_queue_request_t offer = {0};
         offer.operation = SL_QUEUE_OFFER;
         offer.text = "next prompt";
@@ -3475,13 +3490,12 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
       if (cleanup_sync == SYNC_EVICTED || cleanup_sync == SYNC_EVICT_METADATA ||
           cleanup_sync == SYNC_EVICT_AFTER_ACK)
         CHECK(remove_delayed_item(d, 1) == SL_OK);
-      d->bridge.reject_sync = cleanup_sync == SYNC_REFUSED ||
-                              cleanup_sync == SYNC_EVICTED ||
-                              cleanup_sync == SYNC_EVICT_METADATA ||
-                              cleanup_sync == SYNC_EVICT_BEFORE_ACK ||
-                              cleanup_sync == SYNC_PARTIAL_BEFORE_ACK ||
-                              cleanup_sync == SYNC_EVICT_AFTER_ACK ||
-                              cleanup_sync == SYNC_EARLY_DELTA || settled;
+      d->bridge.reject_sync =
+          cleanup_sync == SYNC_REFUSED || cleanup_sync == SYNC_EVICTED ||
+          metadata_changed(d) || cleanup_sync == SYNC_EVICT_BEFORE_ACK ||
+          cleanup_sync == SYNC_PARTIAL_BEFORE_ACK ||
+          cleanup_sync == SYNC_EVICT_AFTER_ACK ||
+          cleanup_sync == SYNC_EARLY_DELTA || settled;
       d->phase = settled ? 4 : 11;
     } else {
       CHECK(delayed_result(d, d->original, kind >= 3) == 0);
@@ -4158,6 +4172,7 @@ int main(int argc, char **argv) {
          delayed_edit_case(3, SYNC_REMOVE_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_EVICTED) ||
          delayed_edit_case(3, SYNC_EVICT_METADATA) ||
+         delayed_edit_case(3, SYNC_EVICT_BEFORE_CANCEL) ||
          delayed_edit_case(3, SYNC_EVICT_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_PARTIAL_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_COMPLETE_BEFORE_ACK) ||

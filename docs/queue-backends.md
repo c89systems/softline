@@ -235,7 +235,9 @@ without another snapshot or an abort. A reconnect snapshot can predate
 resolution of an unknown acquisition, so that case still needs a fresh check.
 Before acknowledgement, either a removal delta or a replacement snapshot
 can evict an observed hold from a partial window without releasing it.
-Softline still requests one fresh snapshot. A matching
+Softline identifies the evicted hold by its edit token, even if metadata
+changed its revision before cancellation. It still requests one fresh
+snapshot after acknowledgement. A matching
 subscription update or reconnect snapshot releases the exact owned hold
 with `ABORT_EDIT`. If a metadata change advances the item's revision while
 its edit token stays the same, cancellation uses the current revision.

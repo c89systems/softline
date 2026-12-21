@@ -597,20 +597,15 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   return SL_OK;
 }
 
-/* Until BEGIN_EDIT is acknowledged, only the observed hold identifies
- * the acquisition. Afterwards the owner's result is authoritative. */
-static int matches_acquisition(const backend_pending_t *pending,
-                               const backend_entry_t *entry) {
+/* Metadata can advance the revision without replacing the hold. Eviction
+ * and cleanup follow the token even if cancellation comes after eviction. */
+static int matches_hold_token(const backend_pending_t *pending,
+                              const backend_entry_t *entry) {
   int accepted = !pending->pending && pending->status == SL_QUEUE_ACCEPTED;
-  const char *revision =
-      accepted ? pending->result_revision : pending->observed_revision;
   const char *edit_token =
       accepted ? pending->result_token : pending->observed_token;
-  /* Metadata can advance the revision without changing ownership. Abort
-   * that token at the current revision, but only open the exact edit. */
   return entry && entry->value.edit_token &&
-         !strcmp(entry->value.edit_token, edit_token) &&
-         (pending->abandoned || !strcmp(entry->value.revision, revision));
+         !strcmp(entry->value.edit_token, edit_token);
 }
 
 /* Prepare a complete replacement before changing the current editor/cache. */
@@ -743,8 +738,8 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
        * preserving proof of a prior replacement. */
       if (complete)
         pending->seen = 1;
-      else if (matches_acquisition(pending,
-                                   find(backend, pending->value.item_id))) {
+      else if (matches_hold_token(pending,
+                                  find(backend, pending->value.item_id))) {
         pending->seen = 0;
         pending->observed_revision[0] = 0;
         pending->observed_token[0] = 0;
@@ -768,7 +763,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (acquisition && same_item &&
         (!strcmp(change->entries[0].revision, pending->result_revision) ||
          (pending->abandoned &&
-          matches_acquisition(pending, entries + change->index))))
+          matches_hold_token(pending, entries + change->index))))
       pending->seen = 1;
     if (change->kind == SL_QUEUE_SNAPSHOT &&
         (acquisition || pending->sync_requested ||
@@ -1551,7 +1546,11 @@ pump:
         pending->value.operation != SL_QUEUE_BEGIN_EDIT)
       continue;
     entry = find(backend, pending->result_id);
-    if (!matches_acquisition(pending, entry)) {
+    /* Open only the acknowledged revision. ABORT_EDIT instead releases
+     * the same token at the item's current revision. */
+    if (!matches_hold_token(pending, entry) ||
+        (!pending->abandoned &&
+         strcmp(entry->value.revision, pending->result_revision))) {
       if (pending->seen) {
         (void)error(self, SL_ERROR_CONFLICT,
                     "backend item changed before editing could open");
