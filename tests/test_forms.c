@@ -757,11 +757,13 @@ static int focus_response(void *context, const sl_form_result_t *result) {
 
 enum boundary_kind {
   WITHDRAW_IDLE,
+  WITHDRAW_OPENER,
   WITHDRAW_NEXT_FORM,
   APPEND_WHILE_CYCLING,
   SUSPEND_PASTE,
   SUSPEND_PASTE_REACQUIRE,
   CANCEL_PASTE_REACQUIRE,
+  SUSPEND_ESCAPE,
   SUSPEND_PASTE_OPENER,
   TIMEOUT_PASTE_OPENER,
   CANCEL_PASTE_OPENER,
@@ -792,9 +794,9 @@ static int split_f9(sl_t *editor, sl_key_t key, void *context,
 }
 
 static int split_escape(enum boundary_kind kind) {
-  return kind == SUSPEND_PASTE_OPENER || kind == TIMEOUT_PASTE_OPENER ||
-         kind == CANCEL_PASTE_OPENER || kind == SUBMIT_PASTE_OPENER ||
-         kind == SUSPEND_F9;
+  return kind == SUSPEND_ESCAPE || kind == SUSPEND_PASTE_OPENER ||
+         kind == TIMEOUT_PASTE_OPENER || kind == CANCEL_PASTE_OPENER ||
+         kind == SUBMIT_PASTE_OPENER || kind == SUSPEND_F9;
 }
 
 static int cancel_chat_paste(enum boundary_kind kind) {
@@ -840,6 +842,8 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
   if (ch == '.')
     return SL_OK;
   CHECK(!strcmp(sl_buffer(editor), "start"));
+  if (input->kind == SUSPEND_ESCAPE)
+    return sl_suspend(editor);
   CHECK(sl_form_focus(input->host.provider) == SL_OK);
   if (submit_chat_paste(input->kind))
     return sl_submit(editor);
@@ -863,12 +867,19 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
   switch (input->phase++) {
   case 0:
     keys = input->kind == APPEND_WHILE_CYCLING     ? "draft\033a\033a"
+           : input->kind == WITHDRAW_OPENER        ? "draft\033a\033["
            : input->kind == CANCEL_PASTE_REACQUIRE ? "draft\033a\033[200~lost"
+           : input->kind == SUSPEND_ESCAPE         ? "start\033a"
            : opening                               ? "start"
            : paste                                 ? "\033[200~start"
                                                    : "draft\033a";
     break;
   case 1:
+    if (input->kind == WITHDRAW_OPENER) {
+      sl_form_close(host->provider);
+      host->provider = NULL;
+      return 0;
+    }
     if (input->kind == APPEND_WHILE_CYCLING) {
       CHECK(write(input->signal, "a", 1) == 1);
       return 0;
@@ -884,14 +895,15 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     if (paste) {
       if (opening || split) {
         struct pollfd ready = {input->slave, POLLIN, 0};
-        CHECK(write(host->master, "\033[20", 4) == 4);
+        size_t len = input->kind == SUSPEND_ESCAPE ? 1 : 4;
+        CHECK(write(host->master, "\033[20", len) == (ssize_t)len);
         CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
         /* With no watch, focus must wait even past the escape deadline. */
         if (input->kind == TIMEOUT_PASTE_OPENER)
           return sl_form_focus(host->provider);
         /* Dispatch one watch event per prefix byte, then end the read while
-         * waiting for the fifth byte of the delimiter. */
-        CHECK(write(input->signal, "....", 4) == 4);
+         * waiting for the next byte of the delimiter. */
+        CHECK(write(input->signal, "....", len) == (ssize_t)len);
       }
       CHECK(write(input->signal, "s", 1) == 1);
       return 0;
@@ -911,6 +923,12 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     host->provider = NULL;
     return 0;
   case 2:
+    if (input->kind == WITHDRAW_OPENER) {
+      /* Only an idle callback can finish this stale paste. The rest of
+       * the same burst also belongs to the withdrawn dialog. */
+      keys = "200~x\r\033[201~y\r";
+      break;
+    }
     if (input->kind == APPEND_WHILE_CYCLING) {
       /* Alt-A from the last question targeted the first confirmation
        * before the watch extended the list. Keep the following answer. */
@@ -943,7 +961,8 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
     break;
   case 3:
-    if (input->kind == CANCEL_PASTE_REACQUIRE) {
+    if (input->kind == CANCEL_PASTE_REACQUIRE ||
+        input->kind == WITHDRAW_OPENER) {
       keys = "!\r";
       break;
     }
@@ -959,7 +978,9 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     else if (cancel_chat_paste(input->kind) || submit_chat_paste(input->kind))
       CHECK(!*sl_buffer(editor));
     else
-      CHECK(!strcmp(sl_buffer(editor), split ? "start" : "startlx\nend"));
+      CHECK(!strcmp(sl_buffer(editor), split || input->kind == SUSPEND_ESCAPE
+                                           ? "start"
+                                           : "startlx\nend"));
     keys = "lx!\r";
     break;
   default:
@@ -988,15 +1009,16 @@ static int form_input_boundary(enum boundary_kind kind) {
   int reacquire =
       kind == SUSPEND_PASTE_REACQUIRE || kind == CANCEL_PASTE_REACQUIRE;
   int cycle = kind == WITHDRAW_NEXT_FORM || kind == APPEND_WHILE_CYCLING;
+  int withdraw_idle = kind == WITHDRAW_IDLE || kind == WITHDRAW_OPENER;
   int slave, signal[2], paste = boundary_paste(kind);
-  const char *expected = cancel_chat_paste(kind) || submit_chat_paste(kind)
-                             ? "!"
-                         : kind == SUSPEND_PASTE_DELIMITER ? "start!"
-                         : kind == TIMEOUT_PASTE_OPENER    ? "startlx!"
-                         : kind == SUSPEND_F9              ? "F9!"
-                         : paste                           ? "startlx\nend!"
-                         : kind == WITHDRAW_IDLE || cycle  ? "draft!"
-                                                           : "!";
+  const char *expected =
+      cancel_chat_paste(kind) || submit_chat_paste(kind)          ? "!"
+      : kind == SUSPEND_PASTE_DELIMITER || kind == SUSPEND_ESCAPE ? "start!"
+      : kind == TIMEOUT_PASTE_OPENER                              ? "startlx!"
+      : kind == SUSPEND_F9                                        ? "F9!"
+      : paste                  ? "startlx\nend!"
+      : withdraw_idle || cycle ? "draft!"
+                               : "!";
   sl_t *editor;
   char *line;
   CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
@@ -1040,13 +1062,20 @@ static int form_input_boundary(enum boundary_kind kind) {
           sl_last_readline_status(editor) == (cancel_chat_paste(kind)
                                                   ? SL_READLINE_CANCELLED
                                                   : SL_READLINE_SUSPENDED));
-  } else if (!paste && kind != WITHDRAW_IDLE && !cycle) {
+  } else if (!paste && !withdraw_idle && !cycle) {
     CHECK(!sl_readline(editor, "> ") &&
           sl_last_readline_status(editor) == SL_READLINE_CANCELLED);
     sl_form_close(input.host.provider);
     input.host.provider = NULL;
   }
-  if (reacquire) {
+  if (kind == SUSPEND_ESCAPE) {
+    /* A fresh opener follows the interrupted Escape. The pasted x must
+     * leave the confirmation active for the deliberate answer in phase 3. */
+    static const char burst[] = "\033[200~x\033[201~";
+    CHECK(write(input.host.master, burst, sizeof(burst) - 1) ==
+          (ssize_t)sizeof(burst) - 1);
+    input.phase = 3;
+  } else if (reacquire) {
     /* No stream owns raw mode here. Wait until the terminal has received
      * the suffix before allowing readline to reacquire the TTY. */
     static const char suffix[] = "lx\nend\033[201~";
@@ -1192,7 +1221,7 @@ static int read_focused_forms(int master, int slave, int commands,
   CHECK(sl_watch_add(editor, commands, SL_WATCH_READ, focus_watch, &host,
                      &watch) == SL_OK);
   line = sl_readline(editor, "> ");
-  CHECK(host.interrupts == (live_output ? 2 : 1));
+  CHECK(host.interrupts == (live_output ? 3 : 1));
   CHECK(line && !strcmp(line, "unzPASTExZXsent") && host.responses == 4);
   sl_free_string(editor, line);
   if (live_output) {
@@ -1409,9 +1438,9 @@ static int exercise_host_focus(struct form_screen *screen, int commands,
   CHECK(!expect_frame(screen, "[ Yes ]", "Conversion may change provider"));
   CHECK(!expect_row_tail_background(screen, "Convert the saved session?", 0));
   if (live_output) {
-    /* A fresh Escape starts a paste even after a stalled CSI. A separate
-     * unfinished CSI must also leave the interrupt binding reachable. */
-    static const char burst[] = "\033[200~x\033[201~\033[20\003";
+    /* A fresh Escape starts a paste even after a stalled CSI. Ctrl-C
+     * must reach its binding after both a partial CSI and a lone Escape. */
+    static const char burst[] = "\033[200~x\033[201~\033[20\003\033\003";
     CHECK(write(master, "\033[", 2) == 2);
     CHECK(!expect_idle_screen(screen));
     CHECK(write(master, burst, sizeof(burst) - 1) == sizeof(burst) - 1);
@@ -1551,6 +1580,7 @@ static int host_form_focus(int live_output) {
 
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
+  failures += form_input_boundary(WITHDRAW_OPENER);
   failures += fixed_width_dialog_resize(1);
   failures += fixed_width_dialog_resize(0);
   failures += form_input_boundary(WITHDRAW_NEXT_FORM);
@@ -1558,6 +1588,7 @@ int main(void) {
   failures += form_input_boundary(SUSPEND_PASTE);
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
   failures += form_input_boundary(CANCEL_PASTE_REACQUIRE);
+  failures += form_input_boundary(SUSPEND_ESCAPE);
   failures += form_input_boundary(SUSPEND_PASTE_OPENER);
   failures += form_input_boundary(TIMEOUT_PASTE_OPENER);
   failures += form_input_boundary(CANCEL_PASTE_OPENER);

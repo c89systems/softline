@@ -7559,13 +7559,10 @@ static ssize_t sl_read_key_part(sl_t *self, char *ch, size_t *prefix) {
    * still uses the normal bounded wait so it can dismiss a dialog. */
   n = impl->paste_begin_prefix > 1 ? sl_read_input_byte(self, ch, -1)
                                    : sl_read_escape_byte(self, ch);
-  /* Inside CSI these bytes start a new key. In particular, the Escape
-   * may be the first byte of a fresh bracketed paste. */
-  if (n == 1 && *prefix != 1 && (*ch == '\033' || *ch == SL_KEY_CTRL_C)) {
+  /* These bytes invalidate the current sequence even after just Escape.
+   * Decode them again as a new key, possibly the start of a paste. */
+  if (n == 1 && (*ch == '\033' || *ch == SL_KEY_CTRL_C))
     impl->input_lookahead = (unsigned char)*ch + 1;
-    impl->paste_begin_prefix = 0;
-    return 0;
-  }
   if (n == 1)
     *prefix = *prefix && *prefix < sizeof(opener) - 1 && *ch == opener[*prefix]
                   ? *prefix + 1
@@ -9075,9 +9072,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           impl->form_paste = SL_FORM_PASTE_NONE;
         else if (key == SL_KEY_PASTE_BEGIN)
           impl->form_paste = SL_FORM_PASTE_DISCARD;
+        /* A timeout inside an opener must service idle work without
+         * ending the drain. A consumed NUL also reads as SL_KEY_NONE. */
         if (key != SL_KEY_NONE ||
-            (!errno && !impl->request_submit && !impl->request_cancel &&
-             !impl->request_suspend))
+            (!impl->paste_begin_prefix && !errno && !impl->request_submit &&
+             !impl->request_cancel && !impl->request_suspend))
           continue;
       }
     }

@@ -106,9 +106,11 @@ The built-in editing keys are:
   a paste, Softline keeps unread bytes even if it must reacquire raw mode.
   A lone Escape keeps its normal timeout. Once `ESC [` arrives, a possible
   paste opener survives input timeouts and suspension. A fresh Escape
-  starts a new sequence and Ctrl-C retains its interrupt behavior.
+  starts a new sequence and Ctrl-C retains its interrupt behavior, even
+  when the read was suspended after the first Escape.
   An unfinished opener stops prompt simulation and delays automatic queue
-  delivery and host-requested form focus.
+  delivery and host-requested form focus. Idle callbacks continue while
+  Softline waits for the remaining bytes, including after a form closes.
   If the host cancels or submits a draft during the opener or payload,
   Softline discards the rest of that paste through its closing delimiter.
   A partial closing delimiter survives suspension and input timeouts.
