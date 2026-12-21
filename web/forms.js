@@ -194,9 +194,11 @@ export class FormPanel {
       form.pending = false;
       if (form === this.active) {
         this.wait(false);
-        if (field) this.fieldError(field, event.text || '', this.panel.contains(this.document.activeElement));
+        const focused = this.panel.contains(this.document.activeElement);
+        if (field) this.fieldError(field, event.text || '', focused);
         else {
           this.error.textContent = event.text || '';
+          if (focused && form.kind === 'Question') this.focusRequest(form);
           this.revealRequestError();
         }
       } else if (field) field.errorText = event.text || '';

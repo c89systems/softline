@@ -640,8 +640,18 @@ export async function runWebCompletionTests(source, completionSource, promptSour
         assert(ui.document.activeElement.selectionStart === 1 && ui.document.activeElement.selectionEnd === 3,
           'leaving on a preset lost the write-in selection');
       }
+      const selected = ui.document.activeElement;
       key('Enter');
       assert(results().length === 1 && results()[0].get('f_branch') === expected, 'wrong answer');
+      ui.event({ type: 'form_error', id, text: 'Choose another branch.' });
+      assert(ui.document.activeElement === selected, 'form rejection lost answer focus');
+      key(expected === 'Alpha' ? 'ArrowDown' : 'ArrowUp');
+      key('Enter');
+      assert(results().length === 2 && results()[1].get('f_branch') === (expected === 'Beta' ? 'Alpha' : 'Beta'),
+        'could not change and resubmit the rejected answer with the keyboard');
+      ui.prompt.focus();
+      ui.event({ type: 'form_error', id, text: 'Please retry.' });
+      assert(ui.document.activeElement === ui.prompt, 'late rejection stole chat focus');
     });
   }
   for (const [initial, height] of [['Option 1', 40], ['Option 24', 48], ['Option 24', 300], ['custom', 64]]) {

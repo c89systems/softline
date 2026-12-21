@@ -351,8 +351,10 @@ selected answer and stays with it when the question reopens.
 If the host rejects the whole request, the panel reveals the message
 without moving the surrounding conversation. On a choice question the
 message appears beside the selected answer, including when the operator
-reopens the question after a rejection. Selecting another answer or
-editing the write-in clears the previous rejection.
+reopens the question after a rejection. If keyboard focus is still in the
+panel, it returns to the answer so the operator can revise and resubmit it.
+Focus outside the panel stays where the operator moved it. Selecting
+another answer or editing the write-in clears the previous rejection.
 Cycling to another request preserves the write-in
 text and caret even when a preset is selected.
 Enter sends the selected label or typed answer as the field text.
