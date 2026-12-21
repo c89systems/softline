@@ -8948,7 +8948,6 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int idle_read = 0;
     int review_key, approval_edit;
     sl_review_target_t review = {0};
-    sl_prompt_id_t modal_target = 0;
     sl_prompt_id_t review_owner;
     int was_in_form, in_transcript;
     sl_completion_match_t completion;
@@ -9003,8 +9002,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       key = sl_read_paste_input(self, paste_bytes, &paste_len, &idle_read);
     else {
       sl_prompt_id_t offered = 0;
-      sl_prompt_id_t cycle_target;
-      unsigned long before = impl->prompt_queue.approval_epoch;
+      sl_review_target_t *cycle = &impl->escape_cycle;
       if (!in_transcript && !was_in_form && !impl->approval_edit) {
         if (impl->prompt_queue.approval_focused)
           review.id = impl->prompt_queue.approval_id;
@@ -9019,25 +9017,32 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
             offered = impl->prompt_queue.approval_id;
         }
       }
-      /* A watch can start a mutation during the read. Capture the target
-       * of a possible Alt-A before dispatching watches, even when idle. */
-      if (!in_transcript && !review_owner && !impl->approval_edit) {
-        if (was_in_form || impl->len)
-          modal_target = sl_next_review_approval(impl);
-        else if (!impl->forms)
-          review.inline_id = offered ? offered : sl_next_review_approval(impl);
+      /* Alt-A belongs to the destination at the first byte. A watch can
+       * suspend the decoder between Escape and 'a'. */
+      if (!impl->paste_begin_prefix) {
+        cycle->id = cycle->inline_id = 0;
+        cycle->epoch = impl->prompt_queue.approval_epoch;
+        cycle->next_form = sl_form_cycle_id(self);
+        if (!in_transcript && !review_owner && !impl->approval_edit) {
+          if (was_in_form || impl->len)
+            cycle->id = sl_next_review_approval(impl);
+          else if (!impl->forms)
+            cycle->inline_id =
+                offered ? offered : sl_next_review_approval(impl);
+        }
       }
-      cycle_target = review.inline_id ? review.inline_id : modal_target;
-      /* Keep the destination with the key across watch dispatch and replay. */
-      review.next_form = sl_form_cycle_id(self);
       key = sl_read_key(self, &idle_read);
       if (key == SL_KEY_ALT_E && offered)
         review.id = offered;
       /* Neither an inline offer nor a form cycle may redirect typeahead
        * to a new approval, even if it has the same item ID. */
       if (key == SL_KEY_ALT_A && !in_transcript && !impl->approval_edit) {
-        if (cycle_target) {
-          if (sl_review_target_changed(impl, cycle_target, before))
+        sl_prompt_id_t target = cycle->id ? cycle->id : cycle->inline_id;
+        review.id = cycle->id;
+        review.inline_id = cycle->inline_id;
+        review.next_form = cycle->next_form;
+        if (target) {
+          if (sl_review_target_changed(impl, target, cycle->epoch))
             impl->draining_dialog = 1;
         } else if (!!review.next_form != !!impl->forms ||
                    (was_in_form && sl_next_review_approval(impl)))
@@ -9093,11 +9098,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     review_key = key != SL_KEY_NONE;
     /* Modal and inline Alt-A both reserve the original FIFO revision.
      * The head can keep its ID across a replacement. */
-    if (key == SL_KEY_ALT_A) {
+    if (replayed && key == SL_KEY_ALT_A) {
       sl_prompt_id_t target = review.id ? review.id : review.inline_id;
-      if (!replayed)
-        review.id = modal_target;
-      else if (sl_review_target_changed(impl, target, review.epoch)) {
+      if (sl_review_target_changed(impl, target, review.epoch)) {
         sl_discard_review_input(impl);
         key = SL_KEY_NONE;
         errno = 0;

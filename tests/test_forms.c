@@ -764,6 +764,8 @@ enum boundary_kind {
   SUSPEND_PASTE_REACQUIRE,
   CANCEL_PASTE_REACQUIRE,
   SUSPEND_ESCAPE,
+  SUSPEND_CYCLE,
+  SUSPEND_REPLACED,
   SUSPEND_PASTE_OPENER,
   TIMEOUT_PASTE_OPENER,
   CANCEL_PASTE_OPENER,
@@ -793,8 +795,13 @@ static int split_f9(sl_t *editor, sl_key_t key, void *context,
   return sl_set_buffer(editor, "F9");
 }
 
+static int lone_escape(enum boundary_kind kind) {
+  return kind == SUSPEND_ESCAPE || kind == SUSPEND_CYCLE ||
+         kind == SUSPEND_REPLACED;
+}
+
 static int split_escape(enum boundary_kind kind) {
-  return kind == SUSPEND_ESCAPE || kind == SUSPEND_PASTE_OPENER ||
+  return lone_escape(kind) || kind == SUSPEND_PASTE_OPENER ||
          kind == TIMEOUT_PASTE_OPENER || kind == CANCEL_PASTE_OPENER ||
          kind == SUBMIT_PASTE_OPENER || kind == SUSPEND_F9;
 }
@@ -842,7 +849,7 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
   if (ch == '.')
     return SL_OK;
   CHECK(!strcmp(sl_buffer(editor), "start"));
-  if (input->kind == SUSPEND_ESCAPE)
+  if (lone_escape(input->kind))
     return sl_suspend(editor);
   CHECK(sl_form_focus(input->host.provider) == SL_OK);
   if (submit_chat_paste(input->kind))
@@ -895,7 +902,7 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
     if (paste) {
       if (opening || split) {
         struct pollfd ready = {input->slave, POLLIN, 0};
-        size_t len = input->kind == SUSPEND_ESCAPE ? 1 : 4;
+        size_t len = lone_escape(input->kind) ? 1 : 4;
         CHECK(write(host->master, "\033[20", len) == (ssize_t)len);
         CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
         /* With no watch, focus must wait even past the escape deadline. */
@@ -961,6 +968,13 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       keys = split ? "1~" : paste ? "lx\rend\033[201~" : "!\r";
     break;
   case 3:
+    if (input->kind == SUSPEND_CYCLE || input->kind == SUSPEND_REPLACED) {
+      CHECK(!strcmp(sl_buffer(editor), "start"));
+      CHECK(host->responses == (input->kind == SUSPEND_CYCLE));
+      /* Only a fresh shortcut may answer the replacement. */
+      keys = host->responses ? "!\r" : "\033alx!\r";
+      break;
+    }
     if (input->kind == CANCEL_PASTE_REACQUIRE ||
         input->kind == WITHDRAW_OPENER) {
       keys = "!\r";
@@ -1012,13 +1026,13 @@ static int form_input_boundary(enum boundary_kind kind) {
   int withdraw_idle = kind == WITHDRAW_IDLE || kind == WITHDRAW_OPENER;
   int slave, signal[2], paste = boundary_paste(kind);
   const char *expected =
-      cancel_chat_paste(kind) || submit_chat_paste(kind)          ? "!"
-      : kind == SUSPEND_PASTE_DELIMITER || kind == SUSPEND_ESCAPE ? "start!"
-      : kind == TIMEOUT_PASTE_OPENER                              ? "startlx!"
-      : kind == SUSPEND_F9                                        ? "F9!"
-      : paste                  ? "startlx\nend!"
-      : withdraw_idle || cycle ? "draft!"
-                               : "!";
+      cancel_chat_paste(kind) || submit_chat_paste(kind)     ? "!"
+      : kind == SUSPEND_PASTE_DELIMITER || lone_escape(kind) ? "start!"
+      : kind == TIMEOUT_PASTE_OPENER                         ? "startlx!"
+      : kind == SUSPEND_F9                                   ? "F9!"
+      : paste                                                ? "startlx\nend!"
+      : withdraw_idle || cycle                               ? "draft!"
+                                                             : "!";
   sl_t *editor;
   char *line;
   CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
@@ -1068,7 +1082,17 @@ static int form_input_boundary(enum boundary_kind kind) {
     sl_form_close(input.host.provider);
     input.host.provider = NULL;
   }
-  if (kind == SUSPEND_ESCAPE) {
+  if (kind == SUSPEND_CYCLE || kind == SUSPEND_REPLACED) {
+    /* Finish Alt-A with a buffered answer. A reused request ID is a
+     * different destination even if its message is identical. */
+    CHECK(write(input.host.master, "alx", 3) == 3);
+    if (kind == SUSPEND_REPLACED) {
+      sl_form_close(input.host.provider);
+      CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
+                         &input.host.provider) == SL_OK);
+    }
+    input.phase = 3;
+  } else if (kind == SUSPEND_ESCAPE) {
     /* A fresh opener follows the interrupted Escape. The pasted x must
      * leave the confirmation active for the deliberate answer in phase 3. */
     static const char burst[] = "\033[200~x\033[201~";
@@ -1589,6 +1613,8 @@ int main(void) {
   failures += form_input_boundary(SUSPEND_PASTE_REACQUIRE);
   failures += form_input_boundary(CANCEL_PASTE_REACQUIRE);
   failures += form_input_boundary(SUSPEND_ESCAPE);
+  failures += form_input_boundary(SUSPEND_CYCLE);
+  failures += form_input_boundary(SUSPEND_REPLACED);
   failures += form_input_boundary(SUSPEND_PASTE_OPENER);
   failures += form_input_boundary(TIMEOUT_PASTE_OPENER);
   failures += form_input_boundary(CANCEL_PASTE_OPENER);

@@ -140,6 +140,15 @@ typedef struct sl_history_search {
   char *prompt;
 } sl_history_search_t;
 
+typedef struct {
+  sl_prompt_id_t id;
+  sl_queue_request_id_t recovery;
+  unsigned long epoch;
+  unsigned int focus_epoch;
+  sl_prompt_id_t inline_id;
+  unsigned long next_form;
+} sl_review_target_t;
+
 typedef struct sl_impl {
   sl_form_live_t *forms, *form, *form_focus_pending;
   unsigned long form_serial;
@@ -234,6 +243,7 @@ typedef struct sl_impl {
   char *history_edit;
   int bracketed_paste;
   size_t paste_begin_prefix, paste_end_prefix;
+  sl_review_target_t escape_cycle;
   int cursor_hidden;
   int rendered_rows;
   int rendered_dialog;
@@ -347,14 +357,6 @@ int sl_backend_item_pending(const sl_impl_t *impl);
 int sl_backend_reading_paste(const sl_impl_t *impl);
 int sl_backend_has_keys(const sl_impl_t *impl);
 int sl_backend_review_pending(const sl_impl_t *impl);
-typedef struct {
-  sl_prompt_id_t id;
-  sl_queue_request_id_t recovery;
-  unsigned long epoch;
-  unsigned int focus_epoch;
-  sl_prompt_id_t inline_id;
-  unsigned long next_form;
-} sl_review_target_t;
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
                         int binding_done, sl_review_target_t review);
 int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
