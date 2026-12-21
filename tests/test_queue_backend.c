@@ -57,6 +57,7 @@ enum sync_outcome {
   SYNC_EVICTED,
   SYNC_EVICT_BEFORE_ACK,
   SYNC_PARTIAL_BEFORE_ACK,
+  SYNC_COMPLETE_BEFORE_ACK,
   SYNC_EVICT_AFTER_ACK
 };
 
@@ -3286,14 +3287,15 @@ static int delayed_step(sl_t *sl, struct delayed *d) {
     CHECK(!draft.id && !*sl_buffer(sl));
     if (d->cleanup_sync == SYNC_EARLY_DELTA ||
         d->cleanup_sync == SYNC_HOLD_BEFORE_ACK ||
+        d->cleanup_sync == SYNC_COMPLETE_BEFORE_ACK ||
         d->cleanup_sync == SYNC_REMOVE_BEFORE_ACK) {
       sl_queue_request_t offer = {0};
       sl_queue_backend_info_t info;
       CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count &&
             !b->aborts);
+      /* No extra synchronization is needed after a definitive removal. */
       if (d->cleanup_sync != SYNC_EARLY_DELTA)
-        CHECK(b->calls ==
-              3); /* The ordered updates already settled the hold. */
+        CHECK(b->calls == 3 + (d->cleanup_sync == SYNC_COMPLETE_BEFORE_ACK));
       offer.operation = SL_QUEUE_OFFER;
       offer.text = "next prompt";
       CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
@@ -3419,6 +3421,7 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
     if (cleanup_sync != SYNC_SNAPSHOT) {
       sl_queue_result_t acquired = {0};
       int settled = cleanup_sync == SYNC_HOLD_BEFORE_ACK ||
+                    cleanup_sync == SYNC_COMPLETE_BEFORE_ACK ||
                     cleanup_sync == SYNC_REMOVE_BEFORE_ACK;
       if (cleanup_sync == SYNC_REMOVE_BEFORE_ACK) {
         /* No owned hold or request tag was ever visible. The complete
@@ -3433,18 +3436,20 @@ static int delayed_edit_case(int kind, enum sync_outcome cleanup_sync) {
         CHECK(!delayed_result(d, 0, 1));
         CHECK(remove_delayed_item(d, 1) == SL_OK);
       }
-      if (cleanup_sync == SYNC_PARTIAL_BEFORE_ACK) {
+      if (cleanup_sync == SYNC_PARTIAL_BEFORE_ACK ||
+          cleanup_sync == SYNC_COMPLETE_BEFORE_ACK) {
         sl_queue_request_t sync = {0};
         sl_queue_result_t result = {0};
-        sl_queue_change_t partial = {0};
-        CHECK(!delayed_result(d, 0, 1));
+        sl_queue_change_t view = {0};
+        if (cleanup_sync == SYNC_PARTIAL_BEFORE_ACK)
+          CHECK(!delayed_result(d, 0, 1));
         sync.operation = SL_QUEUE_SYNCHRONIZE;
         CHECK(sl_queue_backend_request(d->bridge.sl, &sync,
                                        &result.request_id) == SL_OK);
-        partial.kind = SL_QUEUE_SNAPSHOT;
-        partial.revision = "q3";
-        partial.total_count = 1;
-        CHECK(sl_queue_backend_update(d->bridge.sl, &partial) == SL_OK);
+        view.kind = SL_QUEUE_SNAPSHOT;
+        view.revision = cleanup_sync == SYNC_PARTIAL_BEFORE_ACK ? "q3" : "q2";
+        view.total_count = cleanup_sync == SYNC_PARTIAL_BEFORE_ACK;
+        CHECK(sl_queue_backend_update(d->bridge.sl, &view) == SL_OK);
         ++d->version;
         CHECK(sl_queue_backend_result(d->bridge.sl, &result) == SL_OK);
       }
@@ -4142,6 +4147,7 @@ int main(int argc, char **argv) {
          delayed_edit_case(3, SYNC_EVICTED) ||
          delayed_edit_case(3, SYNC_EVICT_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_PARTIAL_BEFORE_ACK) ||
+         delayed_edit_case(3, SYNC_COMPLETE_BEFORE_ACK) ||
          delayed_edit_case(3, SYNC_EVICT_AFTER_ACK) ||
          recover_saved_edit(0, APPROVAL_AFTER_METADATA, SYNC_REJECTED) ||
          recover_saved_edit(0, APPROVAL_AFTER_REPLACEMENT, SYNC_REJECTED) ||

@@ -726,19 +726,20 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     int acquisition = pending->value.operation == SL_QUEUE_BEGIN_EDIT;
     int same_item = changed_item && (acquisition || pending->want_approve) &&
                     !strcmp(changed_item, pending->value.item_id);
-    /* A partial snapshot before acceptance can evict an observed hold
-     * just like a REMOVE delta. A fresh post-acceptance snapshot still
-     * reconciles the acquisition below. */
-    int evicted = acquisition && change->kind == SL_QUEUE_SNAPSHOT &&
-                  count < change->total_count &&
-                  (pending->pending || pending->status == SL_QUEUE_UNKNOWN) &&
+    /* A reconnect snapshot can predate resolution of an UNKNOWN request.
+     * Only the original subscription can prove removal before acceptance.
+     * A partial window can hide an observed hold on either connection. */
+    int complete = count == change->total_count;
+    int missing = acquisition && change->kind == SL_QUEUE_SNAPSHOT &&
+                  (pending->pending ||
+                   (!complete && pending->status == SL_QUEUE_UNKNOWN)) &&
                   !find_entry(entries, count, pending->value.item_id);
-    if (evicted ||
+    if (missing ||
         (acquisition && same_item && change->kind == SL_QUEUE_REMOVE)) {
       /* A complete view proves removal even before BEGIN_EDIT returns.
        * Eviction only hides a hold. Forget the evicted observation while
        * preserving proof of a prior replacement. */
-      if (count == change->total_count)
+      if (complete)
         pending->seen = 1;
       else if (matches_acquisition(pending,
                                    find(backend, pending->value.item_id))) {

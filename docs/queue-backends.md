@@ -227,9 +227,11 @@ if the backend acknowledges the operation midway through the paste.
 Producer output continues directly to the terminal. Cancelling clears
 the deferred edit intent and releases a hold acknowledged after cancellation;
 it cannot reopen the cancelled editor. If synchronization fails before the
-hold arrives, Softline retains the acquisition for cleanup. If a complete
-queue view reports the item removed before acknowledgement, Softline frees
-the slot on acceptance without requesting a snapshot or sending an abort.
+hold arrives, Softline retains the acquisition for cleanup. On the original
+subscription, a removal delta or a complete snapshot can prove the item
+is gone before acknowledgement. Softline then frees the slot on acceptance
+without another snapshot or an abort. A reconnect snapshot can predate
+resolution of an unknown acquisition, so that case still needs a fresh check.
 Before acknowledgement, either a removal delta or a replacement snapshot
 can evict an observed hold from a partial window without releasing it.
 Softline still requests one fresh snapshot. A matching
