@@ -149,6 +149,14 @@ typedef struct {
   unsigned long next_form;
 } sl_review_target_t;
 
+/* The first byte fixes the available targets. The completed shortcut
+ * selects one of them before any deferred key is queued. */
+typedef struct {
+  sl_review_target_t target;
+  sl_prompt_id_t offered, modal;
+  unsigned long cycle_epoch;
+} sl_review_input_t;
+
 typedef struct sl_impl {
   sl_form_live_t *forms, *form, *form_focus_pending;
   unsigned long form_serial;
@@ -243,7 +251,7 @@ typedef struct sl_impl {
   char *history_edit;
   int bracketed_paste;
   size_t paste_begin_prefix, paste_end_prefix;
-  sl_review_target_t escape_cycle;
+  sl_review_input_t review_input;
   int cursor_hidden;
   int rendered_rows;
   int rendered_dialog;

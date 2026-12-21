@@ -781,6 +781,71 @@ static void local_review_idle(sl_t *sl, void *context) {
   (void)local_review_step(sl, context);
 }
 
+static int split_edit_watch(sl_t *sl, const sl_watch_event_t *event,
+                            void *context) {
+  struct ui *state = context;
+  char ch;
+  REQUIRE(read(event->fd, &ch, 1) == 1);
+  if (ch == 's')
+    return sl_suspend(sl);
+  REQUIRE(send_keys(state, "\033eZ"));
+  return SL_OK;
+}
+
+static void split_edit_idle(sl_t *sl, void *context) {
+  struct local_review *review = context;
+  /* Let the inline offer appear, then suspend while reading the 'e'. */
+  if (!review->ui.phase++ && write(review->wake, ".s", 2) == 2)
+    return;
+  (void)sl_suspend(sl);
+}
+
+static int suspended_inline_edit(int replace) {
+  struct local_review review = {0};
+  struct ui *state = &review.ui;
+  struct winsize size = {24, 80, 0, 0};
+  sl_prompt_queue_entry_info_t draft;
+  sl_config_t config;
+  sl_watch_id_t watch;
+  sl_t *sl;
+  int slave, signal[2];
+  CHECK(!openpty(&state->master, &slave, NULL, NULL, &size));
+  CHECK(!pipe(signal));
+  review.wake = signal[1];
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  config.prompt_queue = 1;
+  sl = sl_create_with_config(&config);
+  CHECK(sl && sl_output_stream_begin(sl) == SL_OK);
+  CHECK(sl_prompt_queue_append(sl, "first", 1, &state->id) == SL_OK);
+  CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, split_edit_watch, state,
+                     &watch) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, split_edit_idle, &review) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  if (replace)
+    CHECK(sl_prompt_queue_replace(sl, 0, "replacement") == SL_OK);
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(!state->failed && sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
+  if (replace) {
+    CHECK(!draft.id && !*sl_buffer(sl));
+    CHECK(send_keys(state, "\033e!"));
+    CHECK(!sl_readline(sl, "> ") &&
+          sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+    CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
+  }
+  CHECK(draft.id == state->id && draft.held);
+  CHECK(!strcmp(sl_buffer(sl), replace ? "replacement!" : "firstZ"));
+  CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(state->master);
+  close(slave);
+  close(signal[0]);
+  close(signal[1]);
+  return 0;
+}
+
 static int local_review_release(enum release_time when, int native) {
   struct local_review review = {0};
   struct ui *state = &review.ui;
@@ -849,6 +914,7 @@ int main(int argc, char **argv) {
   }
   if (argc > 1)
     return run(!strcmp(argv[1], "clear") ? AUTO_CLEAR : APPROVE, 0, 80);
+  CHECK(!suspended_inline_edit(0) && !suspended_inline_edit(1));
   {
     int failures = 0;
     for (native = 0; native < 2; native++)

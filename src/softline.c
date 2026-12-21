@@ -8724,6 +8724,38 @@ static int sl_wait_for_queue_key(const sl_impl_t *impl, int key,
            sl_prompt_is_empty(impl)));
 }
 
+static sl_review_input_t sl_capture_review_input(sl_t *self, int in_transcript,
+                                                 sl_prompt_id_t owner) {
+  sl_impl_t *impl = sl_impl(self);
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  sl_review_input_t input = {0};
+  input.target.epoch = queue->approval_rendered_epoch;
+  input.target.focus_epoch = queue->rendered_focus_epoch;
+  if (in_transcript || impl->approval_edit)
+    return input;
+  if (!impl->form) {
+    if (queue->approval_focused)
+      input.target.id = queue->approval_id;
+    if (!impl->len && !impl->history_search_active && !queue->editing.info.id) {
+      input.target.recovery = sl_backend_required_recovery(impl);
+      if (input.target.recovery && sl_prompt_held_index(impl, 0) < 0)
+        input.target.recovery = 0;
+      if (!input.target.recovery)
+        input.offered = queue->approval_id;
+    }
+  }
+  input.cycle_epoch = queue->approval_epoch;
+  input.target.next_form = sl_form_cycle_id(self);
+  if (!owner) {
+    if (impl->form || impl->len)
+      input.modal = sl_next_review_approval(impl);
+    else if (!impl->forms)
+      input.target.inline_id =
+          input.offered ? input.offered : sl_next_review_approval(impl);
+  }
+  return input;
+}
+
 static int sl_same_approval(const sl_impl_t *impl, sl_review_target_t review) {
   const sl_prompt_queue_t *queue = &impl->prompt_queue;
   return review.id && review.id == queue->approval_id &&
@@ -9001,48 +9033,23 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
              (waiting_edit && sl_backend_reading_paste(impl)))
       key = sl_read_paste_input(self, paste_bytes, &paste_len, &idle_read);
     else {
-      sl_prompt_id_t offered = 0;
-      sl_review_target_t *cycle = &impl->escape_cycle;
-      if (!in_transcript && !was_in_form && !impl->approval_edit) {
-        if (impl->prompt_queue.approval_focused)
-          review.id = impl->prompt_queue.approval_id;
-        if (!impl->len && !impl->history_search_active &&
-            !impl->prompt_queue.editing.info.id) {
-          /* Only replace the built-in approval shortcut. With no held
-           * item the host's normal bindings and edit key still apply. */
-          review.recovery = sl_backend_required_recovery(impl);
-          if (review.recovery && sl_prompt_held_index(impl, 0) < 0)
-            review.recovery = 0;
-          if (!review.recovery)
-            offered = impl->prompt_queue.approval_id;
-        }
-      }
-      /* Alt-A belongs to the destination at the first byte. A watch can
-       * suspend the decoder between Escape and 'a'. */
-      if (!impl->paste_begin_prefix) {
-        cycle->id = cycle->inline_id = 0;
-        cycle->epoch = impl->prompt_queue.approval_epoch;
-        cycle->next_form = sl_form_cycle_id(self);
-        if (!in_transcript && !review_owner && !impl->approval_edit) {
-          if (was_in_form || impl->len)
-            cycle->id = sl_next_review_approval(impl);
-          else if (!impl->forms)
-            cycle->inline_id =
-                offered ? offered : sl_next_review_approval(impl);
-        }
-      }
+      /* A watch can suspend the decoder between Escape and the letter.
+       * Resuming the same key must not adopt a newly painted approval. */
+      const sl_review_input_t *input = &impl->review_input;
+      if (!impl->paste_begin_prefix)
+        impl->review_input =
+            sl_capture_review_input(self, in_transcript, review_owner);
+      review = input->target;
       key = sl_read_key(self, &idle_read);
-      if (key == SL_KEY_ALT_E && offered)
-        review.id = offered;
+      if (key == SL_KEY_ALT_E && input->offered)
+        review.id = input->offered;
       /* Neither an inline offer nor a form cycle may redirect typeahead
        * to a new approval, even if it has the same item ID. */
       if (key == SL_KEY_ALT_A && !in_transcript && !impl->approval_edit) {
-        sl_prompt_id_t target = cycle->id ? cycle->id : cycle->inline_id;
-        review.id = cycle->id;
-        review.inline_id = cycle->inline_id;
-        review.next_form = cycle->next_form;
+        sl_prompt_id_t target = input->modal ? input->modal : review.inline_id;
+        review.id = input->modal;
         if (target) {
-          if (sl_review_target_changed(impl, target, cycle->epoch))
+          if (sl_review_target_changed(impl, target, input->cycle_epoch))
             impl->draining_dialog = 1;
         } else if (!!review.next_form != !!impl->forms ||
                    (was_in_form && sl_next_review_approval(impl)))

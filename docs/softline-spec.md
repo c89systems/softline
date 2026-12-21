@@ -330,7 +330,10 @@ Alt-Y approves and Alt-N rejects
 (case-insensitive), only while focused. Enter never answers an approval;
 arrow keys retain ordinary editor/history behavior. Escape or Alt-A returns
 focus to the ordinary input without answering. Alt-E edits the full offered
-entry with either focus state, even if newer entries exist. When a rejected
+entry with either focus state, even if newer entries exist. If a watch
+suspends input between Escape and `e`, the shortcut keeps the original
+offer and revision. Replacing the offer discards the shortcut and its
+buffered input. A fresh Alt-E can edit the replacement. When a rejected
 draft occupies the last backend request slot, the unfocused queue shows the
 held count and Alt-E recovers the draft into an empty editor. The inline
 offer can resume once capacity and an empty editor are available.
