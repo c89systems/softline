@@ -1063,7 +1063,7 @@ static int form_input_boundary(enum boundary_kind kind) {
   input.kind = kind;
   sl_config_init(&config);
   config.input_fd = config.output_fd = slave;
-  config.prompt_queue = kind == QUEUE_CHAT_PASTE;
+  config.prompt_queue = kind == QUEUE_CHAT_PASTE || kind == SUBMIT_PASTE_OPENER;
   editor = sl_create_with_config(&config);
   CHECK(editor && (reacquire || sl_output_stream_begin(editor) == SL_OK));
   if (kind == SUSPEND_F9)
@@ -1140,6 +1140,16 @@ static int form_input_boundary(enum boundary_kind kind) {
     input.phase = 3;
   }
   input.resumed = 1;
+  if (kind == SUBMIT_PASTE_OPENER) {
+    /* A queued turn becomes eligible between reads. The next read must
+     * reach the idle callback that supplies the rest of the paste first. */
+    sl_prompt_source_t source;
+    CHECK(sl_prompt_queue_append(editor, "queued", 0, NULL) == SL_OK);
+    line = sl_next_prompt(editor, "> ", &source);
+    CHECK(input.phase == 3 && line && !strcmp(line, "queued") &&
+          source == SL_PROMPT_SOURCE_QUEUED);
+    sl_free_string(editor, line);
+  }
   line = sl_readline(editor, "> ");
   CHECK(!input.failed && line && !strcmp(line, expected) &&
         input.host.responses == (paste || cycle));

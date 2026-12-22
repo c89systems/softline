@@ -83,9 +83,9 @@ live scroll regions, status lines, and spinners are off; the theme is
   preserved; original flags are restored on release.
 - `sl:next_prompt([prompt])` returns `line, source, id`. The ID is zero for a
   direct draft without queued origin. With the native local queue, automatic
-  delivery
-  dispatches FIFO entries before opening an editor; manual delivery retains
-  them for explicit take or Alt-Enter promotion. `source` is
+  delivery waits for any unfinished paste before dispatching FIFO entries.
+  Manual delivery retains them for explicit take or Alt-Enter promotion.
+  `source` is
   `PROMPT_SOURCE_QUEUED`, `PROMPT_SOURCE_DIRECT`, or
   `PROMPT_SOURCE_PROMOTED`. On interactive handles it retains terminal input
   ownership between results; `close()` restores the terminal. On no result it

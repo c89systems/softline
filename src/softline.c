@@ -1274,6 +1274,14 @@ static int sl_paste_in_progress(const sl_impl_t *impl) {
          impl->bracketed_paste || sl_backend_reading_paste(impl);
 }
 
+/* Keep eligible work scheduled while a paste finishes, including when
+ * the next prompt starts in the middle of a delimiter. */
+static int sl_prompt_queue_dispatch_index(const sl_impl_t *impl) {
+  if (impl->prompt_queue.editing.info.id || sl_paste_in_progress(impl))
+    return -1;
+  return sl_prompt_queue_first_queued(&impl->prompt_queue);
+}
+
 /* Ending a chat draft does not end a focused form's edit. An unfinished
  * opener blocks focus changes, and closing the form drains its input. */
 static void sl_finish_chat_paste(sl_impl_t *impl) {
@@ -7325,13 +7333,11 @@ retry:
   if ((timeout_ms <= 0 || deadline_valid) && image_wait.timeout_ms >= 0 &&
       (poll_timeout_ms < 0 || image_wait.timeout_ms < poll_timeout_ms))
     poll_timeout_ms = image_wait.timeout_ms;
-  if (poll_timeout_ms < 0 &&
-      ((impl->request_queue_dispatch && !impl->len &&
-        !impl->prompt_queue.editing.info.id && !impl->history_search_active &&
-        !sl_paste_in_progress(impl) &&
-        sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) ||
-       (!impl->prompt_queue.approval_id &&
-        sl_prompt_approval_index(impl, 0) >= 0)))
+  if (poll_timeout_ms < 0 && ((impl->request_queue_dispatch && !impl->len &&
+                               !impl->history_search_active &&
+                               sl_prompt_queue_dispatch_index(impl) >= 0) ||
+                              (!impl->prompt_queue.approval_id &&
+                               sl_prompt_approval_index(impl, 0) >= 0)))
     poll_timeout_ms = 0;
   if ((poll_timeout_ms < 0 || poll_timeout_ms > SL_UI_TICK_CADENCE_MS) &&
       (impl->terminal_children || impl->idle_callback ||
@@ -8979,7 +8985,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     char paste_bytes[8];
     size_t paste_len;
     int key;
-    int queue_key_checked = 0;
+    int queue_key_checked = 0, dispatch_index;
     int replayed = 0, waiting_edit;
     int deferred_input = 0;
     int binding_done = 0;
@@ -9291,12 +9297,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * idle iteration. */
     if (key == SL_KEY_NONE && queue_dispatch && impl->request_queue_dispatch &&
         !sl_image_pending(impl) && impl->len == 0 &&
-        !impl->prompt_queue.editing.info.id && !impl->history_search_active &&
-        !sl_paste_in_progress(impl) && !impl->control_x_pending &&
-        sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) {
-      queued = sl_prompt_queue_deliver_raw(
-          &impl->prompt_queue,
-          sl_prompt_queue_first_queued(&impl->prompt_queue));
+        !impl->history_search_active && !impl->control_x_pending &&
+        (dispatch_index = sl_prompt_queue_dispatch_index(impl)) >= 0) {
+      queued = sl_prompt_queue_deliver_raw(&impl->prompt_queue, dispatch_index);
       if (!queued) {
         sl_set_error(self, "failed to dispatch queued prompt");
         failed = 1;
@@ -10198,6 +10201,7 @@ static char *sl_next_prompt_method(sl_t *self, const char *prompt,
                                    sl_prompt_source_t *source) {
   sl_impl_t *impl;
   char *result;
+  int index;
   if (source)
     *source = SL_PROMPT_SOURCE_NONE;
   impl = sl_impl(self);
@@ -10205,10 +10209,8 @@ static char *sl_next_prompt_method(sl_t *self, const char *prompt,
     return NULL;
   impl->prompt_queue.last_id = 0;
   if (sl_prompt_queue_enabled(impl) && !impl->readline_suspended &&
-      !impl->prompt_queue.editing.info.id &&
-      sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) {
-    result = sl_prompt_queue_deliver_raw(
-        &impl->prompt_queue, sl_prompt_queue_first_queued(&impl->prompt_queue));
+      (index = sl_prompt_queue_dispatch_index(impl)) >= 0) {
+    result = sl_prompt_queue_deliver_raw(&impl->prompt_queue, index);
     if (!result) {
       sl_set_error(self, "failed to dequeue prompt");
       sl_set_readline_status(self, SL_READLINE_ERROR);

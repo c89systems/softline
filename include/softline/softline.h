@@ -1586,8 +1586,9 @@ char *sl_readline(sl_t *self, const char *prompt);
 
 /*
  * Return the next application prompt. Automatic delivery returns queued prompts
- * FIFO without entering the terminal editor and sets *source to
- * SL_PROMPT_SOURCE_QUEUED. Manual delivery always opens the editor while
+ * FIFO and sets *source to SL_PROMPT_SOURCE_QUEUED. It waits for any
+ * unfinished paste, including a partial opening delimiter, before delivery.
+ * Manual delivery always opens the editor while
  * retaining queued entries. Queued-turns cancellation retains drafts and
  * stops automatic release until a direct submit or Alt-Enter promotion. A
  * queued-turns Alt-Enter promotion sets *source to SL_PROMPT_SOURCE_PROMOTED.
