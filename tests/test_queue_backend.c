@@ -4278,10 +4278,13 @@ static void enqueue_during_paste(sl_t *sl, void *context) {
 }
 
 enum paste_suffix { PASTE, RESUMED_PASTE, F9, RESUMED_F9 };
+enum paste_draft { PREFIX, FULL_QUEUE, EMPTY_DRAFT, SPACES };
 
-static int direct_paste_enqueue(int remote, int full, int split,
+static int direct_paste_enqueue(int remote, enum paste_draft draft, int split,
                                 enum paste_suffix suffix) {
   static const char payload[] = "\033[200~tail\033[201~!";
+  int full = draft == FULL_QUEUE;
+  int empty = draft == EMPTY_DRAFT || draft == SPACES;
   int timeout = suffix == RESUMED_PASTE || suffix == RESUMED_F9;
   int f9 = suffix == F9 || suffix == RESUMED_F9;
   struct bridge bridge = {0};
@@ -4319,7 +4322,13 @@ static int direct_paste_enqueue(int remote, int full, int split,
                      &watch) == SL_OK);
   CHECK(sl_bind_key(sl, SL_KEY_F9, paste_f9, &paste) == SL_OK);
   CHECK(sl_set_idle_callback(sl, enqueue_during_paste, &paste) == SL_OK);
-  if (!split) {
+  if (empty) {
+    /* Enqueue after the opener, before any non-whitespace arrives. */
+    CHECK(write(paste.master, payload, 6) == 6);
+    if (draft == SPACES)
+      CHECK(write(paste.master, "  ", 2) == 2);
+    paste.before = "!";
+  } else if (!split) {
     CHECK(write(paste.master, "\033[200~prefix", 12) == 12);
   } else {
     CHECK(write(paste.master, "prefix", 6) == 6);
@@ -4330,18 +4339,25 @@ static int direct_paste_enqueue(int remote, int full, int split,
   }
   CHECK(!sl_readline(sl, "> ") &&
         sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
-  CHECK(paste.status == (full ? SL_ERROR_FULL : SL_OK));
-  CHECK(paste.f9 == f9);
-  CHECK(!strcmp(sl_buffer(sl), full ? (f9 ? "prefix!" : "prefixtail!") : "!"));
-  if (remote) {
-    CHECK(bridge.calls == 1 && bridge.request.operation == SL_QUEUE_OFFER &&
-          !strcmp(bridge.text, full ? "existing" : "prefix"));
+  if (empty) {
+    CHECK(paste.status == SL_ERROR_INVALID && !bridge.calls &&
+          !sl_prompt_queue_count(sl));
+    CHECK(!strcmp(sl_buffer(sl), draft == SPACES ? "  tail!" : "tail!"));
   } else {
-    char *text;
-    CHECK(sl_prompt_queue_count(sl) == 1 &&
-          sl_prompt_queue_peek(sl, 0, &text) == SL_OK);
-    CHECK(!strcmp(text, full ? "existing" : "prefix"));
-    sl_free_string(sl, text);
+    CHECK(paste.status == (full ? SL_ERROR_FULL : SL_OK));
+    CHECK(paste.f9 == f9);
+    CHECK(
+        !strcmp(sl_buffer(sl), full ? (f9 ? "prefix!" : "prefixtail!") : "!"));
+    if (remote) {
+      CHECK(bridge.calls == 1 && bridge.request.operation == SL_QUEUE_OFFER &&
+            !strcmp(bridge.text, full ? "existing" : "prefix"));
+    } else {
+      char *text;
+      CHECK(sl_prompt_queue_count(sl) == 1 &&
+            sl_prompt_queue_peek(sl, 0, &text) == SL_OK);
+      CHECK(!strcmp(text, full ? "existing" : "prefix"));
+      sl_free_string(sl, text);
+    }
   }
   sl_destroy(sl);
   close(signal[0]);
@@ -4382,16 +4398,19 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "large-edit"))
     return delayed_edit(5);
   if (argc == 2 && !strcmp(argv[1], "paste")) {
-    int remote, full, split, failures = 0;
+    int remote, split, failures = 0;
+    enum paste_draft draft;
     for (remote = 0; remote <= 1; ++remote) {
-      for (full = 0; full <= 1; ++full) {
+      failures += direct_paste_enqueue(remote, EMPTY_DRAFT, 0, PASTE);
+      failures += direct_paste_enqueue(remote, SPACES, 0, PASTE);
+      for (draft = PREFIX; draft <= FULL_QUEUE; ++draft) {
         /* Zero enqueues inside the payload. The other positions split
          * ESC[200~ after each byte. ESC[20 can also resolve to F9. */
         for (split = 0; split <= 5; ++split)
-          failures += direct_paste_enqueue(remote, full, split, PASTE);
-        failures += direct_paste_enqueue(remote, full, 4, RESUMED_PASTE);
-        failures += direct_paste_enqueue(remote, full, 4, F9);
-        failures += direct_paste_enqueue(remote, full, 4, RESUMED_F9);
+          failures += direct_paste_enqueue(remote, draft, split, PASTE);
+        failures += direct_paste_enqueue(remote, draft, 4, RESUMED_PASTE);
+        failures += direct_paste_enqueue(remote, draft, 4, F9);
+        failures += direct_paste_enqueue(remote, draft, 4, RESUMED_F9);
       }
     }
     return failures;

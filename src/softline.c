@@ -11024,16 +11024,6 @@ static int sl_prompt_queue_clear_method(sl_t *self) {
 static int sl_prompt_queue_enqueue_local(sl_t *self, sl_impl_t *impl) {
   int rc, managed_edit;
   char *text;
-  if (sl_prompt_queue_require_enabled(self, impl) != SL_OK)
-    return SL_ERROR_INVALID;
-  if (impl->active_readline && sl_prompt_is_empty(impl) &&
-      impl->prompt_queue.editing.info.id)
-    return sl_prompt_queue_reject(self, impl->prompt_queue.editing.info.id);
-  if (!impl->active_readline || sl_prompt_is_empty(impl)) {
-    sl_set_error(
-        self, "prompt queue draft enqueue requires an active nonempty editor");
-    return SL_ERROR_INVALID;
-  }
   text = sl_prepare_prompt_method(self, impl->buf);
   if (!text) {
     sl_set_error(self, "failed to prepare queued draft");
@@ -11077,16 +11067,30 @@ static int sl_prompt_queue_enqueue_local(sl_t *self, sl_impl_t *impl) {
 
 static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
   sl_impl_t *impl = sl_impl(self);
-  int rc;
+  int rc, empty;
   if (sl_image_pending(impl)) {
     sl_set_error(self, "image upload is pending");
     return SL_ERROR_NOT_READY;
   }
   if (impl && sl_completion_finish(self) != SL_OK)
     return SL_ERROR;
-  rc = impl && impl->backend
-           ? sl_backend_submit(self, SL_PROMPT_QUEUE_MODE_QUEUED)
-           : sl_prompt_queue_enqueue_local(self, impl);
+  if (sl_prompt_queue_require_enabled(self, impl) != SL_OK)
+    return SL_ERROR_INVALID;
+  /* Empty Enter may be a no-op, but explicit enqueue must commit a draft
+   * or delete an existing edit before retiring its paste. */
+  empty = sl_prompt_is_empty(impl);
+  if (!impl->active_readline ||
+      (empty && !impl->prompt_queue.editing.info.id)) {
+    sl_set_error(
+        self, "prompt queue draft enqueue requires an active nonempty editor");
+    return SL_ERROR_INVALID;
+  }
+  if (impl->backend)
+    rc = sl_backend_submit(self, SL_PROMPT_QUEUE_MODE_QUEUED);
+  else if (empty)
+    rc = sl_prompt_queue_reject(self, impl->prompt_queue.editing.info.id);
+  else
+    rc = sl_prompt_queue_enqueue_local(self, impl);
   /* A failed enqueue leaves both the draft and its paste in progress. */
   if (rc == SL_OK)
     sl_finish_chat_paste(impl);
