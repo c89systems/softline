@@ -112,7 +112,8 @@ The built-in editing keys are:
   delivery and host-requested form focus. Idle callbacks continue while
   Softline waits for the remaining bytes, including after a form closes.
   Cancelling, submitting or queuing a chat draft discards the rest of a
-  paste into that draft through its closing delimiter. A paste into a
+  paste into that draft through its closing delimiter. If queuing fails,
+  the paste continues in the original draft. A paste into a
   focused form continues across chat reads, even if the read ended during
   the opening delimiter. Closing the form discards its unfinished paste
   before another form or chat can receive input. A partial closing

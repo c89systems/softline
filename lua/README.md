@@ -249,7 +249,8 @@ live scroll regions, status lines, and spinners are off; the theme is
   that edit is requeued, delivered, cancelled or explicitly rejected.
 - `sl:queue_clear()` clears queued entries without changing the active draft;
   `sl:queue_draft()` atomically queues an active nonempty draft, or deletes the
-  edited queue entry if its draft is empty.
+  edited queue entry if its draft is empty. Success discards the rest of
+  a paste into that draft. On failure the paste continues in the same draft.
 - `sl:queue_mode(index)` returns `softline.QUEUE_MODE_QUEUED` or
   `softline.QUEUE_MODE_STEER`; `sl:queue_set_mode(index, mode)` changes an
   entry's delivery intent. The host chooses which steer to take at a safe seam.

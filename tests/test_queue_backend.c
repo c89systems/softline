@@ -4150,6 +4150,70 @@ static int native_history(void) {
   return 0;
 }
 
+struct paste_enqueue {
+  int master, phase, status;
+};
+
+static void enqueue_during_paste(sl_t *sl, void *context) {
+  struct paste_enqueue *paste = context;
+  static const char tail[] = "tail\033[201~!";
+  if (paste->phase++) {
+    (void)sl_suspend(sl);
+    return;
+  }
+  paste->status = sl_prompt_queue_enqueue_draft(sl);
+  if (write(paste->master, tail, sizeof(tail) - 1) != sizeof(tail) - 1)
+    paste->status = SL_ERROR_IO;
+}
+
+static int direct_paste_enqueue(int remote, int full) {
+  struct bridge bridge = {0};
+  struct paste_enqueue paste = {0};
+  struct winsize size = {24, 80, 0, 0};
+  sl_t *sl;
+  int slave;
+  CHECK(!openpty(&paste.master, &slave, NULL, NULL, &size));
+  if (remote) {
+    sl_queue_request_t offer = {0};
+    sl = create(&bridge, slave, slave, 1);
+    CHECK(sl && snapshot(sl, "q0", NULL, 0) == SL_OK);
+    offer.operation = SL_QUEUE_OFFER;
+    offer.text = "existing";
+    if (full)
+      CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+  } else {
+    sl_config_t config;
+    sl_config_init(&config);
+    config.input_fd = config.output_fd = slave;
+    config.prompt_queue = config.prompt_queue_max_entries = 1;
+    sl = sl_create_with_config(&config);
+    CHECK(sl);
+    if (full)
+      CHECK(sl_prompt_queue_append(sl, "existing", 0, NULL) == SL_OK);
+  }
+  CHECK(sl_output_stream_begin(sl) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, enqueue_during_paste, &paste) == SL_OK);
+  CHECK(write(paste.master, "\033[200~prefix", 12) == 12);
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(paste.status == (full ? SL_ERROR_FULL : SL_OK));
+  CHECK(!strcmp(sl_buffer(sl), full ? "prefixtail!" : "!"));
+  if (remote) {
+    CHECK(bridge.calls == 1 && bridge.request.operation == SL_QUEUE_OFFER &&
+          !strcmp(bridge.text, full ? "existing" : "prefix"));
+  } else {
+    char *text;
+    CHECK(sl_prompt_queue_count(sl) == 1 &&
+          sl_prompt_queue_peek(sl, 0, &text) == SL_OK);
+    CHECK(!strcmp(text, full ? "existing" : "prefix"));
+    sl_free_string(sl, text);
+  }
+  sl_destroy(sl);
+  close(paste.master);
+  close(slave);
+  return 0;
+}
+
 static int delayed_edit(int kind) {
   return delayed_edit_case(kind, SYNC_SNAPSHOT);
 }
@@ -4174,8 +4238,14 @@ int main(int argc, char **argv) {
     return native_edit(EDIT_BOUND);
   if (argc == 3 && !strcmp(argv[1], "edit-reconnect"))
     return reconnect_edit(atoi(argv[2]));
-  if (argc == 2 && !strcmp(argv[1], "large-edit"))
-    return delayed_edit(5);
+  if (argc == 2 && !strcmp(argv[1], "large-edit")) {
+    int failures = delayed_edit(5);
+    failures += direct_paste_enqueue(0, 0);
+    failures += direct_paste_enqueue(0, 1);
+    failures += direct_paste_enqueue(1, 0);
+    failures += direct_paste_enqueue(1, 1);
+    return failures;
+  }
   if (argc == 2 && !strcmp(argv[1], "controls")) {
     int failures = delayed_edit(6);
     /* Only the first two keys (three when cycling) reach the deferred

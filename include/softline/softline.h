@@ -1800,6 +1800,8 @@ int sl_prompt_queue_set_mode(sl_t *self, size_t index,
 int sl_prompt_queue_clear(sl_t *self);
 
 /* Queue the active nonempty draft and clear it atomically while editing.
+ * Success discards the rest of a paste into that draft. Failure leaves
+ * the paste active.
  * An empty queued edit deletes its entry; an ordinary empty draft is invalid.
  */
 int sl_prompt_queue_enqueue_draft(sl_t *self);

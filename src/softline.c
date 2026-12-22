@@ -8220,8 +8220,7 @@ static void sl_prompt_queue_submit_draft(sl_t *self, int key,
                             queue_dispatch, key, handled, delivered) != SL_OK) {
     *handled = 1;
     sl_prompt_queue_bell(sl_impl(self));
-  } else if (*handled)
-    sl_finish_chat_paste(sl_impl(self));
+  }
 }
 
 int sl_queue_cached_edit_begin(sl_t *self, int index) {
@@ -9956,19 +9955,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     if (done && !failed && !cancelled && !interrupted && !suspended && !eof &&
         !promoted && !queued && impl->prompt_queue.editing.info.id &&
         (impl->prompt_queue.editing.info.held || sl_prompt_is_empty(impl))) {
-      int status = SL_OK;
       impl->request_submit = 0;
       done = 0;
-      if (!sl_prompt_is_empty(impl))
-        status = sl_prompt_queue_enqueue_draft_method(self);
-      else
-        status =
-            sl_prompt_queue_reject(self, impl->prompt_queue.editing.info.id);
-      if (status != SL_OK) {
+      if (sl_prompt_queue_enqueue_draft_method(self) != SL_OK) {
         failed = 1;
         done = 1;
-      } else
-        sl_finish_chat_paste(impl);
+      }
     }
     render_prompt =
         impl->history_search_active && search.prompt ? search.prompt : prompt;
@@ -10974,19 +10966,9 @@ static int sl_prompt_queue_clear_method(sl_t *self) {
   return SL_OK;
 }
 
-static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
-  sl_impl_t *impl;
+static int sl_prompt_queue_enqueue_local(sl_t *self, sl_impl_t *impl) {
   int rc, managed_edit;
   char *text;
-  impl = sl_impl(self);
-  if (sl_image_pending(impl)) {
-    sl_set_error(self, "image upload is pending");
-    return SL_ERROR_NOT_READY;
-  }
-  if (impl && sl_completion_finish(self) != SL_OK)
-    return SL_ERROR;
-  if (impl && impl->backend)
-    return sl_backend_submit(self, SL_PROMPT_QUEUE_MODE_QUEUED);
   if (sl_prompt_queue_require_enabled(self, impl) != SL_OK)
     return SL_ERROR_INVALID;
   if (impl->active_readline && sl_prompt_is_empty(impl) &&
@@ -11036,6 +11018,24 @@ static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
   if (managed_edit)
     sl_prompt_queue_schedule(impl);
   return SL_OK;
+}
+
+static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
+  sl_impl_t *impl = sl_impl(self);
+  int rc;
+  if (sl_image_pending(impl)) {
+    sl_set_error(self, "image upload is pending");
+    return SL_ERROR_NOT_READY;
+  }
+  if (impl && sl_completion_finish(self) != SL_OK)
+    return SL_ERROR;
+  rc = impl && impl->backend
+           ? sl_backend_submit(self, SL_PROMPT_QUEUE_MODE_QUEUED)
+           : sl_prompt_queue_enqueue_local(self, impl);
+  /* A failed enqueue leaves both the draft and its paste in progress. */
+  if (rc == SL_OK)
+    sl_finish_chat_paste(impl);
+  return rc;
 }
 
 static int sl_set_prompt_queue_policy_method(
