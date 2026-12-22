@@ -461,10 +461,11 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   }
   if (out)
     *out = pending.value.request_id;
-  if (pending.value.operation == SL_QUEUE_APPROVE) {
-    /* A manual approval handed off before the save continuation runs
-     * now owns the same decision. Track its result once, even if the
-     * subscription still shows the hold after acknowledgement. */
+  if (pending.value.operation == SL_QUEUE_APPROVE ||
+      pending.value.operation == SL_QUEUE_WITHDRAW) {
+    /* Either explicit action supersedes Alt-Enter at handoff. A rejected
+     * withdrawal can restore the row before the next editor pump, but
+     * must never restore permission to approve it. */
     size_t index;
     for (index = 0; index < backend->pending_count; ++index) {
       backend_pending_t *save = backend->pending + index;
@@ -473,7 +474,8 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
           !strcmp(save->result_revision, pending.value.item_revision)) {
         /* Once the subscription has shown the save, follow its text
          * through metadata changes. Never wait for an old revision again. */
-        if (!save->seen || !strcmp(entry->value.text, save->value.text))
+        if (pending.value.operation == SL_QUEUE_APPROVE &&
+            (!save->seen || !strcmp(entry->value.text, save->value.text)))
           track_approval(entry, pending.value.request_id,
                          save->seen ? NULL : save->result_revision);
         request_remove(backend, index);
@@ -1491,8 +1493,8 @@ pump:
         (void)error(self, SL_ERROR_CONFLICT,
                     "saved draft changed before it could be approved");
       } else if (entry->value.held && !entry->withdrawn) {
-        /* A withdrawal of this revision supersedes Alt-Enter. An operation
-         * on the previous revision only delays it until we can recheck. */
+        /* An operation on the previous revision only delays Alt-Enter
+         * until we can recheck the saved revision. */
         if (item_busy(backend, entry->value.id))
           continue;
         if (pending->deferred_approval && !ordinary_slot_available(backend)) {

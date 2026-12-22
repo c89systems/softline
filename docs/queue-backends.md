@@ -67,8 +67,11 @@ stale revision reappears, the bridge can receive another request with a
 new request ID. The owner must check item ID and revision atomically and
 reject stale requests before applying any effects.
 
-An automatic approval waiting for capacity also skips that withdrawn
-revision, even if the withdrawal acknowledgement arrives before removal.
+Once the bridge accepts a withdrawal, Softline cancels any pending
+automatic approval for that exact item and revision. If the backend
+rejects the withdrawal, the row returns and approval requires a fresh
+decision. A withdrawal targeting an older revision cannot cancel approval
+of a newer save.
 If the owner withdraws a saved revision before the subscription delivers
 it, suppression starts when that exact revision appears.
 A replacement revision stays visible independently of the old request.

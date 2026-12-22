@@ -39,6 +39,8 @@ enum approval_outcome {
   APPROVAL_BEFORE_DELTA,
   APPROVAL_REJECTED_BEFORE_DELTA,
   WITHDRAW_BEFORE_DELTA,
+  WITHDRAW_REJECTED_BEFORE_PUMP,
+  WITHDRAW_REJECTED_AFTER_PUMP,
   APPROVAL_WITHDRAWN
 };
 
@@ -48,6 +50,7 @@ enum sync_outcome {
   SYNC_REJECTED,
   SYNC_RECONNECT,
   SYNC_ITEM_BUSY,
+  SYNC_WITHDRAW_OLD_REVISION,
   SYNC_GAP,
   SYNC_GAP_SKIPPED_SAVE,
   SYNC_GAP_BEFORE_ACK,
@@ -2485,8 +2488,11 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
   sl_queue_result_t result = {0};
   int replaced = bridge->approval_outcome == APPROVAL_REPLACED;
   int early_withdrawal = bridge->approval_outcome == WITHDRAW_BEFORE_DELTA;
-  int withdrawn =
-      bridge->approval_outcome == APPROVAL_WITHDRAWN || early_withdrawal;
+  int immediate = bridge->approval_outcome == WITHDRAW_REJECTED_BEFORE_PUMP;
+  int delayed = bridge->approval_outcome == WITHDRAW_REJECTED_AFTER_PUMP;
+  int old_withdrawal = bridge->save_sync == SYNC_WITHDRAW_OLD_REVISION;
+  int withdrawn = bridge->approval_outcome == APPROVAL_WITHDRAWN ||
+                  early_withdrawal || immediate || delayed;
   int result_first =
       bridge->approval_outcome == APPROVAL_REJECTED_BEFORE_DELTA ||
       early_withdrawal;
@@ -2687,11 +2693,12 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     result.item_revision = "v3";
     if (!early && !before_ack)
       CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
-    if (bridge->save_sync == SYNC_ITEM_BUSY) {
+    if (bridge->save_sync == SYNC_ITEM_BUSY || old_withdrawal) {
       /* The old revision is still visible when a second operation starts.
        * Deliver the save before that operation gets its own result. */
       sl_queue_request_t request = {0};
-      request.operation = SL_QUEUE_SET_INTENT;
+      request.operation =
+          old_withdrawal ? SL_QUEUE_WITHDRAW : SL_QUEUE_SET_INTENT;
       request.item_id = entry.id;
       CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
       CHECK(!strcmp(bridge->revision, "v2"));
@@ -2727,9 +2734,10 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
     }
     return SL_OK;
   case 3:
-    if (bridge->save_sync == SYNC_ITEM_BUSY) {
+    if (bridge->save_sync == SYNC_ITEM_BUSY || old_withdrawal) {
       sl_queue_backend_info_t info;
-      CHECK(bridge->request.operation == SL_QUEUE_SET_INTENT);
+      CHECK(bridge->request.operation ==
+            (old_withdrawal ? SL_QUEUE_WITHDRAW : SL_QUEUE_SET_INTENT));
       CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
             info.pending_count == 2);
       if (superseded) {
@@ -2848,6 +2856,12 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
         request.item_revision = "v3";
       }
       CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK);
+      if (immediate) {
+        /* Reject in this same watch, before the next editor pump. */
+        result.request_id = bridge->request.request_id;
+        result.status = SL_QUEUE_REJECTED;
+        return sl_queue_backend_result(sl, &result);
+      }
       if (manual)
         CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
               info.pending_count == 1);
@@ -2891,7 +2905,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
             bridge->request.operation ==
                 (manual ? SL_QUEUE_APPROVE : SL_QUEUE_WITHDRAW) &&
             !strcmp(bridge->revision, "v3"));
-      if (manual_rejected)
+      if (manual_rejected || delayed)
         result.status = SL_QUEUE_REJECTED;
       result.item_id = entry.id;
       result.item_revision = "v4";
@@ -2905,7 +2919,7 @@ static int watch_saved_edit(sl_t *sl, const sl_watch_event_t *event,
         change.request_id = 0;
         CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
       }
-      if (!result_first)
+      if (!result_first && !immediate)
         CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
       CHECK(write(bridge->signal[1], "w", 1) == 1);
       return SL_OK;
@@ -3010,6 +3024,8 @@ static int recover_saved_edit(int state_before_save,
                           outcome == APPROVAL_AFTER_METADATA ||
                           outcome == APPROVAL_AFTER_REPLACEMENT ||
                           outcome == WITHDRAW_BEFORE_DELTA ||
+                          outcome == WITHDRAW_REJECTED_BEFORE_PUMP ||
+                          outcome == WITHDRAW_REJECTED_AFTER_PUMP ||
                           outcome == APPROVAL_EXPLICIT_REJECTED ||
                           outcome == APPROVAL_BEFORE_DELTA ||
                           outcome == APPROVAL_REJECTED_BEFORE_DELTA;
@@ -4185,6 +4201,12 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && !strcmp(argv[1], "reconcile")) {
     int failures = recover_saved_edit(0, APPROVAL_WITHDRAWN, SYNC_REJECTED);
+    failures +=
+        recover_saved_edit(0, WITHDRAW_REJECTED_BEFORE_PUMP, SYNC_REJECTED);
+    failures +=
+        recover_saved_edit(0, WITHDRAW_REJECTED_AFTER_PUMP, SYNC_REJECTED);
+    failures +=
+        recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_WITHDRAW_OLD_REVISION);
     failures += recover_saved_edit(0, APPROVAL_ACCEPTED, SYNC_ITEM_BUSY);
     failures += recover_saved_edit(0, APPROVAL_SUPERSEDED, SYNC_ITEM_BUSY);
     failures += recover_saved_edit(0, WITHDRAW_BEFORE_DELTA, SYNC_REJECTED);
