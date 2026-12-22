@@ -1274,10 +1274,10 @@ static int sl_paste_in_progress(const sl_impl_t *impl) {
          impl->bracketed_paste || sl_backend_reading_paste(impl);
 }
 
-/* A host callback can finish a draft without leaving readline. Keep the
- * decoder and any partial delimiter, but never feed the next draft. */
+/* Ending a chat draft does not end a focused form's edit. An unfinished
+ * opener blocks focus changes, and closing the form drains its input. */
 static void sl_finish_chat_paste(sl_impl_t *impl) {
-  if (impl->bracketed_paste || impl->paste_begin_prefix) {
+  if (impl->bracketed_paste || (impl->paste_begin_prefix && !impl->form)) {
     impl->bracketed_paste = 0;
     impl->form_paste = SL_FORM_PASTE_DISCARD;
   }

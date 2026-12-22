@@ -769,6 +769,9 @@ enum boundary_kind {
   SUSPEND_PASTE_OPENER,
   TIMEOUT_PASTE_OPENER,
   CANCEL_PASTE_OPENER,
+  CANCEL_FORM_OPENER,
+  SUBMIT_FORM_OPENER,
+  CLOSE_FORM_OPENER,
   SUBMIT_PASTE_OPENER,
   SUSPEND_F9,
   SUSPEND_PASTE_DELIMITER,
@@ -800,20 +803,35 @@ static int lone_escape(enum boundary_kind kind) {
          kind == SUSPEND_REPLACED;
 }
 
-static int split_escape(enum boundary_kind kind) {
-  return lone_escape(kind) || kind == SUSPEND_PASTE_OPENER ||
-         kind == TIMEOUT_PASTE_OPENER || kind == CANCEL_PASTE_OPENER ||
-         kind == SUBMIT_PASTE_OPENER || kind == SUSPEND_F9;
+static int form_opener(enum boundary_kind kind) {
+  return kind == CANCEL_FORM_OPENER || kind == SUBMIT_FORM_OPENER ||
+         kind == CLOSE_FORM_OPENER;
 }
 
-static int cancel_chat_paste(enum boundary_kind kind) {
+static int pasted_answer(void *context, const sl_form_result_t *result) {
+  struct focus_host *host = context;
+  CHECK(!strcmp(result->action, "reply") && result->count == 1 &&
+        !strcmp(result->values[0].text, "maintest"));
+  ++host->responses;
+  return SL_OK;
+}
+
+static int split_escape(enum boundary_kind kind) {
+  return lone_escape(kind) || form_opener(kind) ||
+         kind == SUSPEND_PASTE_OPENER || kind == TIMEOUT_PASTE_OPENER ||
+         kind == CANCEL_PASTE_OPENER || kind == SUBMIT_PASTE_OPENER ||
+         kind == SUSPEND_F9;
+}
+
+static int cancel_read(enum boundary_kind kind) {
   return kind == CANCEL_CHAT_PASTE || kind == CANCEL_CHAT_DELIMITER ||
-         kind == CANCEL_PASTE_OPENER;
+         kind == CANCEL_PASTE_OPENER || kind == CANCEL_FORM_OPENER ||
+         kind == CLOSE_FORM_OPENER;
 }
 
 static int submit_chat_paste(enum boundary_kind kind) {
   return kind == SUBMIT_CHAT_PASTE || kind == QUEUE_CHAT_PASTE ||
-         kind == SUBMIT_PASTE_OPENER;
+         kind == SUBMIT_PASTE_OPENER || kind == SUBMIT_FORM_OPENER;
 }
 
 static int queue_paste_prefix(sl_t *sl, const char *text,
@@ -854,14 +872,13 @@ static int boundary_watch(sl_t *editor, const sl_watch_event_t *event,
   CHECK(sl_form_focus(input->host.provider) == SL_OK);
   if (submit_chat_paste(input->kind))
     return sl_submit(editor);
-  return cancel_chat_paste(input->kind) ? sl_cancel(editor)
-                                        : sl_suspend(editor);
+  return cancel_read(input->kind) ? sl_cancel(editor) : sl_suspend(editor);
 }
 
 static int boundary_paste(enum boundary_kind kind) {
   return kind == SUSPEND_PASTE || kind == SUSPEND_PASTE_REACQUIRE ||
          split_escape(kind) || kind == SUSPEND_PASTE_DELIMITER ||
-         cancel_chat_paste(kind) || submit_chat_paste(kind);
+         cancel_read(kind) || submit_chat_paste(kind);
 }
 
 static int boundary_step(sl_t *editor, struct input_boundary *input) {
@@ -877,6 +894,7 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
            : input->kind == WITHDRAW_OPENER        ? "draft\033a\033["
            : input->kind == CANCEL_PASTE_REACQUIRE ? "draft\033a\033[200~lost"
            : input->kind == SUSPEND_ESCAPE         ? "start\033a"
+           : form_opener(input->kind)              ? "start\033a\005"
            : opening                               ? "start"
            : paste                                 ? "\033[200~start"
                                                    : "draft\033a";
@@ -958,9 +976,12 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
         input->kind == CANCEL_PASTE_REACQUIRE)
       return 0;
     /* Supply the suffix only after the timeout or an idle poll on resume. */
-    if (input->kind == TIMEOUT_PASTE_OPENER ||
-        input->kind == CANCEL_PASTE_OPENER ||
-        input->kind == SUBMIT_PASTE_OPENER)
+    if (input->kind == CANCEL_FORM_OPENER || input->kind == SUBMIT_FORM_OPENER)
+      keys = "0~test\033[201~\r!\r";
+    else if (input->kind == TIMEOUT_PASTE_OPENER ||
+             input->kind == CLOSE_FORM_OPENER ||
+             input->kind == CANCEL_PASTE_OPENER ||
+             input->kind == SUBMIT_PASTE_OPENER)
       keys = "0~lx\033[201~";
     else if (opening)
       keys = input->kind == SUSPEND_F9 ? "~" : "0~lx\rend\033[201~";
@@ -989,7 +1010,7 @@ static int boundary_step(sl_t *editor, struct input_boundary *input) {
       CHECK(!strcmp(sl_buffer(editor), "startlx"));
     else if (input->kind == SUSPEND_F9)
       CHECK(!strcmp(sl_buffer(editor), "F9"));
-    else if (cancel_chat_paste(input->kind) || submit_chat_paste(input->kind))
+    else if (cancel_read(input->kind) || submit_chat_paste(input->kind))
       CHECK(!*sl_buffer(editor));
     else
       CHECK(!strcmp(sl_buffer(editor), split || input->kind == SUSPEND_ESCAPE
@@ -1025,14 +1046,14 @@ static int form_input_boundary(enum boundary_kind kind) {
   int cycle = kind == WITHDRAW_NEXT_FORM || kind == APPEND_WHILE_CYCLING;
   int withdraw_idle = kind == WITHDRAW_IDLE || kind == WITHDRAW_OPENER;
   int slave, signal[2], paste = boundary_paste(kind);
-  const char *expected =
-      cancel_chat_paste(kind) || submit_chat_paste(kind)     ? "!"
-      : kind == SUSPEND_PASTE_DELIMITER || lone_escape(kind) ? "start!"
-      : kind == TIMEOUT_PASTE_OPENER                         ? "startlx!"
-      : kind == SUSPEND_F9                                   ? "F9!"
-      : paste                                                ? "startlx\nend!"
-      : withdraw_idle || cycle                               ? "draft!"
-                                                             : "!";
+  const char *expected = cancel_read(kind) || submit_chat_paste(kind) ? "!"
+                         : kind == SUSPEND_PASTE_DELIMITER || lone_escape(kind)
+                             ? "start!"
+                         : kind == TIMEOUT_PASTE_OPENER ? "startlx!"
+                         : kind == SUSPEND_F9           ? "F9!"
+                         : paste                        ? "startlx\nend!"
+                         : withdraw_idle || cycle       ? "draft!"
+                                                        : "!";
   sl_t *editor;
   char *line;
   CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
@@ -1050,6 +1071,12 @@ static int form_input_boundary(enum boundary_kind kind) {
   if (kind == QUEUE_CHAT_PASTE)
     CHECK(sl_set_prompt_queue_policy(editor, queue_paste_prefix, NULL) ==
           SL_OK);
+  if (form_opener(kind)) {
+    /* Alt-A opens the question. The watch requests provider focus while
+     * the paste opener still belongs to the question's text field. */
+    CHECK(sl_form_open(editor, &question, pasted_answer, NULL, &input.host,
+                       &input.host.question) == SL_OK);
+  }
   CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
                      &input.host.provider) == SL_OK);
   if (cycle) {
@@ -1066,14 +1093,14 @@ static int form_input_boundary(enum boundary_kind kind) {
    * instead of waiting for an idle callback before every scenario. */
   if (!reacquire)
     CHECK(!boundary_step(editor, &input));
-  if (kind == SUBMIT_CHAT_PASTE || kind == SUBMIT_PASTE_OPENER) {
+  if (submit_chat_paste(kind) && kind != QUEUE_CHAT_PASTE) {
     line = sl_readline(editor, "> ");
     CHECK(line && !strcmp(line, "start"));
     sl_free_string(editor, line);
   } else if (paste && kind != QUEUE_CHAT_PASTE &&
              kind != TIMEOUT_PASTE_OPENER) {
     CHECK(!sl_readline(editor, "> ") &&
-          sl_last_readline_status(editor) == (cancel_chat_paste(kind)
+          sl_last_readline_status(editor) == (cancel_read(kind)
                                                   ? SL_READLINE_CANCELLED
                                                   : SL_READLINE_SUSPENDED));
   } else if (!paste && !withdraw_idle && !cycle) {
@@ -1082,7 +1109,10 @@ static int form_input_boundary(enum boundary_kind kind) {
     sl_form_close(input.host.provider);
     input.host.provider = NULL;
   }
-  if (kind == SUSPEND_CYCLE || kind == SUSPEND_REPLACED) {
+  if (kind == CLOSE_FORM_OPENER) {
+    sl_form_close(input.host.question);
+    input.host.question = NULL;
+  } else if (kind == SUSPEND_CYCLE || kind == SUSPEND_REPLACED) {
     /* Finish Alt-A with a buffered answer. A reused request ID is a
      * different destination even if its message is identical. */
     CHECK(write(input.host.master, "alx", 3) == 3);
@@ -1618,6 +1648,9 @@ int main(void) {
   failures += form_input_boundary(SUSPEND_PASTE_OPENER);
   failures += form_input_boundary(TIMEOUT_PASTE_OPENER);
   failures += form_input_boundary(CANCEL_PASTE_OPENER);
+  failures += form_input_boundary(CANCEL_FORM_OPENER);
+  failures += form_input_boundary(SUBMIT_FORM_OPENER);
+  failures += form_input_boundary(CLOSE_FORM_OPENER);
   failures += form_input_boundary(SUBMIT_PASTE_OPENER);
   failures += form_input_boundary(SUSPEND_F9);
   failures += form_input_boundary(SUSPEND_PASTE_DELIMITER);

@@ -111,11 +111,12 @@ The built-in editing keys are:
   An unfinished opener stops prompt simulation and delays automatic queue
   delivery and host-requested form focus. Idle callbacks continue while
   Softline waits for the remaining bytes, including after a form closes.
-  If the host cancels or submits a draft during the opener or payload,
-  Softline discards the rest of that paste through its closing delimiter.
-  A partial closing delimiter survives suspension and input timeouts.
-  This also applies when queuing a draft keeps the current read open or
-  when the host cancels a read and withdraws a form mid-paste.
+  Cancelling, submitting or queuing a chat draft discards the rest of a
+  paste into that draft through its closing delimiter. A paste into a
+  focused form continues across chat reads, even if the read ended during
+  the opening delimiter. Closing the form discards its unfinished paste
+  before another form or chat can receive input. A partial closing
+  delimiter survives suspension and input timeouts.
 - Input is limited by `line_max_len`.
 - The editable input viewport occupies at most half the terminal rows (at least
   one row), independently of the complete draft length. Queue/status rows are
