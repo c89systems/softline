@@ -106,6 +106,10 @@ after ordinary updates. `max_pending_requests` bounds ordinary retained requests
 and one STOP request so saturation cannot prevent reconciliation or stopping.
 Duplicate outstanding STOP requests are refused without repeating the handoff.
 
+Native Alt-E requires both `BEGIN_EDIT` and `ABORT_EDIT` before it requests
+a hold. This lets Softline release a cancelled or superseded acquisition.
+Saving a nonempty edit requires `END_EDIT`.
+
 Typed `BEGIN_EDIT` acquisitions retire on acceptance without opening the native
 editor. Headless hosts use the acknowledged hold in the ordered view to send
 `END_EDIT` or `ABORT_EDIT`, even with a one-request retention limit. Acceptance

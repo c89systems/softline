@@ -1066,6 +1066,14 @@ sl_queue_request_id_t sl_backend_required_recovery(const sl_impl_t *impl) {
   return newest_rejected(backend);
 }
 
+/* A native acquisition can need cleanup before the editor even opens.
+ * Typed requests leave that lifecycle to the host. */
+static int can_acquire_edit(const sl_backend_t *backend) {
+  const unsigned long required =
+      (1UL << SL_QUEUE_BEGIN_EDIT) | (1UL << SL_QUEUE_ABORT_EDIT);
+  return (backend->callbacks.capabilities & required) == required;
+}
+
 int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
   sl_impl_t *impl = editor(self);
   backend_entry_t *entry = find_local(impl->backend, id);
@@ -1073,6 +1081,8 @@ int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
   int status;
   if (!entry)
     return SL_ERROR_CONFLICT;
+  if (op == SL_QUEUE_BEGIN_EDIT && !can_acquire_edit(impl->backend))
+    return sl_backend_unsupported(self);
   memset(&request, 0, sizeof(request));
   request.operation = op;
   request.item_id = entry->value.id;
@@ -1131,7 +1141,7 @@ int sl_backend_edit_newest(sl_t *self) {
   rejected = newest_rejected(impl->backend);
   if (rejected)
     return sl_queue_backend_recover_impl(self, rejected);
-  if (!(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_BEGIN_EDIT)))
+  if (!can_acquire_edit(impl->backend))
     return sl_backend_unsupported(self);
   pending = newest_pending_target(impl->backend, 1);
   if (pending) {

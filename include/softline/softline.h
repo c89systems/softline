@@ -861,7 +861,9 @@ typedef struct sl_queue_backend {
   int (*request)(void *context, const sl_queue_request_t *request);
   /* Cancel/unsubscribe frontend observations; never clear/stop the backend. */
   void (*detach)(void *context);
-  /* Supported operations: bit (1UL << sl_queue_operation_t). */
+  /* Supported operations: bit (1UL << sl_queue_operation_t). Native edit
+   * acquisition requires BEGIN_EDIT and ABORT_EDIT so Softline can release
+   * a cancelled or superseded hold. Typed requests check each operation. */
   unsigned long capabilities;
   /* Bound on ordinary retained requests; zero selects 16. Three additional
    * slots reserve one SYNCHRONIZE, RESOLVE and STOP each, so ordinary pressure

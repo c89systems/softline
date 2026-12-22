@@ -872,7 +872,9 @@ Response statuses are `softline.QUEUE_ACCEPTED`, `softline.QUEUE_REJECTED` and
 `softline.ERROR_NOT_READY`.
 
 Enter/queue keys hand off offers and keep the native editor/watch loop active.
-Alt-E opens a queued edit only after its hold is acknowledged. Enter requeues
+Native Alt-E requires both `QUEUE_BEGIN_EDIT` and `QUEUE_ABORT_EDIT` so
+Softline can release a cancelled or superseded hold. It opens a queued
+edit only after its hold is acknowledged. Enter requeues
 under that same identity; empty submission/Alt-N requests withdrawal.
 A duplicate withdrawal returns `nil, softline.ERROR_NOT_READY` while the
 request is outstanding or the row still records that withdrawn revision.

@@ -94,6 +94,7 @@ struct bridge {
   int calls, detached, reentry, failed, stage, master, signal[2], version;
   enum edit_case edit_case;
   int reject_sync;
+  unsigned long unsupported;
   int wake_requests;
   int state_before_save;
   const char *review_keys;
@@ -195,6 +196,7 @@ static sl_t *create(struct bridge *bridge, int input, int output,
   backend.request = request;
   backend.detach = detach;
   backend.capabilities = (1UL << (SL_QUEUE_RESOLVE + 1)) - 1;
+  backend.capabilities &= ~bridge->unsupported;
   if (bridge->save_sync == SYNC_RECONNECT)
     backend.capabilities &= ~(1UL << SL_QUEUE_RESOLVE);
   backend.max_pending_requests = limit;
@@ -1226,6 +1228,47 @@ static int withdrawn_offer(const char *keys, int tagged) {
   }
   sl_destroy(sl);
   close(bridge->master);
+  close(slave);
+  return 0;
+}
+
+static int read_edit_shortcut(struct target_input *input, int slave, int held) {
+  struct bridge *b = &input->bridge;
+  sl_queue_entry_t entry = {0};
+  sl_t *sl = create(b, slave, slave, 1);
+  CHECK(sl && sl_set_prompt_queue_profile(
+                  sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  entry.id = "item";
+  entry.revision = "v1";
+  entry.text = "original";
+  entry.held = held;
+  CHECK(snapshot(sl, "q1", &entry, 1) == SL_OK);
+  input->keys = held ? "\033a\033e" : "\033e";
+  CHECK(sl_set_idle_callback(sl, target_idle, input) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") && !b->failed &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  return 0;
+}
+
+static int edit_without_abort(int held) {
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_request_t request = {0};
+  sl_t *sl;
+  int slave;
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  b->unsupported = 1UL << SL_QUEUE_ABORT_EDIT;
+  CHECK(!read_edit_shortcut(&input, slave, held));
+  sl = b->sl;
+  CHECK(!b->calls && !*sl_buffer(sl));
+  /* The slot remains available to a host managing its own edit lifecycle. */
+  request.operation = SL_QUEUE_BEGIN_EDIT;
+  request.item_id = "item";
+  CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_OK &&
+        b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  sl_destroy(sl);
+  close(b->master);
   close(slave);
   return 0;
 }
@@ -4380,6 +4423,8 @@ int main(int argc, char **argv) {
     return stop_capacity();
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
     int native, kind, failures = 0;
+    failures += edit_without_abort(0);
+    failures += edit_without_abort(1);
     for (kind = 0; kind <= 1; ++kind) {
       failures += superseded_hold(kind, 0);
       failures += superseded_hold(kind, 1);
