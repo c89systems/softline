@@ -8763,14 +8763,14 @@ static int sl_approval_edit_changed(const sl_impl_t *impl,
          (review.id && review.epoch != impl->prompt_queue.approval_epoch);
 }
 
-static sl_review_input_t sl_capture_review_input(sl_t *self, int in_transcript,
+static sl_review_input_t sl_capture_review_input(sl_t *self, int enabled,
                                                  sl_prompt_id_t owner) {
   sl_impl_t *impl = sl_impl(self);
   const sl_prompt_queue_t *queue = &impl->prompt_queue;
   sl_review_input_t input = {0};
   input.target.epoch = queue->approval_rendered_epoch;
   input.target.focus_epoch = queue->rendered_focus_epoch;
-  if (in_transcript || impl->approval_edit)
+  if (!enabled)
     return input;
   if (!impl->form) {
     if (queue->approval_focused)
@@ -9020,7 +9020,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     int review_key, approval_edit;
     sl_review_target_t review = {0};
     sl_prompt_id_t review_owner;
-    int was_in_form, in_transcript;
+    int was_in_form, in_transcript, review_enabled;
     sl_completion_match_t completion;
     sl_key_action_t action;
     int redraw_backend = sl_backend_pump(self);
@@ -9063,6 +9063,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     review.focus_epoch = impl->prompt_queue.rendered_focus_epoch;
     review_owner = sl_review_input_owner(impl, in_transcript);
     was_in_form = !in_transcript && impl->form;
+    /* A pending hold reserves chat typeahead, but a focused form still
+     * owns its navigation. Capture and validate the same destination. */
+    review_enabled = !in_transcript && (was_in_form || !impl->approval_edit);
     if (!impl->draining_dialog &&
         (!impl->form_paste || replaying_review_paste) && !waiting_edit &&
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
@@ -9078,7 +9081,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       const sl_review_input_t *input = &impl->review_input;
       if (!impl->paste_begin_prefix)
         impl->review_input =
-            sl_capture_review_input(self, in_transcript, review_owner);
+            sl_capture_review_input(self, review_enabled, review_owner);
       review = input->target;
       key = sl_read_key(self, &idle_read);
       /* Enqueue can retire a draft while this key is being decoded.
@@ -9089,7 +9092,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         review.id = input->offered;
       /* Neither an inline offer nor a form cycle may redirect typeahead
        * to a new approval, even if it has the same item ID. */
-      if (key == SL_KEY_ALT_A && !in_transcript && !impl->approval_edit) {
+      if (key == SL_KEY_ALT_A && review_enabled) {
         sl_prompt_id_t target = input->modal ? input->modal : review.inline_id;
         review.id = input->modal;
         if (target) {

@@ -292,7 +292,8 @@ replacing the item does not transfer focus to the replacement.
 If no approval was present when the read began,
 a newly arrived one requires a fresh Alt-A, even at an empty prompt.
 Form navigation also targets the specific request that was next when the
-read began. Suspending between Escape and the following `a` preserves
+read began. This includes a form the host focused while Alt-E waits for
+a remote edit hold. Suspending between Escape and the following `a` preserves
 that destination. When Alt-A wraps from the last form to the first, appending
 a form during that read keeps the first form as the destination.
 If the host closes the destination, Softline discards Alt-A and its buffered

@@ -1343,6 +1343,44 @@ static int superseded_hold(int ack_first, int replaced) {
   return 0;
 }
 
+static int record_form(void *context, const sl_form_result_t *result) {
+  int *answers = context;
+  (void)result;
+  ++*answers;
+  return SL_OK;
+}
+
+static int cycle_while_acquiring(void) {
+  static const sl_form_request_t forms[] = {
+      {"first", "Service", "First?", NULL, 0, NULL, 0},
+      {"second", "Service", "Second?", NULL, 0, NULL, 0}};
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_form_t *first, *second;
+  sl_t *sl;
+  int slave, answers[2] = {0};
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  CHECK(!read_edit_shortcut(&input, slave, 1));
+  sl = b->sl;
+  CHECK(b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  CHECK(sl_form_open(sl, forms, record_form, NULL, answers, &first) == SL_OK);
+  CHECK(sl_form_open(sl, forms + 1, record_form, NULL, answers + 1, &second) ==
+        SL_OK);
+  CHECK(sl_form_focus(first) == SL_OK);
+  b->stage = 0;
+  input.keys = "\033ax";
+  CHECK(!sl_readline(sl, "> ") && !b->failed &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(!answers[0] && answers[1] == 1 && b->calls == 1);
+  sl_form_close(first);
+  sl_form_close(second);
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
+}
+
 static int keyboard_targets(void) {
   int i, failed = 0;
   for (i = 0; i <= 1; ++i) {
@@ -4423,6 +4461,7 @@ int main(int argc, char **argv) {
     return stop_capacity();
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
     int native, kind, failures = 0;
+    failures += cycle_while_acquiring();
     failures += edit_without_abort(0);
     failures += edit_without_abort(1);
     for (kind = 0; kind <= 1; ++kind) {
