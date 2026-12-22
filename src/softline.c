@@ -7912,6 +7912,21 @@ static int sl_history_search_append(sl_history_search_t *search,
   return 0;
 }
 
+/* A search prompt occupies one line. Keep printable text from the decoded
+ * paste chunk and ignore control bytes, including literal escape prefixes. */
+static int sl_history_search_paste(sl_history_search_t *search, char *bytes,
+                                   size_t len, size_t limit) {
+  size_t i, length = 0;
+  for (i = 0; i < len; ++i)
+    if ((unsigned char)bytes[i] >= 32 && bytes[i] != 127)
+      bytes[length++] = bytes[i];
+  if (!length || length > limit - search->query_len)
+    return 0;
+  if (sl_history_search_append(search, bytes, length) != 0)
+    return -1;
+  return (int)length;
+}
+
 static void sl_history_search_backspace(sl_history_search_t *search) {
   size_t prev_len;
   if (!search || search->query_len == 0)
@@ -9307,6 +9322,30 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       done = 1;
       continue;
     }
+    if (impl->bracketed_paste && impl->history_search_active) {
+      if (key != SL_KEY_NONE && key != SL_KEY_PASTE_END) {
+        int added = sl_history_search_paste(&search, paste_bytes, paste_len,
+                                            impl->line_max_len);
+        if (added < 0) {
+          sl_set_error(self, "failed to extend reverse history search");
+          failed = done = 1;
+          break;
+        }
+        pasted_since_render += (size_t)added;
+        continue;
+      }
+      /* Refresh once per burst, before an idle callback can suspend or
+       * submit the match. The paste still owns input until its terminator. */
+      if (pasted_since_render) {
+        if (sl_history_search_refresh(self, &search, 0) != 0) {
+          sl_set_error(self, "failed to update reverse history search");
+          failed = done = 1;
+          break;
+        }
+        impl->active_prompt = render_prompt = search.prompt;
+        pasted_since_render = 0;
+      }
+    }
     if (impl->bracketed_paste && key != SL_KEY_NONE) {
       if (key == SL_KEY_PASTE_END) {
         impl->bracketed_paste = 0;
@@ -9600,7 +9639,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         }
       }
       impl->prompt_queue.approval_focused = 0;
-      if (impl->history_search_active) {
+      /* Let the common paste opener claim input even during Ctrl-R. */
+      if (impl->history_search_active && key != SL_KEY_PASTE_BEGIN) {
         switch (key) {
         case SL_KEY_CTRL_C:
           interrupted = 1;
@@ -9661,7 +9701,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         }
         break;
       }
-      {
+      if (!impl->history_search_active) {
         int queue_handled;
         int queue_submit;
         queue_handled = 0;

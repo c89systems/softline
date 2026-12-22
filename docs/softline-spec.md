@@ -52,6 +52,9 @@ The built-in editing keys are:
   submitting or queueing it; a subsequent Enter follows the normal keymap.
   Escape or `Ctrl-G` restores the draft. An explicit Enter binding requesting
   `SL_KEY_ACTION_SUBMIT` can opt into immediate submission during search.
+  Bracketed paste adds printable text to the search query. Pasted controls
+  are ignored. Host-requested form focus waits for the closing delimiter,
+  even across suspension and resume.
 - Ctrl+V acquires PNG or JPEG data on Linux with X11. A custom Ctrl+V
   binding takes precedence. See [clipboard and image handover](image-paste.md).
 - `Alt-B` moves to the current or preceding alphanumeric word's beginning;

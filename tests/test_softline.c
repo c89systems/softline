@@ -4454,6 +4454,19 @@ static void test_ctrl_r_searches_memory_history(void) {
               "matching history entry was not rendered");
   PASS();
 
+  TEST("Ctrl-R paste extends the query and Ctrl-G restores the draft");
+  ASSERT_TRUE(run_pty_history_case_with_options(
+                  "draft\022be\033[200~ta\r\003\025 build\033[201~\007!\r",
+                  history, 3, NULL, 80, 0, 0, terminal, sizeof(terminal),
+                  result, sizeof(result), &status) == 0,
+              "pasted history search failed");
+  ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+                  strcmp(result, "draft!") == 0,
+              "pasted controls ended the search or changed the draft");
+  ASSERT_TRUE(contains_bytes(terminal, "(r-search)`beta build': "),
+              "pasted text did not extend the search query");
+  PASS();
+
   TEST("Ctrl-R accepts history for editing with prompt queue enabled");
   ASSERT_TRUE(run_pty_history_case_with_options(
                   "\022deploy\r!\r", history, 3, NULL, 20, 0, 1, terminal,

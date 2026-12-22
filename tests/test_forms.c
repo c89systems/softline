@@ -790,6 +790,77 @@ struct input_boundary {
   int signal, slave, phase, failed, resumed;
 };
 
+static void search_paste_idle(sl_t *editor, void *context) {
+  struct input_boundary *input = context;
+  struct focus_host *host = &input->host;
+  const char *keys = NULL;
+  switch (input->phase++) {
+  case 0:
+    /* Allow an idle poll to apply the request before the payload arrives. */
+    if (sl_history_search_active(editor) &&
+        sl_form_focus(host->provider) == SL_OK)
+      return;
+    break;
+  case 1:
+    keys = "lx";
+    break;
+  case 2:
+    if (!host->responses && sl_suspend(editor) == SL_OK)
+      return;
+    break;
+  case 3:
+    keys = "\r\003\025β\033[201~";
+    break;
+  case 4:
+    /* Only these fresh keys may answer the form and accept the match. */
+    if (!host->responses && sl_history_search_active(editor) &&
+        !strcmp(sl_buffer(editor), "match lxβ"))
+      keys = "lx\r!\r";
+    break;
+  }
+  if (!keys ||
+      write(host->master, keys, strlen(keys)) != (ssize_t)strlen(keys)) {
+    input->failed = 1;
+    (void)sl_cancel(editor);
+  }
+}
+
+static int search_paste_focus(void) {
+  static const char start[] = "draft\022\033[200~";
+  struct input_boundary input = {0};
+  struct winsize size = {18, 72, 0, 0};
+  sl_config_t config;
+  sl_t *editor;
+  int slave;
+  char *line;
+  CHECK(!openpty(&input.host.master, &slave, NULL, NULL, &size));
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  editor = sl_create_with_config(&config);
+  CHECK(editor && sl_output_stream_begin(editor) == SL_OK);
+  CHECK(sl_history_add(editor, "match lxβ") == SL_OK);
+  CHECK(sl_history_add(editor, "partial lx") == SL_OK);
+  CHECK(sl_history_add(editor, "newest") == SL_OK);
+  CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
+                     &input.host.provider) == SL_OK);
+  CHECK(sl_set_idle_callback(editor, search_paste_idle, &input) == SL_OK);
+  CHECK(write(input.host.master, start, sizeof(start) - 1) ==
+        sizeof(start) - 1);
+  CHECK(!sl_readline(editor, "> ") &&
+        sl_last_readline_status(editor) == SL_READLINE_SUSPENDED);
+  CHECK(!input.host.responses && !strcmp(sl_buffer(editor), "partial lx"));
+  line = sl_readline(editor, "> ");
+  CHECK(!input.failed && line && !strcmp(line, "match lxβ!") &&
+        input.host.responses == 1);
+  sl_free_string(editor, line);
+  sl_form_close(input.host.provider);
+  CHECK(sl_output_stream_end(editor) == SL_OK);
+  sl_destroy(editor);
+  close(input.host.master);
+  close(slave);
+  return 0;
+}
+
 static int split_f9(sl_t *editor, sl_key_t key, void *context,
                     sl_key_action_t *action) {
   (void)context;
@@ -1644,6 +1715,7 @@ static int host_form_focus(int live_output) {
 
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
+  failures += search_paste_focus();
   failures += form_input_boundary(WITHDRAW_OPENER);
   failures += fixed_width_dialog_resize(1);
   failures += fixed_width_dialog_resize(0);
