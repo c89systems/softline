@@ -7556,15 +7556,17 @@ static ssize_t sl_read_key_start(sl_t *self, char *ch, int *idle_read) {
 static ssize_t sl_read_key_part(sl_t *self, char *ch, size_t *prefix) {
   static const char opener[] = "\033[200";
   sl_impl_t *impl = sl_impl(self);
+  int resumed = impl->paste_begin_prefix > 1;
   ssize_t n;
   if (*prefix < impl->paste_begin_prefix) {
     *ch = opener[(*prefix)++];
     return 1;
   }
-  /* Resume an interrupted CSI on the next input byte. A lone Escape
-   * still uses the normal bounded wait so it can dismiss a dialog. */
-  n = impl->paste_begin_prefix > 1 ? sl_read_input_byte(self, ch, -1)
-                                   : sl_read_escape_byte(self, ch);
+  /* A watch can enqueue the draft inside either read. Publish the bytes
+   * already consumed, even when the sequence has never timed out. */
+  impl->paste_begin_prefix = *prefix;
+  n = resumed ? sl_read_input_byte(self, ch, -1)
+              : sl_read_escape_byte(self, ch);
   /* These bytes invalidate the current sequence even after just Escape.
    * Decode them again as a new key, possibly the start of a paste. */
   if (n == 1 && (*ch == '\033' || *ch == SL_KEY_CTRL_C))
@@ -7717,14 +7719,6 @@ static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
   ssize_t n;
   size_t i;
   *len = 0;
-  /* The draft ended partway through a possible opener. Discard its paste
-   * through the terminator, but let a different key (e.g. F9) through. */
-  if (impl->paste_begin_prefix) {
-    int key = sl_read_key(self, idle_read);
-    if (!impl->paste_begin_prefix && key != SL_KEY_PASTE_BEGIN)
-      impl->form_paste = SL_FORM_PASTE_NONE;
-    return key;
-  }
   n = sl_read_key_start(self, &ch, idle_read);
   if (n <= 0)
     return SL_KEY_NONE;
@@ -9056,8 +9050,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
                            &review))
       replayed = 1;
-    else if (impl->form_paste || impl->bracketed_paste ||
-             (waiting_edit && sl_backend_reading_paste(impl)))
+    else if (!impl->paste_begin_prefix &&
+             (impl->form_paste || impl->bracketed_paste ||
+              (waiting_edit && sl_backend_reading_paste(impl))))
       key = sl_read_paste_input(self, paste_bytes, &paste_len, &idle_read);
     else {
       /* A watch can suspend the decoder between Escape and the letter.
@@ -9068,6 +9063,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
             sl_capture_review_input(self, in_transcript, review_owner);
       review = input->target;
       key = sl_read_key(self, &idle_read);
+      /* Enqueue can retire a draft while this key is being decoded.
+       * Only a confirmed paste owns subsequent input. F9 shares ESC[20. */
+      if (!impl->paste_begin_prefix && key != SL_KEY_PASTE_BEGIN)
+        impl->form_paste = SL_FORM_PASTE_NONE;
       if (key == SL_KEY_ALT_E && input->offered)
         review.id = input->offered;
       /* Neither an inline offer nor a form cycle may redirect typeahead

@@ -446,6 +446,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME softline_queue_backend_large_edit COMMAND test_queue_backend large-edit)
   set_tests_properties(softline_queue_backend_large_edit PROPERTIES
     LABELS "integration;queue;editing;memcheck" TIMEOUT 15)
+  add_test(NAME softline_queue_paste COMMAND test_queue_backend paste)
+  set_tests_properties(softline_queue_paste PROPERTIES
+    LABELS "integration;queue;editing;memcheck" TIMEOUT 20)
   add_test(NAME softline_queue_backend_controls COMMAND test_queue_backend controls)
   set_tests_properties(softline_queue_backend_controls PROPERTIES
     LABELS "unit;queue;editing;memcheck" TIMEOUT 5)

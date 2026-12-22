@@ -4151,25 +4151,65 @@ static int native_history(void) {
 }
 
 struct paste_enqueue {
-  int master, phase, status;
+  int master, phase, status, wake, f9;
+  const char *before, *after;
 };
+
+static int enqueue_and_finish_paste(sl_t *sl, struct paste_enqueue *paste) {
+  size_t len = strlen(paste->after);
+  paste->status = sl_prompt_queue_enqueue_draft(sl);
+  return write(paste->master, paste->after, len) == (ssize_t)len ? SL_OK
+                                                                 : SL_ERROR_IO;
+}
+
+static int paste_watch(sl_t *sl, const sl_watch_event_t *event, void *context) {
+  struct paste_enqueue *paste = context;
+  char ch;
+  CHECK(read(event->fd, &ch, 1) == 1);
+  /* Supply one byte per poll, then enqueue inside the read of the next
+   * byte. A timeout case already consumed the prefix before this watch. */
+  if (ch != '!')
+    return write(paste->master, &ch, 1) == 1 ? SL_OK : SL_ERROR_IO;
+  return enqueue_and_finish_paste(sl, paste);
+}
+
+static int paste_f9(sl_t *sl, sl_key_t key, void *context,
+                    sl_key_action_t *action) {
+  struct paste_enqueue *paste = context;
+  (void)sl;
+  CHECK(key == SL_KEY_F9);
+  ++paste->f9;
+  *action = SL_KEY_ACTION_HANDLED;
+  return SL_OK;
+}
 
 static void enqueue_during_paste(sl_t *sl, void *context) {
   struct paste_enqueue *paste = context;
-  static const char tail[] = "tail\033[201~!";
   if (paste->phase++) {
     (void)sl_suspend(sl);
     return;
   }
-  paste->status = sl_prompt_queue_enqueue_draft(sl);
-  if (write(paste->master, tail, sizeof(tail) - 1) != sizeof(tail) - 1)
+  if (!paste->before) {
+    if (enqueue_and_finish_paste(sl, paste) != SL_OK)
+      paste->status = SL_ERROR_IO;
+  } else if (write(paste->wake, paste->before, strlen(paste->before)) !=
+             (ssize_t)strlen(paste->before))
     paste->status = SL_ERROR_IO;
 }
 
-static int direct_paste_enqueue(int remote, int full) {
+enum paste_suffix { PASTE, RESUMED_PASTE, F9, RESUMED_F9 };
+
+static int direct_paste_enqueue(int remote, int full, int split,
+                                enum paste_suffix suffix) {
+  static const char payload[] = "\033[200~tail\033[201~!";
+  int timeout = suffix == RESUMED_PASTE || suffix == RESUMED_F9;
+  int f9 = suffix == F9 || suffix == RESUMED_F9;
   struct bridge bridge = {0};
   struct paste_enqueue paste = {0};
   struct winsize size = {24, 80, 0, 0};
+  char before[sizeof(payload)];
+  int signal[2];
+  sl_watch_id_t watch;
   sl_t *sl;
   int slave;
   CHECK(!openpty(&paste.master, &slave, NULL, NULL, &size));
@@ -4192,12 +4232,27 @@ static int direct_paste_enqueue(int remote, int full) {
       CHECK(sl_prompt_queue_append(sl, "existing", 0, NULL) == SL_OK);
   }
   CHECK(sl_output_stream_begin(sl) == SL_OK);
+  CHECK(!pipe(signal));
+  paste.wake = signal[1];
+  paste.after = f9 ? "~!" : payload + (split ? split : 6);
+  CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, paste_watch, &paste,
+                     &watch) == SL_OK);
+  CHECK(sl_bind_key(sl, SL_KEY_F9, paste_f9, &paste) == SL_OK);
   CHECK(sl_set_idle_callback(sl, enqueue_during_paste, &paste) == SL_OK);
-  CHECK(write(paste.master, "\033[200~prefix", 12) == 12);
+  if (!split) {
+    CHECK(write(paste.master, "\033[200~prefix", 12) == 12);
+  } else {
+    CHECK(write(paste.master, "prefix", 6) == 6);
+    if (timeout)
+      CHECK(write(paste.master, payload, (size_t)split) == split);
+    snprintf(before, sizeof(before), "%.*s!", timeout ? 0 : split, payload);
+    paste.before = before;
+  }
   CHECK(!sl_readline(sl, "> ") &&
         sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
   CHECK(paste.status == (full ? SL_ERROR_FULL : SL_OK));
-  CHECK(!strcmp(sl_buffer(sl), full ? "prefixtail!" : "!"));
+  CHECK(paste.f9 == f9);
+  CHECK(!strcmp(sl_buffer(sl), full ? (f9 ? "prefix!" : "prefixtail!") : "!"));
   if (remote) {
     CHECK(bridge.calls == 1 && bridge.request.operation == SL_QUEUE_OFFER &&
           !strcmp(bridge.text, full ? "existing" : "prefix"));
@@ -4209,6 +4264,8 @@ static int direct_paste_enqueue(int remote, int full) {
     sl_free_string(sl, text);
   }
   sl_destroy(sl);
+  close(signal[0]);
+  close(signal[1]);
   close(paste.master);
   close(slave);
   return 0;
@@ -4238,12 +4295,21 @@ int main(int argc, char **argv) {
     return native_edit(EDIT_BOUND);
   if (argc == 3 && !strcmp(argv[1], "edit-reconnect"))
     return reconnect_edit(atoi(argv[2]));
-  if (argc == 2 && !strcmp(argv[1], "large-edit")) {
-    int failures = delayed_edit(5);
-    failures += direct_paste_enqueue(0, 0);
-    failures += direct_paste_enqueue(0, 1);
-    failures += direct_paste_enqueue(1, 0);
-    failures += direct_paste_enqueue(1, 1);
+  if (argc == 2 && !strcmp(argv[1], "large-edit"))
+    return delayed_edit(5);
+  if (argc == 2 && !strcmp(argv[1], "paste")) {
+    int remote, full, split, failures = 0;
+    for (remote = 0; remote <= 1; ++remote) {
+      for (full = 0; full <= 1; ++full) {
+        /* Zero enqueues inside the payload. The other positions split
+         * ESC[200~ after each byte. ESC[20 can also resolve to F9. */
+        for (split = 0; split <= 5; ++split)
+          failures += direct_paste_enqueue(remote, full, split, PASTE);
+        failures += direct_paste_enqueue(remote, full, 4, RESUMED_PASTE);
+        failures += direct_paste_enqueue(remote, full, 4, F9);
+        failures += direct_paste_enqueue(remote, full, 4, RESUMED_F9);
+      }
+    }
     return failures;
   }
   if (argc == 2 && !strcmp(argv[1], "controls")) {
