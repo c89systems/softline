@@ -1230,6 +1230,76 @@ static int withdrawn_offer(const char *keys, int tagged) {
   return 0;
 }
 
+static int superseded_hold(int ack_first, int replaced) {
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entry = {0};
+  sl_queue_result_t ack = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_backend_info_t info;
+  sl_prompt_queue_entry_info_t draft;
+  sl_t *sl;
+  int slave;
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  sl = create(b, slave, slave, 1);
+  entry.id = "item";
+  entry.revision = "v1";
+  entry.text = "original";
+  entry.held = 1;
+  CHECK(sl && snapshot(sl, "q1", &entry, 1) == SL_OK);
+  input.keys = "\033e";
+  CHECK(sl_set_idle_callback(sl, target_idle, &input) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") && !b->failed &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  ack.request_id = b->request.request_id;
+  ack.item_id = entry.id;
+  ack.item_revision = "v2";
+  ack.edit_token = "owned";
+  if (ack_first)
+    CHECK(sl_queue_backend_result(sl, &ack) == SL_OK);
+  /* Both untagged updates arrive before the next editor pump. */
+  entry.edit_held = 1;
+  entry.edit_token = ack.edit_token;
+  entry.revision = ack.item_revision;
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q1";
+  change.revision = "q2";
+  change.entries = &entry;
+  change.count = change.total_count = 1;
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  change.previous_revision = "q2";
+  change.revision = "q3";
+  entry.revision = "v3";
+  entry.held = 0;
+  if (replaced)
+    entry.edit_token = "other";
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  if (!ack_first)
+    CHECK(sl_queue_backend_result(sl, &ack) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") && !b->failed &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK && !draft.id &&
+        !*sl_buffer(sl));
+  CHECK(!b->stops && b->aborts == !replaced && b->calls == 1 + !replaced);
+  if (!replaced) {
+    sl_queue_result_t released = {0};
+    CHECK(b->request.operation == SL_QUEUE_ABORT_EDIT &&
+          !strcmp(b->id, "item") && !strcmp(b->revision, "v3") &&
+          !strcmp(b->token, "owned"));
+    released.request_id = b->abort_id;
+    released.item_id = entry.id;
+    released.item_revision = "v4";
+    CHECK(sl_queue_backend_result(sl, &released) == SL_OK);
+  }
+  CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count);
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
+}
+
 static int keyboard_targets(void) {
   int i, failed = 0;
   for (i = 0; i <= 1; ++i) {
@@ -3798,6 +3868,16 @@ static int reconnect_step(sl_t *sl, struct reconnect_edit *r) {
       r->phase = 5;
     }
   } else if (r->phase == 4) {
+    if (r->kind == 1) {
+      /* The fresh snapshot confirmed a new revision of our own hold. */
+      sl_queue_result_t released = {0};
+      CHECK(!draft.id && !strcmp(sl_buffer(sl), "newer") && b->aborts == 1 &&
+            !strcmp(b->revision, "changed") && !strcmp(b->token, "owned"));
+      released.request_id = b->abort_id;
+      released.item_id = entry.id;
+      released.item_revision = "released";
+      CHECK(sl_queue_backend_result(sl, &released) == SL_OK);
+    }
     CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count);
     if (r->kind != 5) {
       CHECK(write(b->master, "\025done", 5) == 5);
@@ -4283,11 +4363,15 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "stop-capacity"))
     return stop_capacity();
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
-    int native, kind;
+    int native, kind, failures = 0;
+    for (kind = 0; kind <= 1; ++kind) {
+      failures += superseded_hold(kind, 0);
+      failures += superseded_hold(kind, 1);
+    }
     for (native = 0; native <= 1; ++native)
       for (kind = 0; kind <= 4; ++kind)
         CHECK(!stopped_edit(native, kind));
-    return 0;
+    return failures;
   }
   if (argc == 2 && !strcmp(argv[1], "headless-edit"))
     return headless_edit();

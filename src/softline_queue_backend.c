@@ -1553,11 +1553,7 @@ pump:
         pending->value.operation != SL_QUEUE_BEGIN_EDIT)
       continue;
     entry = find(backend, pending->result_id);
-    /* Open only the acknowledged revision. ABORT_EDIT instead releases
-     * the same token at the item's current revision. */
-    if (!matches_hold_token(pending, entry) ||
-        (!pending->abandoned &&
-         strcmp(entry->value.revision, pending->result_revision))) {
+    if (!matches_hold_token(pending, entry)) {
       if (pending->seen) {
         (void)error(self, SL_ERROR_CONFLICT,
                     "backend item changed before editing could open");
@@ -1571,6 +1567,19 @@ pump:
       } else if (!wait_for_snapshot(self, pending))
         request_remove(backend, index--);
       continue;
+    }
+    /* A metadata update can supersede the acquired revision without
+     * releasing our hold. Confirm an unseen acquisition first, then use
+     * the current revision for cleanup, never for opening the editor. */
+    if (!pending->abandoned &&
+        strcmp(entry->value.revision, pending->result_revision)) {
+      if (!pending->seen && wait_for_snapshot(self, pending))
+        continue;
+      (void)error(self, SL_ERROR_CONFLICT,
+                  "backend item changed before editing could open");
+      pending->abandoned = 1;
+      pending->want_edit = 0;
+      redraw = 1;
     }
     if (pending->abandoned) {
       backend_pending_t completed = *pending;

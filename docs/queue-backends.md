@@ -182,8 +182,12 @@ preserves position and approval hold, compares revisions and enforces
 FIFO approval decisions. Results never recreate removed mirror entries.
 An accepted native acquisition whose exact owned hold is missing requests one
 fresh snapshot, including when acceptance follows a reconnect snapshot. A
-missing or changed hold in that fresh view retires the intent without altering
-backend work. If typing during disconnection created a newer draft, it remains
+missing hold or a different token retires the intent without altering
+backend work. If the revision has advanced while the token still belongs to
+this attachment, Softline releases the hold with `ABORT_EDIT` at the current
+revision. It never opens the changed item for editing. This also applies
+when the subscription delivers both revisions before the acknowledgement.
+If typing during disconnection created a newer draft, it remains
 editable and submittable; the recovered hold opens only once the editor is empty.
 
 Immediate Enter → Alt-E and Alt-Enter promotion preserve that intent while
