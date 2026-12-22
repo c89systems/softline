@@ -851,6 +851,63 @@ static void split_edit_idle(sl_t *sl, void *context) {
 
 enum split_offer { SAME_OFFER, REPLACED_OFFER, LATE_OFFER, LATE_OFFER_NO_KEYS };
 
+static int inject_on_edit(sl_t *sl, sl_key_t key, void *data,
+                          sl_key_action_t *action) {
+  sl_prompt_id_t *id = data;
+  (void)key;
+  *action = SL_KEY_ACTION_PASS;
+  return sl_prompt_queue_append(sl, "late", 1, id);
+}
+
+static void suspend_after_burst(sl_t *sl, void *context) {
+  (void)context;
+  (void)sl_suspend(sl);
+}
+
+static int bound_edit_offer(int inject) {
+  struct winsize size = {24, 80, 0, 0};
+  sl_prompt_queue_entry_info_t info;
+  sl_prompt_id_t id = 0;
+  sl_prompt_source_t source;
+  sl_config_t config;
+  int master, slave;
+  sl_t *sl;
+  char *line;
+  CHECK(!openpty(&master, &slave, NULL, NULL, &size));
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  config.prompt_queue = 1;
+  sl = sl_create_with_config(&config);
+  CHECK(sl && sl_set_prompt_queue_profile(
+                  sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  CHECK(sl_output_stream_begin(sl) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, suspend_after_burst, NULL) == SL_OK);
+  CHECK(sl_bind_key(sl, SL_KEY_ALT_E, inject_on_edit, &id) == SL_OK);
+  if (!inject)
+    CHECK(sl_prompt_queue_append(sl, "original", 1, &id) == SL_OK);
+  if (inject) {
+    /* A passing binding publishes the first approval during Alt-E. Neither
+     * the edit nor the buffered promotion may act on the new offer. */
+    CHECK(write(master, "\033e\033\r", 4) == 4);
+    CHECK(!sl_next_prompt(sl, "> ", &source) &&
+          sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+    CHECK(!*sl_buffer(sl) && sl_prompt_queue_count(sl) == 1 &&
+          sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
+          info.id == id);
+  }
+  /* A fresh Alt-E takes precedence over the binding for a visible offer. */
+  CHECK(write(master, "\033e!\033\r", 5) == 5);
+  line = sl_next_prompt(sl, "> ", &source);
+  CHECK(line && !strcmp(line, inject ? "late!" : "original!") &&
+        source == SL_PROMPT_SOURCE_PROMOTED && !sl_prompt_queue_count(sl));
+  sl_free_string(sl, line);
+  CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(master);
+  close(slave);
+  return 0;
+}
+
 static int suspended_inline_edit(enum split_offer offer) {
   struct local_review review = {0};
   struct ui *state = &review.ui;
@@ -984,6 +1041,7 @@ int main(int argc, char **argv) {
   }
   if (argc > 1)
     return run(!strcmp(argv[1], "clear") ? AUTO_CLEAR : APPROVE, 0, 80);
+  CHECK(!bound_edit_offer(0) && !bound_edit_offer(1));
   CHECK(!suspended_inline_edit(SAME_OFFER) &&
         !suspended_inline_edit(REPLACED_OFFER));
   CHECK(!suspended_inline_edit(LATE_OFFER_NO_KEYS) &&

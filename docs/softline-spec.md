@@ -340,7 +340,8 @@ focus to the ordinary input without answering. Alt-E edits the full offered
 entry with either focus state, even if newer entries exist. If a watch
 suspends input between Escape and `e`, the shortcut keeps the original
 offer and revision. If the offer changes or the first approval arrives
-during suspension, Softline discards the shortcut and its buffered input.
+during suspension or inside a key binding that returns `SL_KEY_ACTION_PASS`,
+Softline discards the shortcut and its buffered input, including Alt-Enter.
 A fresh Alt-E can edit the new offer. When a rejected
 draft occupies the last backend request slot, the unfocused queue shows the
 held count and Alt-E recovers the draft into an empty editor. The inline

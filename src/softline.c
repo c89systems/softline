@@ -8757,6 +8757,12 @@ static sl_prompt_id_t sl_approval_edit_target(const sl_impl_t *impl) {
   return index < 0 ? 0 : impl->prompt_queue.items[index].info.id;
 }
 
+static int sl_approval_edit_changed(const sl_impl_t *impl,
+                                    sl_review_target_t review) {
+  return review.id != sl_approval_edit_target(impl) ||
+         (review.id && review.epoch != impl->prompt_queue.approval_epoch);
+}
+
 static sl_review_input_t sl_capture_review_input(sl_t *self, int in_transcript,
                                                  sl_prompt_id_t owner) {
   sl_impl_t *impl = sl_impl(self);
@@ -9155,8 +9161,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * stale edit or its typeahead fall through to a different prompt. */
     if (key == SL_KEY_ALT_E && !review.recovery && !in_transcript &&
         !impl->form && !impl->approval_edit &&
-        (review.id != sl_approval_edit_target(impl) ||
-         (review.id && review.epoch != impl->prompt_queue.approval_epoch))) {
+        sl_approval_edit_changed(impl, review)) {
       if (replayed)
         sl_discard_review_input(impl);
       else
@@ -9493,17 +9498,19 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         done = 1;
         break;
       }
-      /* PASS can still mutate the target of an opener. A handled control
-       * binding can also replace the open dialog before its next repaint.
-       * In both cases the remaining burst belongs to the old revision. */
-      if (review_owner || key == SL_KEY_ALT_A) {
+      /* A passing Alt-E binding can create the first offer. Recheck even
+       * a zero target before edit-newest can consume the rest of the burst. */
+      if (review_owner || key == SL_KEY_ALT_A ||
+          (key == SL_KEY_ALT_E && action == SL_KEY_ACTION_PASS)) {
         sl_prompt_id_t target = review.id ? review.id : review.inline_id;
         sl_check_review_owner(impl, review_owner, review.epoch);
         if (impl->draining_dialog ||
             (key == SL_KEY_ALT_A &&
-             sl_review_target_changed(impl, target, review.epoch))) {
+             sl_review_target_changed(impl, target, review.epoch)) ||
+            (key == SL_KEY_ALT_E && sl_approval_edit_changed(impl, review))) {
           sl_discard_review_input(impl);
-          if (action == SL_KEY_ACTION_PASS && key == SL_KEY_ALT_A)
+          if (action == SL_KEY_ACTION_PASS &&
+              (key == SL_KEY_ALT_A || key == SL_KEY_ALT_E))
             action = SL_KEY_ACTION_HANDLED;
         }
       }
