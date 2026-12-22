@@ -286,15 +286,27 @@ static int sl_buf_set(sl_t *self, const char *s);
 static int sl_completion_finish(sl_t *self);
 static void sl_completion_prepare(sl_t *self);
 
+/* A host can release the focused item with decisions still buffered.
+ * Invalidate the displayed revision before detaching its input owner. */
+static void sl_prompt_queue_release_approval(sl_prompt_queue_t *queue,
+                                             sl_prompt_id_t id) {
+  if (!id || id != queue->approval_id)
+    return;
+  sl_prompt_queue_approval_changed(queue);
+  queue->approval_id = 0;
+  queue->approval_focused = 0;
+  queue->approval_preview_id = 0;
+}
+
 static void sl_prompt_queue_clear_raw(sl_prompt_queue_t *queue) {
   int i;
   if (!queue)
     return;
+  sl_prompt_queue_release_approval(queue, queue->approval_id);
   for (i = 0; i < queue->len; i++)
     free(queue->items[i].text);
   queue->len = 0;
   queue->editing_index = 0;
-  queue->approval_id = 0;
 }
 
 static int sl_prompt_queue_reserve(sl_prompt_queue_t *queue, int entries) {
@@ -10699,10 +10711,11 @@ static int sl_set_auto_approval_method(sl_t *self, int enabled) {
   }
   impl->prompt_queue.auto_approval = enabled;
   if (enabled) {
+    sl_prompt_queue_release_approval(&impl->prompt_queue,
+                                     impl->prompt_queue.approval_id);
     for (i = 0; i < impl->prompt_queue.len; i++)
       impl->prompt_queue.items[i].info.held = 0;
     impl->prompt_queue.editing.info.held = 0;
-    impl->prompt_queue.approval_id = 0;
     sl_prompt_queue_schedule(impl);
   }
   return SL_OK;
@@ -10916,8 +10929,7 @@ static int sl_prompt_queue_approve_method(sl_t *self, sl_prompt_id_t id) {
     if (sl_prompt_queue_require_fifo(self, impl,
                                      &impl->prompt_queue.editing.info) != SL_OK)
       return SL_ERROR_INVALID;
-    if (impl->prompt_queue.approval_id == id)
-      impl->prompt_queue.approval_id = 0;
+    sl_prompt_queue_release_approval(&impl->prompt_queue, id);
     impl->prompt_queue.editing.info.held = 0;
     return SL_OK;
   }
@@ -10927,8 +10939,7 @@ static int sl_prompt_queue_approve_method(sl_t *self, sl_prompt_id_t id) {
       continue;
     if (sl_prompt_queue_require_fifo(self, impl, info) != SL_OK)
       return SL_ERROR_INVALID;
-    if (impl->prompt_queue.approval_id == id)
-      impl->prompt_queue.approval_id = 0;
+    sl_prompt_queue_release_approval(&impl->prompt_queue, id);
     info->held = 0;
     sl_prompt_queue_schedule(impl);
     return SL_OK;
@@ -10961,8 +10972,7 @@ static int sl_prompt_queue_reject_method(sl_t *self, sl_prompt_id_t id) {
     impl->history_search_active = 0;
     if (sl_buf_set(self, "") != 0)
       return SL_ERROR_NOMEM;
-    if (impl->prompt_queue.approval_id == id)
-      impl->prompt_queue.approval_id = 0;
+    sl_prompt_queue_release_approval(&impl->prompt_queue, id);
     sl_prompt_queue_finish_edit(&impl->prompt_queue);
     impl->request_submit = 0;
     /* The read loop owns the retired search allocation and frees it on
@@ -10976,8 +10986,7 @@ static int sl_prompt_queue_reject_method(sl_t *self, sl_prompt_id_t id) {
       if (sl_prompt_queue_require_fifo(
               self, impl, &impl->prompt_queue.items[i].info) != SL_OK)
         return SL_ERROR_INVALID;
-      if (impl->prompt_queue.approval_id == id)
-        impl->prompt_queue.approval_id = 0;
+      sl_prompt_queue_release_approval(&impl->prompt_queue, id);
       free(sl_prompt_queue_take_raw(&impl->prompt_queue, i));
       sl_prompt_queue_schedule(impl);
       return SL_OK;

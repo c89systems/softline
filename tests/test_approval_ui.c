@@ -702,7 +702,12 @@ enum release_time {
   IDLE_APPROVE,
   IDLE_REJECT,
   BOUND_OPEN,
-  BOUND_REVIEW
+  BOUND_REVIEW,
+  INLINE_APPROVE,
+  INLINE_REJECT,
+  INLINE_CLEAR,
+  INLINE_DISABLE,
+  INLINE_AUTO
 };
 
 struct local_review {
@@ -710,7 +715,49 @@ struct local_review {
   enum release_time when;
   int wake;
   int replaced;
+  int answers;
 };
+
+static int inline_answer(sl_t *sl, sl_key_t key, void *data,
+                         sl_key_action_t *action) {
+  struct local_review *review = data;
+  (void)sl;
+  (void)key;
+  ++review->answers;
+  *action = SL_KEY_ACTION_HANDLED;
+  return SL_OK;
+}
+
+static int inline_release_step(sl_t *sl, struct local_review *review) {
+  struct ui *state = &review->ui;
+  switch (state->phase++) {
+  case 0:
+    REQUIRE(send_keys(state, "\033a"));
+    break;
+  case 1:
+    /* A forced redraw separates removal from the stale decisions. Neither
+     * shortcut may reach a chat binding, but ordinary typing must survive. */
+    REQUIRE(send_keys(state, "\014\033n\033yz"));
+    if (review->when == INLINE_APPROVE)
+      REQUIRE(sl_prompt_queue_approve(sl, state->id) == SL_OK);
+    else if (review->when == INLINE_REJECT)
+      REQUIRE(sl_prompt_queue_reject(sl, state->id) == SL_OK);
+    else if (review->when == INLINE_CLEAR)
+      REQUIRE(sl_prompt_queue_clear(sl) == SL_OK);
+    else if (review->when == INLINE_DISABLE)
+      REQUIRE(sl_set_prompt_queue(sl, 0, 4, 2) == SL_OK);
+    else
+      REQUIRE(sl_set_auto_approval(sl, 1) == SL_OK);
+    break;
+  case 2:
+    REQUIRE(!review->answers && !strcmp(sl_buffer(sl), "z"));
+    REQUIRE(send_keys(state, "\033n!\r"));
+    break;
+  default:
+    REQUIRE(0);
+  }
+  return SL_OK;
+}
 
 static int replace_from_binding(sl_t *sl, sl_key_t key, void *data,
                                 sl_key_action_t *action) {
@@ -735,6 +782,8 @@ static int release_before_focus(sl_t *sl, const sl_watch_event_t *event,
 static int local_review_step(sl_t *sl, struct local_review *review) {
   struct ui *state = &review->ui;
   sl_prompt_queue_entry_info_t info;
+  if (review->when >= INLINE_APPROVE)
+    return inline_release_step(sl, review);
   switch (state->phase++) {
   case 0:
     REQUIRE(sl_set_buffer(sl, "draft") == SL_OK);
@@ -880,15 +929,26 @@ static int local_review_release(enum release_time when, int native) {
   CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, release_before_focus, state,
                      &watch) == SL_OK);
   CHECK(sl_set_idle_callback(sl, local_review_idle, &review) == SL_OK);
+  if (when >= INLINE_APPROVE) {
+    CHECK(sl_bind_key(sl, SL_KEY_ALT_BASE + 'n', inline_answer, &review) ==
+          SL_OK);
+    CHECK(sl_bind_key(sl, SL_KEY_ALT_Y, inline_answer, &review) == SL_OK);
+  }
   if (when == BOUND_OPEN || when == BOUND_REVIEW)
     CHECK(sl_bind_key(sl, when == BOUND_OPEN ? SL_KEY_ALT_A : SL_KEY_CTRL_T,
                       replace_from_binding, &review) == SL_OK);
   if (native)
     CHECK(sl_output_stream_begin(sl) == SL_OK);
   line = sl_readline(sl, "> ");
-  ok = !state->failed && line && !strcmp(line, "dra!ft") &&
-       sl_prompt_queue_info(sl, index_of(sl, state->other), &info) == SL_OK &&
-       info.held;
+  ok = !state->failed && line;
+  if (when >= INLINE_APPROVE)
+    ok = ok && !strcmp(line, "z!") && review.answers == 1;
+  else
+    ok = ok && !strcmp(line, "dra!ft");
+  if (when < INLINE_CLEAR)
+    ok = ok &&
+         sl_prompt_queue_info(sl, index_of(sl, state->other), &info) == SL_OK &&
+         info.held;
   sl_free_string(sl, line);
   if (native)
     CHECK(sl_output_stream_end(sl) == SL_OK);
@@ -931,7 +991,7 @@ int main(int argc, char **argv) {
   {
     int failures = 0;
     for (native = 0; native < 2; native++)
-      for (kind = BEFORE_ALT_A; kind <= BOUND_REVIEW; kind++)
+      for (kind = BEFORE_ALT_A; kind <= INLINE_AUTO; kind++)
         failures += local_review_release(kind, native);
     CHECK(!failures);
   }
