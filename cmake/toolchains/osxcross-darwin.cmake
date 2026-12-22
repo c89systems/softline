@@ -50,8 +50,10 @@ get_filename_component(_softline_osxcross_bin
 set(ENV{PATH} "${_softline_osxcross_bin}:$ENV{PATH}")
 
 set(CMAKE_SYSTEM_NAME Darwin)
-string(REGEX REPLACE "-.*" "" CMAKE_SYSTEM_PROCESSOR
-  "${_softline_osxcross_host}")
+# The selected wrapper may default to another CPU. Match the arm64 smoke
+# check for the SDK, compiler probes and extracted CMake consumers.
+set(CMAKE_SYSTEM_PROCESSOR arm64)
+set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "Softline Darwin SDK architecture" FORCE)
 
 set(CMAKE_C_COMPILER
   "${_softline_osxcross_cc}"

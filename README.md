@@ -485,8 +485,11 @@ explicit SDK selection stops the Darwin checks and packaging. When Darwin is sel
 standalone packaging compiles, links, and inspects a Mach-O smoke executable
 before staging. A nonempty CMake cache setting for `CPKT_OSXCROSS_HOST`
 takes precedence over the environment. Staging checks the selected compiler,
-linker and SDK against the configured build. Archive verification uses that
-build's osxcross installation, wrapper and SDK when the Release build exists.
+linker, SDK and arm64 architecture against the configured build. The producer
+and extracted CMake and pkg-config consumers explicitly target arm64 regardless
+of the wrapper default. Archive verification checks Mach-O headers in both
+libraries, including static archive members, and all four consumer executables.
+It uses the build's osxcross installation, wrapper and SDK when the Release build exists.
 Without it, verification uses normal lifecycle discovery.
 
 Linux clipboard protocol tests run without an X server. They check request and

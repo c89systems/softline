@@ -29,6 +29,10 @@ softline_darwin_tools() {
     compiler=$(softline_darwin_setting "$build" CMAKE_C_COMPILER)
     linker=$(softline_darwin_setting "$build" CMAKE_LINKER)
     sdk=$(softline_darwin_setting "$build" CMAKE_OSX_SYSROOT)
+    if [[ $mode == stage && $(softline_darwin_setting "$build" CMAKE_OSX_ARCHITECTURES) != arm64 ]]; then
+      echo "ERROR: reconfigure the Darwin SDK producer for arm64 before staging: $build" >&2
+      return 1
+    fi
     [[ $compiler == /*/bin/*-clang && $linker == /* && $sdk == /* ]] || {
       echo "ERROR: incomplete Darwin toolchain in $build/CMakeCache.txt" >&2
       return 1

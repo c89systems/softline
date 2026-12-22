@@ -121,6 +121,23 @@ scan_for_local_paths() {
   fi
 }
 
+verify_darwin_arm64() {
+  local file
+  for file in "$@"; do
+    # Inspect all slices and every Mach-O member of a static archive.
+    if ! "$OTOOL" -arch all -hv "$file" | awk '
+      $1 ~ /^MH_/ {
+        seen = 1
+        if ($1 != "MH_MAGIC_64" || $2 != "ARM64") wrong = 1
+      }
+      END { exit (!seen || wrong) }
+    '; then
+      echo "ERROR: expected only arm64 Mach-O code in $file" >&2
+      return 1
+    fi
+  done
+}
+
 verify_darwin_metadata() {
   artifact="$1"
   root="$2"
@@ -128,7 +145,9 @@ verify_darwin_metadata() {
     echo "ERROR: ${artifact}: external-tool-unavailable: target-correct otool required for Mach-O verification"
     exit 1
   fi
-  find "${root}" -type f \( -name '*.dylib' -o -name '*.so' \) | while IFS= read -r file; do
+  find "${root}" -type f \( -name '*.dylib' -o -name '*.so' -o -name '*.a' \) | while IFS= read -r file; do
+    verify_darwin_arm64 "$file"
+    [[ $file != *.a ]] || continue
     id="$("${OTOOL}" -D "${file}" 2>/dev/null | sed -n '2p' || true)"
     case "${file}" in
       *.dylib)
@@ -303,7 +322,7 @@ EOF
       echo "ERROR: ${target}: target linker unavailable for pkg-config consumer" >&2
       exit 1
     fi
-    PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" --ld-path="${LINKER}" \
+    PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" -arch arm64 --ld-path="${LINKER}" \
       -isysroot "${CPKT_TOOLCHAIN_SYSROOT}" -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
       "${consumer_dir}/main.c" "${shared_args[@]}" -o "${consumer_dir}/pkg-config-consumer"
   else
@@ -322,9 +341,12 @@ EOF
       fi
     done
     ((archive_selected)) || { echo "ERROR: pkg-config omitted -lsoftline" >&2; exit 1; }
-    PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" --ld-path="${LINKER}" \
+    PATH="$(dirname "${LINKER}"):${PATH}" "${CC}" -arch arm64 --ld-path="${LINKER}" \
       -isysroot "${CPKT_TOOLCHAIN_SYSROOT}" -std=c89 -Wall -Wextra -Wpedantic -pedantic-errors -Werror \
       "${consumer_dir}/main.c" "${static_args[@]}" -o "${consumer_dir}/static-consumer"
+    verify_darwin_arm64 "$consumer_dir/cmake-build/softline_extracted_consumer" \
+      "$consumer_dir/cmake-build/softline_extracted_static" \
+      "$consumer_dir/pkg-config-consumer" "$consumer_dir/static-consumer"
     dependencies=$("$OTOOL" -L "$consumer_dir/static-consumer")
     if grep -Eq '^[[:space:]]+.*libsoftline(\.[0-9]+)*\.dylib' <<< "$dependencies"; then
       echo "ERROR: Darwin static consumer linked libsoftline dynamically" >&2

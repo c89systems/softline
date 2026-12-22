@@ -120,8 +120,10 @@ Darwin adapter uses the SDK and compiler tools selected by the shared resolver.
 The final-release preflight uses the shared resolver to compile, link, and
 inspect a Darwin executable before cleanup. Packaging reuses the result in that
 release invocation. CMake propagates `CPKT_LIFECYCLE_SCRIPTS_DIR` to compiler
-probes. Staging compares the Darwin compiler, linker and SDK with the Release
-build. Extracted consumers reuse that selection. The Darwin static pkg-config
+probes. Staging checks the Darwin compiler, linker, SDK and arm64 architecture
+of the Release build. Extracted consumers reuse that selection. The verifier
+inspects the architecture of the dylib, static archive members and linked
+consumers with the selected osxcross `otool`. The Darwin static pkg-config
 check selects the installed archive in link order and inspects the resulting
 Mach-O dependencies. SDK, source and Lua verification follow relative file
 links from the extracted README through the linked guides.
