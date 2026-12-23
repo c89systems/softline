@@ -262,10 +262,13 @@ subscription update or reconnect snapshot releases the exact owned hold
 with `ABORT_EDIT`. If a metadata change advances the item's revision while
 its edit token stays the same, cancellation uses the current revision.
 Opening the editor still requires the acknowledged revision and token.
-A fresh snapshot without the hold ends cleanup. If the subscription shows
-the owned hold and then replaces it before acknowledgement, Softline frees
-the request slot without releasing the replacement hold. Disconnecting
-invalidates those observations because edit ownership is attachment-specific.
+A fresh snapshot without the hold ends cleanup. An ordered update that
+makes a partial window complete also proves removal if the item is absent,
+even when only the total count changes and synchronization failed.
+If the subscription shows the owned hold and then replaces it before
+acknowledgement, Softline frees the request slot without releasing the
+replacement hold. Disconnecting invalidates those observations because
+edit ownership is attachment-specific.
 
 Softline tracks an automatic `ABORT_EDIT` through the backend result.
 After a definite rejection, it retries only if the same item still carries

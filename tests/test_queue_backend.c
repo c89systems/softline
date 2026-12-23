@@ -4336,6 +4336,8 @@ static int pump_until_idle(sl_t *sl) {
 enum cleanup_case {
   EVICT_AFTER_SYNC,
   EVICT_BEFORE_SYNC_ACK,
+  COMPLETE_AFTER_REFUSAL,
+  COMPLETE_AFTER_REJECTION,
   REJECT_AFTER_DELTA,
   REJECT_BEFORE_DELTA,
   REJECT_SYNC,
@@ -4352,6 +4354,8 @@ static int cleanup_capacity(enum cleanup_case scenario) {
   sl_queue_result_t acquired = {0}, sync = {0}, abort_result = {0};
   sl_queue_request_t offer = {0};
   sl_queue_backend_info_t info;
+  int completes = scenario == COMPLETE_AFTER_REFUSAL ||
+                  scenario == COMPLETE_AFTER_REJECTION;
   int slave;
   sl_t *sl;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
@@ -4366,7 +4370,8 @@ static int cleanup_capacity(enum cleanup_case scenario) {
   entry.edit_held = entry.held = 1;
   change.entries = &entry;
   change.count = change.total_count = 1;
-  if (scenario == EVICT_AFTER_SYNC || scenario == EVICT_BEFORE_SYNC_ACK) {
+  if (scenario == EVICT_AFTER_SYNC || scenario == EVICT_BEFORE_SYNC_ACK ||
+      completes) {
     sl_queue_result_t stop = {0};
     CHECK(sl_set_idle_callback(sl, cancel_acquisition, NULL) == SL_OK);
     CHECK(!sl_readline(sl, "> ") && b->stops == 1);
@@ -4377,7 +4382,7 @@ static int cleanup_capacity(enum cleanup_case scenario) {
     CHECK(!pump_until_idle(sl) && b->request.operation == SL_QUEUE_SYNCHRONIZE);
     sync.request_id = b->request.request_id;
     CHECK(snapshot(sl, "q2", &entry, 1) == SL_OK);
-    if (scenario == EVICT_AFTER_SYNC)
+    if (scenario != EVICT_BEFORE_SYNC_ACK)
       CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
     /* A partial window loses the confirmed hold before the next pump. */
     change.kind = SL_QUEUE_REMOVE;
@@ -4391,13 +4396,39 @@ static int cleanup_capacity(enum cleanup_case scenario) {
       CHECK(!pump_until_idle(sl) && b->calls == 3);
       CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
     }
+    b->reject_sync = scenario == COMPLETE_AFTER_REFUSAL;
     CHECK(!pump_until_idle(sl) &&
           b->request.operation == SL_QUEUE_SYNCHRONIZE &&
           b->request.request_id != sync.request_id);
     sync.request_id = b->request.request_id;
-    CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
-    CHECK(snapshot(sl, "q4", &entry, 1) == SL_OK);
-    CHECK(!pump_until_idle(sl) && b->aborts == 1 && !strcmp(b->revision, "v2"));
+    if (scenario == COMPLETE_AFTER_REJECTION)
+      sync.status = SL_QUEUE_REJECTED;
+    if (!b->reject_sync)
+      CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+    if (completes) {
+      sl_queue_change_t state = {0};
+      CHECK(!pump_until_idle(sl));
+      CHECK(sl_queue_backend_info(sl, &info) == SL_OK && info.synchronized &&
+            info.pending_count == 1 && !info.visible_count &&
+            info.total_count == 1);
+      /* Only the count changes. The missing item is now definitively gone. */
+      state.kind = SL_QUEUE_STATE;
+      state.previous_revision = "q3";
+      state.revision = "q4";
+      CHECK(sl_queue_backend_update(sl, &state) == SL_OK);
+      if (scenario == COMPLETE_AFTER_REJECTION) {
+        /* A later update can widen the window gap before the next pump. */
+        state.previous_revision = "q4";
+        state.revision = "q5";
+        state.total_count = 1;
+        CHECK(sl_queue_backend_update(sl, &state) == SL_OK);
+      }
+      CHECK(!pump_until_idle(sl) && !b->aborts && b->calls == 4);
+    } else {
+      CHECK(snapshot(sl, "q4", &entry, 1) == SL_OK);
+      CHECK(!pump_until_idle(sl) && b->aborts == 1 &&
+            !strcmp(b->revision, "v2"));
+    }
   } else {
     change.kind = SL_QUEUE_UPSERT;
     change.previous_revision = "q1";
@@ -4454,7 +4485,7 @@ static int cleanup_capacity(enum cleanup_case scenario) {
       CHECK(b->aborts == 2 && b->abort_id != abort_result.request_id &&
             !strcmp(b->revision, "v4"));
   }
-  if (scenario != TOKEN_REPLACED && scenario != HOLD_RELEASED) {
+  if (!completes && scenario != TOKEN_REPLACED && scenario != HOLD_RELEASED) {
     CHECK(!strcmp(b->token, "owned") && !strcmp(b->id, "item"));
     abort_result.status = SL_QUEUE_ACCEPTED;
     abort_result.request_id = b->abort_id;

@@ -639,6 +639,8 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   sl_backend_t *backend = impl->backend;
   sl_prompt_queue_entry_t *items, edited;
   const char *changed_item = NULL;
+  int complete = count == change->total_count;
+  int became_complete = complete && backend->count < backend->total;
   sl_prompt_id_t serial = queue->serial;
   /* The next Alt-A target may be hidden behind a form or draft. */
   sl_prompt_id_t head = sl_prompt_queue_approval_head(queue);
@@ -749,11 +751,18 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     /* A reconnect snapshot can predate resolution of an UNKNOWN request.
      * Only the original subscription can prove removal before acceptance.
      * A partial window can hide an observed hold on either connection. */
-    int complete = count == change->total_count;
     int missing = acquisition && change->kind == SL_QUEUE_SNAPSHOT &&
                   (pending->pending ||
                    (!complete && pending->status == SL_QUEUE_UNKNOWN)) &&
                   !find_entry(entries, count, pending->value.item_id);
+    /* Even a count-only delta can prove an evicted item is gone. Record
+     * that proof before another update can make the window partial again. */
+    if (became_complete && pending->status != SL_QUEUE_UNKNOWN &&
+        (acquisition || rejected_release(pending)) &&
+        !find_entry(entries, count, pending->value.item_id)) {
+      pending->seen = 1;
+      continue;
+    }
     if (rejected_release(pending)) {
       if (change->kind == SL_QUEUE_SNAPSHOT)
         pending->seen = 1;
