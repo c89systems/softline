@@ -274,7 +274,9 @@ Softline tracks an automatic `ABORT_EDIT` through the backend result.
 After a definite rejection, it retries only if the same item still carries
 the owned token at a different revision. If the mirror still shows the
 rejected revision, Softline requests one snapshot and waits for a change
-without occupying a mutation slot. A released or replaced hold ends cleanup.
+without occupying a mutation slot. An ordered update showing the hold was
+released or replaced ends cleanup once the result is known. This applies
+even if the item leaves the visible window before the editor runs.
 An unknown outcome still requires resolution of the original request.
 
 Custom control bindings still run while a hold is pending, so a host can

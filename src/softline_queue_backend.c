@@ -221,10 +221,12 @@ static int awaiting_approval(const backend_pending_t *pending) {
          pending->status == SL_QUEUE_ACCEPTED;
 }
 
+static int automatic_release(const backend_pending_t *pending) {
+  return pending->abandoned && pending->value.operation == SL_QUEUE_ABORT_EDIT;
+}
+
 static int rejected_release(const backend_pending_t *pending) {
-  return pending->abandoned &&
-         pending->value.operation == SL_QUEUE_ABORT_EDIT &&
-         pending->status == SL_QUEUE_REJECTED;
+  return automatic_release(pending) && pending->status == SL_QUEUE_REJECTED;
 }
 
 static void request_remove(sl_backend_t *backend, size_t index) {
@@ -568,8 +570,6 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   pending->result_token = edit_token;
   pending->pending = 0;
   pending->status = result->status;
-  if (rejected_release(pending))
-    pending->seen = 0;
   /* A result never recreates an evicted row or leaves a record outside
    * the bounded view. Duplicate effects are prevented by the backend. */
   if (pending->value.operation == SL_QUEUE_WITHDRAW)
@@ -746,7 +746,9 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   for (index = 0; index < backend->pending_count; ++index) {
     backend_pending_t *pending = backend->pending + index;
     int acquisition = pending->value.operation == SL_QUEUE_BEGIN_EDIT;
-    int same_item = changed_item && (acquisition || pending->want_approve) &&
+    int release = automatic_release(pending);
+    int same_item = changed_item &&
+                    (acquisition || release || pending->want_approve) &&
                     !strcmp(changed_item, pending->value.item_id);
     /* A reconnect snapshot can predate resolution of an UNKNOWN request.
      * Only the original subscription can prove removal before acceptance.
@@ -757,19 +759,27 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
                   !find_entry(entries, count, pending->value.item_id);
     /* Even a count-only delta can prove an evicted item is gone. Record
      * that proof before another update can make the window partial again. */
-    if (became_complete && pending->status != SL_QUEUE_UNKNOWN &&
-        (acquisition || rejected_release(pending)) &&
+    if (became_complete && acquisition && pending->status != SL_QUEUE_UNKNOWN &&
         !find_entry(entries, count, pending->value.item_id)) {
       pending->seen = 1;
       continue;
     }
-    if (rejected_release(pending)) {
-      if (change->kind == SL_QUEUE_SNAPSHOT)
-        pending->seen = 1;
-      else if (change->kind == SL_QUEUE_REMOVE &&
-               !strcmp(changed_item, pending->value.item_id)) {
-        pending->seen = complete;
-        pending->sync_requested = 0;
+    if (release) {
+      /* The hold can end before or after the abort result. Eviction
+       * alone cannot prove release or undo an observed token change. */
+      if (same_item || became_complete || change->kind == SL_QUEUE_SNAPSHOT) {
+        const backend_entry_t *item =
+            find_entry(entries, count, pending->value.item_id);
+        int fresh =
+            change->kind == SL_QUEUE_SNAPSHOT && rejected_release(pending);
+        if (fresh)
+          pending->sync_requested = 1;
+        if (item)
+          pending->seen = !matches_hold_token(pending, item);
+        else if (complete || fresh)
+          pending->seen = 1;
+        else
+          pending->sync_requested = 0;
       }
       continue;
     }
@@ -1608,8 +1618,7 @@ pump:
       continue;
     entry = find(backend, pending->value.item_id);
     if (!matches_hold_token(pending, entry)) {
-      if (pending->seen ||
-          (retry && (entry || backend->count == backend->total))) {
+      if (pending->seen) {
         if (!pending->abandoned)
           (void)error(self, SL_ERROR_CONFLICT,
                       "backend item changed before editing could open");
@@ -1628,7 +1637,7 @@ pump:
       /* Rejection can precede the ordered update. Query once, then only
        * retry a different revision of the same owned hold. */
       if (!strcmp(entry->value.revision, pending->value.item_revision)) {
-        if (!pending->sync_requested && !pending->seen)
+        if (!pending->sync_requested)
           (void)wait_for_snapshot(self, pending);
         continue;
       }

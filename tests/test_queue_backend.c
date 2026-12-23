@@ -4345,7 +4345,14 @@ enum cleanup_case {
   HOLD_RELEASED
 };
 
-static int cleanup_capacity(enum cleanup_case scenario) {
+enum eviction_order {
+  NO_EVICTION,
+  EVICT_BEFORE_REJECTION,
+  EVICT_AFTER_REJECTION
+};
+
+static int cleanup_capacity(enum cleanup_case scenario,
+                            enum eviction_order order) {
   struct target_input input = {0};
   struct bridge *b = &input.bridge;
   struct winsize size = {24, 80, 0, 0};
@@ -4443,6 +4450,8 @@ static int cleanup_capacity(enum cleanup_case scenario) {
     CHECK(!pump_until_idle(sl) && b->aborts == 1 && !strcmp(b->revision, "v3"));
     abort_result.request_id = b->abort_id;
     abort_result.status = SL_QUEUE_REJECTED;
+    if (order == EVICT_AFTER_REJECTION)
+      CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
     if (scenario == REJECT_BEFORE_DELTA || scenario == REJECT_SYNC) {
       CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
       CHECK(!pump_until_idle(sl) &&
@@ -4469,6 +4478,17 @@ static int cleanup_capacity(enum cleanup_case scenario) {
     change.previous_revision = "q3";
     change.revision = "q4";
     CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    if (order != NO_EVICTION) {
+      /* The editor never sees the intermediate row between pumps. */
+      change.kind = SL_QUEUE_REMOVE;
+      change.previous_revision = "q4";
+      change.revision = "q5";
+      change.item_id = entry.id;
+      change.entries = NULL;
+      change.count = 0;
+      CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+      b->reject_sync = scenario != REJECT_AFTER_DELTA;
+    }
     if (scenario == REJECT_BEFORE_DELTA || scenario == REJECT_SYNC) {
       sl_queue_result_t other = {0};
       other.request_id = b->request.request_id;
@@ -4476,9 +4496,20 @@ static int cleanup_capacity(enum cleanup_case scenario) {
       other.item_revision = "1";
       CHECK(!pump_until_idle(sl) && b->aborts == 1);
       CHECK(sl_queue_backend_result(sl, &other) == SL_OK);
-    } else
+    } else if (order != EVICT_AFTER_REJECTION)
       CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
     CHECK(!pump_until_idle(sl));
+    if (order != NO_EVICTION) {
+      if (scenario == REJECT_AFTER_DELTA) {
+        /* Metadata changed, but the evicted token is still ours. */
+        CHECK(b->calls == 3 && b->request.operation == SL_QUEUE_SYNCHRONIZE);
+        sync.request_id = b->request.request_id;
+        CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+        CHECK(snapshot(sl, "q6", &entry, 1) == SL_OK);
+        CHECK(!pump_until_idle(sl));
+      } else
+        CHECK(b->calls == 2);
+    }
     if (scenario == TOKEN_REPLACED || scenario == HOLD_RELEASED)
       CHECK(b->aborts == 1);
     else
@@ -4774,8 +4805,14 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "stop-capacity")) {
     enum cleanup_case scenario;
     int failures = stop_capacity();
-    for (scenario = EVICT_AFTER_SYNC; scenario <= HOLD_RELEASED; ++scenario)
-      failures += cleanup_capacity(scenario);
+    for (scenario = EVICT_AFTER_SYNC; scenario <= HOLD_RELEASED; ++scenario) {
+      failures += cleanup_capacity(scenario, NO_EVICTION);
+      if (scenario == REJECT_AFTER_DELTA || scenario == TOKEN_REPLACED ||
+          scenario == HOLD_RELEASED) {
+        failures += cleanup_capacity(scenario, EVICT_BEFORE_REJECTION);
+        failures += cleanup_capacity(scenario, EVICT_AFTER_REJECTION);
+      }
+    }
     return failures;
   }
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
