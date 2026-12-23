@@ -8819,12 +8819,14 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
   if (*key == SL_KEY_NONE ||
       (replayed && !sl_queue_reviewing(impl) && !impl->form_paste))
     return SL_OK;
+  /* Finish a withdrawn form's paste before deferring edit typeahead.
+   * Replay itself waits for this terminator, so it cannot be deferred. */
   if (impl->form_paste) {
     if (impl->form && impl->form_paste == SL_FORM_PASTE_EDIT)
       result = sl_form_key(self, *key, bytes, length);
     else if (*key == SL_KEY_PASTE_END)
       impl->form_paste = SL_FORM_PASTE_NONE;
-  } else if (impl->bracketed_paste ||
+  } else if ((impl->approval_edit && !impl->form) || impl->bracketed_paste ||
              (!replayed && sl_backend_reading_paste(impl)) ||
              sl_transcript_visible(self))
     return SL_OK;
@@ -9191,8 +9193,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       replaying_review_paste = replayed && review_owner;
     else if (key == SL_KEY_PASTE_END)
       replaying_review_paste = 0;
-    if ((!impl->approval_edit || impl->form) &&
-        sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
+    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
                             review) != SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
       failed = 1;

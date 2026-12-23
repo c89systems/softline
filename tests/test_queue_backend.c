@@ -1350,6 +1350,16 @@ static int record_form(void *context, const sl_form_result_t *result) {
   return SL_OK;
 }
 
+/* target_idle writes the burst after a quiet poll, then suspends the editor. */
+static int read_target_burst(struct target_input *input, const char *keys) {
+  sl_t *sl = input->bridge.sl;
+  input->bridge.stage = 0;
+  input->keys = keys;
+  CHECK(!sl_readline(sl, "> ") && !input->bridge.failed &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  return 0;
+}
+
 static int cycle_while_acquiring(void) {
   static const sl_form_request_t forms[] = {
       {"first", "Service", "First?", NULL, 0, NULL, 0},
@@ -1368,10 +1378,7 @@ static int cycle_while_acquiring(void) {
   CHECK(sl_form_open(sl, forms + 1, record_form, NULL, answers + 1, &second) ==
         SL_OK);
   CHECK(sl_form_focus(first) == SL_OK);
-  b->stage = 0;
-  input.keys = "\033ax";
-  CHECK(!sl_readline(sl, "> ") && !b->failed &&
-        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(!read_target_burst(&input, "\033ax"));
   CHECK(!answers[0] && answers[1] == 1 && b->calls == 1);
   sl_form_close(first);
   sl_form_close(second);
@@ -1516,7 +1523,7 @@ static int grant_review_edit(sl_t *sl, struct bridge *bridge, size_t total) {
   sl_queue_entry_t entry = {0};
   sl_queue_change_t change = {0};
   sl_queue_result_t result = {0};
-  entry.id = "held";
+  entry.id = bridge->id;
   entry.revision = "v2";
   entry.text = "Original";
   entry.held = entry.edit_held = 1;
@@ -1534,6 +1541,51 @@ static int grant_review_edit(sl_t *sl, struct bridge *bridge, size_t total) {
   CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
   CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
   return SL_OK;
+}
+
+static int withdraw_paste_while_acquiring(int accept) {
+  static const sl_form_field_t field = {
+      "answer", "Branch", SL_FORM_TEXT, 1, NULL, NULL, 0};
+  static const sl_form_action_t action = {"answer", "Reply", SL_FORM_ANSWER};
+  static const sl_form_request_t question = {
+      "question", "Service", "Which branch?", &field, 1, &action, 1};
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_prompt_queue_entry_info_t draft;
+  sl_form_t *form;
+  sl_t *sl;
+  int slave, answers = 0;
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  CHECK(!read_edit_shortcut(&input, slave, 1));
+  sl = b->sl;
+  CHECK(b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  CHECK(sl_form_open(sl, &question, record_form, NULL, &answers, &form) ==
+        SL_OK);
+  CHECK(sl_form_focus(form) == SL_OK);
+  CHECK(!read_target_burst(&input, "\033[200~prefix"));
+  sl_form_close(form);
+  /* The withdrawal drain expires before the rest of the paste arrives.
+   * Its terminator must finish the paste even while BEGIN_EDIT is pending. */
+  CHECK(!read_target_burst(&input, accept ? "tail\rx\033[201~Y" : "\033[201~"));
+  if (accept) {
+    CHECK(!grant_review_edit(sl, b, 1));
+  } else {
+    sl_queue_result_t result = {0};
+    result.request_id = b->request.request_id;
+    result.status = SL_QUEUE_REJECTED;
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  }
+  CHECK(!read_target_burst(&input, "Z"));
+  CHECK(!answers && b->calls == 1);
+  CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK &&
+        !!draft.id == accept);
+  /* Y immediately followed the delimiter, Z followed the hold result. */
+  CHECK(!strcmp(sl_buffer(sl), accept ? "OriginalYZ" : "Z"));
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
 }
 
 /* Exercise typeahead on both sides of a watch waking the terminal read.
@@ -4462,6 +4514,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
     int native, kind, failures = 0;
     failures += cycle_while_acquiring();
+    failures += withdraw_paste_while_acquiring(0);
+    failures += withdraw_paste_while_acquiring(1);
     failures += edit_without_abort(0);
     failures += edit_without_abort(1);
     for (kind = 0; kind <= 1; ++kind) {
