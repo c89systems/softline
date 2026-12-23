@@ -392,8 +392,8 @@ static int approval_case(const char *example, const char *kind) {
       REQUIRE(wait_dialog_width(&c, 89) == 0);
       REQUIRE(coordinated_resize(&c, 97, 24, 1) == 0);
       REQUIRE(wait_dialog_width(&c, 97) == 0);
-      s = frame(&c, frames->observed[0]);
-      REQUIRE(strstr(s.text, "Demo queued request #1:"));
+      /* VTE can paint the shortcut row before the approval body. */
+      REQUIRE(wait_visible(&c, "Demo queued request #1:") == 0);
       send_input(&c, "\033");
       REQUIRE(wait_frame(&c, "A 4 awaiting approval / Alt-A focus", "> draft\n",
                          0, 2) == 0);
