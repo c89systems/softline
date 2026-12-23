@@ -9468,12 +9468,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
             failed = done = 1;
             break;
           }
-          /* A remote edit takes over the row only once its hold opens.
-           * Keep the offered approval stable during the round trip. */
+          /* Alt-E reserves input for the edit with or without prior focus.
+           * Keep the offered row painted until the remote hold opens. */
           if (approval_edit && impl->backend)
-            impl->approval_edit = queue->approval_focused
-                                      ? SL_APPROVAL_EDIT_ACQUIRING
-                                      : SL_APPROVAL_EDIT_NONE;
+            impl->approval_edit = SL_APPROVAL_EDIT_ACQUIRING;
           else {
             queue->approval_id = 0;
             queue->approval_focused = 0;

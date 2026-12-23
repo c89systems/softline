@@ -1232,7 +1232,10 @@ static int withdrawn_offer(const char *keys, int tagged) {
   return 0;
 }
 
-static int read_edit_shortcut(struct target_input *input, int slave, int held) {
+enum edit_start { EDIT_QUEUED, EDIT_INLINE, EDIT_FOCUSED };
+
+static int read_edit_shortcut(struct target_input *input, int slave,
+                              enum edit_start start) {
   struct bridge *b = &input->bridge;
   sl_queue_entry_t entry = {0};
   sl_t *sl = create(b, slave, slave, 1);
@@ -1241,16 +1244,16 @@ static int read_edit_shortcut(struct target_input *input, int slave, int held) {
   entry.id = "item";
   entry.revision = "v1";
   entry.text = "original";
-  entry.held = held;
+  entry.held = start != EDIT_QUEUED;
   CHECK(snapshot(sl, "q1", &entry, 1) == SL_OK);
-  input->keys = held ? "\033a\033e" : "\033e";
+  input->keys = start == EDIT_FOCUSED ? "\033a\033e" : "\033e";
   CHECK(sl_set_idle_callback(sl, target_idle, input) == SL_OK);
   CHECK(!sl_readline(sl, "> ") && !b->failed &&
         sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
   return 0;
 }
 
-static int edit_without_abort(int held) {
+static int edit_without_abort(enum edit_start start) {
   struct target_input input = {0};
   struct bridge *b = &input.bridge;
   struct winsize size = {24, 80, 0, 0};
@@ -1259,7 +1262,7 @@ static int edit_without_abort(int held) {
   int slave;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
   b->unsupported = 1UL << SL_QUEUE_ABORT_EDIT;
-  CHECK(!read_edit_shortcut(&input, slave, held));
+  CHECK(!read_edit_shortcut(&input, slave, start));
   sl = b->sl;
   CHECK(!b->calls && !*sl_buffer(sl));
   /* The slot remains available to a host managing its own edit lifecycle. */
@@ -1360,7 +1363,7 @@ static int read_target_burst(struct target_input *input, const char *keys) {
   return 0;
 }
 
-static int cycle_while_acquiring(int wrap) {
+static int cycle_while_acquiring(enum edit_start start, int wrap) {
   static const sl_form_request_t forms[] = {
       {"first", "Service", "First?", NULL, 0, NULL, 0},
       {"second", "Service", "Second?", NULL, 0, NULL, 0}};
@@ -1371,7 +1374,7 @@ static int cycle_while_acquiring(int wrap) {
   sl_t *sl;
   int slave, answers[2] = {0};
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
-  CHECK(!read_edit_shortcut(&input, slave, 1));
+  CHECK(!read_edit_shortcut(&input, slave, start));
   sl = b->sl;
   CHECK(b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
   CHECK(sl_form_open(sl, forms, record_form, NULL, answers, &first) == SL_OK);
@@ -1620,7 +1623,7 @@ static int grant_review_edit(sl_t *sl, struct bridge *bridge, size_t total) {
   return SL_OK;
 }
 
-static int withdraw_paste_while_acquiring(int accept) {
+static int withdraw_paste_while_acquiring(enum edit_start start, int accept) {
   static const sl_form_field_t field = {
       "answer", "Branch", SL_FORM_TEXT, 1, NULL, NULL, 0};
   static const sl_form_action_t action = {"answer", "Reply", SL_FORM_ANSWER};
@@ -1634,7 +1637,7 @@ static int withdraw_paste_while_acquiring(int accept) {
   sl_t *sl;
   int slave, answers = 0;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
-  CHECK(!read_edit_shortcut(&input, slave, 1));
+  CHECK(!read_edit_shortcut(&input, slave, start));
   sl = b->sl;
   CHECK(b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
   CHECK(sl_form_open(sl, &question, record_form, NULL, &answers, &form) ==
@@ -4590,12 +4593,14 @@ int main(int argc, char **argv) {
     return stop_capacity();
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
     int native, kind, failures = 0;
-    failures += withdraw_paste_while_acquiring(0);
-    failures += withdraw_paste_while_acquiring(1);
-    failures += edit_without_abort(0);
-    failures += edit_without_abort(1);
+    failures += edit_without_abort(EDIT_QUEUED);
+    failures += edit_without_abort(EDIT_INLINE);
+    failures += edit_without_abort(EDIT_FOCUSED);
     for (kind = 0; kind <= 1; ++kind) {
-      failures += cycle_while_acquiring(kind);
+      failures += cycle_while_acquiring(EDIT_INLINE, kind);
+      failures += cycle_while_acquiring(EDIT_FOCUSED, kind);
+      failures += withdraw_paste_while_acquiring(EDIT_INLINE, kind);
+      failures += withdraw_paste_while_acquiring(EDIT_FOCUSED, kind);
       failures += returning_offer(0, kind);
       failures += returning_offer(1, kind);
       failures += superseded_hold(kind, 0);
