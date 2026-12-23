@@ -868,9 +868,9 @@ typedef struct sl_queue_backend {
   /* Bound on ordinary retained requests; zero selects 16. Three additional
    * slots reserve one SYNCHRONIZE, RESOLVE and STOP each, so ordinary pressure
    * cannot prevent reconciliation or stopping before an edit is released.
-   * After failed synchronization, an acknowledged save awaiting automatic
-   * approval can wait separately, with at most one continuation per visible
-   * queue item. */
+   * After failed synchronization, saved edits awaiting automatic approval
+   * can wait separately. They share up to prompt_queue_max_entries additional
+   * slots with rejected automatic releases awaiting a new revision. */
   size_t max_pending_requests;
 } sl_queue_backend_t;
 
@@ -886,10 +886,9 @@ typedef struct sl_queue_backend_info {
   size_t visible_count;
   /* Authoritative total accepted pending count. */
   size_t total_count;
-  /* Retained requests, including rejected text, unknown outcomes and saved
-   * edits awaiting approval. After a failed sync, a deferred approval counts
-   * here without using an ordinary request slot. Removing the item or lifting
-   * its hold ends the wait. */
+  /* Retained requests, including rejected text and unknown outcomes.
+   * Deferred approvals and rejected automatic releases awaiting updated
+   * state count here without using an ordinary mutation slot. */
   size_t pending_count;
 } sl_queue_backend_info_t;
 

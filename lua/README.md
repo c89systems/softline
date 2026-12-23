@@ -851,6 +851,7 @@ callbacks and a borrowed context.
   After a failed synchronization, `pending_count` includes saved edits waiting
   for automatic approval outside the ordinary request limit. Removing the
   item or lifting its hold clears that wait, even without a request ID.
+  Rejected automatic releases awaiting a new revision also count here.
 - `sl:queue_backend_entry(index)` returns a Lua table copied from the native
   view, including opaque backend identity and revision.
 - `sl:queue_backend_pending(index)` returns the retained request fields plus
@@ -895,7 +896,10 @@ remains editable/submittable; the recovered edit opens when the editor is empty.
 reserve one synchronization, resolution and STOP request each. Native
 cancellation/interrupt sends STOP before ABORT_EDIT, even at an ordinary
 one-request limit. A pending STOP is not duplicated; on disconnect it remains
-unknown and must be resolved by its original ID. Callbacks run on the
+unknown and must be resolved by its original ID. If an automatic release
+is rejected, Softline retries only for the same edit token on a different
+revision of that item. Waiting releases and deferred approvals share up to
+`prompt_queue_max_entries` extra slots. Callbacks run on the
 calling coroutine, including when the constructor's coroutine has been
 collected. Callback/context references are owned by the receiver and ordinary
 reference cycles remain collectible. Accepted offers enter auto-add history

@@ -106,6 +106,8 @@ the UI reports when total count exceeds the window. No full enumeration occurs
 after ordinary updates. `max_pending_requests` bounds ordinary retained requests
 (default 16). Three additional slots reserve one synchronization, one resolution
 and one STOP request so saturation cannot prevent reconciliation or stopping.
+Deferred approvals and rejected automatic releases share additional storage
+bounded by `prompt_queue_max_entries`. Both count toward `pending_count`.
 Duplicate outstanding STOP requests are refused without repeating the handoff.
 
 Native Alt-E requires both `BEGIN_EDIT` and `ABORT_EDIT` before it requests
@@ -253,7 +255,9 @@ Before acknowledgement, either a removal delta or a replacement snapshot
 can evict an observed hold from a partial window without releasing it.
 Softline identifies the evicted hold by its edit token, even if metadata
 changed its revision before cancellation. It still requests one fresh
-snapshot after acknowledgement. A matching
+snapshot after acknowledgement. If that snapshot shows the owned hold
+and a subsequent eviction hides it before cleanup runs, Softline requests
+a new snapshot for that eviction once the previous request settles. A matching
 subscription update or reconnect snapshot releases the exact owned hold
 with `ABORT_EDIT`. If a metadata change advances the item's revision while
 its edit token stays the same, cancellation uses the current revision.
@@ -262,6 +266,13 @@ A fresh snapshot without the hold ends cleanup. If the subscription shows
 the owned hold and then replaces it before acknowledgement, Softline frees
 the request slot without releasing the replacement hold. Disconnecting
 invalidates those observations because edit ownership is attachment-specific.
+
+Softline tracks an automatic `ABORT_EDIT` through the backend result.
+After a definite rejection, it retries only if the same item still carries
+the owned token at a different revision. If the mirror still shows the
+rejected revision, Softline requests one snapshot and waits for a change
+without occupying a mutation slot. A released or replaced hold ends cleanup.
+An unknown outcome still requires resolution of the original request.
 
 Custom control bindings still run while a hold is pending, so a host can
 suspend or leave the frontend without waiting for an acknowledgement. A

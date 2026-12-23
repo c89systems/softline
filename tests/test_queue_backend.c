@@ -4321,6 +4321,157 @@ static int stopped_edit(int native, int kind) {
   return 0;
 }
 
+static void cancel_acquisition(sl_t *sl, void *context) {
+  (void)context;
+  (void)sl_cancel(sl);
+}
+
+static int pump_until_idle(sl_t *sl) {
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(!*sl_buffer(sl));
+  return 0;
+}
+
+enum cleanup_case {
+  EVICT_AFTER_SYNC,
+  EVICT_BEFORE_SYNC_ACK,
+  REJECT_AFTER_DELTA,
+  REJECT_BEFORE_DELTA,
+  REJECT_SYNC,
+  TOKEN_REPLACED,
+  HOLD_RELEASED
+};
+
+static int cleanup_capacity(enum cleanup_case scenario) {
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_result_t acquired = {0}, sync = {0}, abort_result = {0};
+  sl_queue_request_t offer = {0};
+  sl_queue_backend_info_t info;
+  int slave;
+  sl_t *sl;
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  CHECK(!read_edit_shortcut(&input, slave, EDIT_INLINE));
+  sl = b->sl;
+  CHECK(b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  acquired.request_id = b->request.request_id;
+  acquired.item_id = entry.id = "item";
+  acquired.item_revision = entry.revision = "v2";
+  acquired.edit_token = entry.edit_token = "owned";
+  entry.text = "original";
+  entry.edit_held = entry.held = 1;
+  change.entries = &entry;
+  change.count = change.total_count = 1;
+  if (scenario == EVICT_AFTER_SYNC || scenario == EVICT_BEFORE_SYNC_ACK) {
+    sl_queue_result_t stop = {0};
+    CHECK(sl_set_idle_callback(sl, cancel_acquisition, NULL) == SL_OK);
+    CHECK(!sl_readline(sl, "> ") && b->stops == 1);
+    stop.request_id = b->stop_id;
+    CHECK(sl_queue_backend_result(sl, &stop) == SL_OK);
+    CHECK(sl_set_idle_callback(sl, target_idle, &input) == SL_OK);
+    CHECK(sl_queue_backend_result(sl, &acquired) == SL_OK);
+    CHECK(!pump_until_idle(sl) && b->request.operation == SL_QUEUE_SYNCHRONIZE);
+    sync.request_id = b->request.request_id;
+    CHECK(snapshot(sl, "q2", &entry, 1) == SL_OK);
+    if (scenario == EVICT_AFTER_SYNC)
+      CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+    /* A partial window loses the confirmed hold before the next pump. */
+    change.kind = SL_QUEUE_REMOVE;
+    change.previous_revision = "q2";
+    change.revision = "q3";
+    change.item_id = entry.id;
+    change.entries = NULL;
+    change.count = 0;
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    if (scenario == EVICT_BEFORE_SYNC_ACK) {
+      CHECK(!pump_until_idle(sl) && b->calls == 3);
+      CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+    }
+    CHECK(!pump_until_idle(sl) &&
+          b->request.operation == SL_QUEUE_SYNCHRONIZE &&
+          b->request.request_id != sync.request_id);
+    sync.request_id = b->request.request_id;
+    CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+    CHECK(snapshot(sl, "q4", &entry, 1) == SL_OK);
+    CHECK(!pump_until_idle(sl) && b->aborts == 1 && !strcmp(b->revision, "v2"));
+  } else {
+    change.kind = SL_QUEUE_UPSERT;
+    change.previous_revision = "q1";
+    change.revision = "q2";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    entry.held = 0;
+    entry.revision = "v3";
+    change.previous_revision = "q2";
+    change.revision = "q3";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    CHECK(sl_queue_backend_result(sl, &acquired) == SL_OK);
+    CHECK(!pump_until_idle(sl) && b->aborts == 1 && !strcmp(b->revision, "v3"));
+    abort_result.request_id = b->abort_id;
+    abort_result.status = SL_QUEUE_REJECTED;
+    if (scenario == REJECT_BEFORE_DELTA || scenario == REJECT_SYNC) {
+      CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
+      CHECK(!pump_until_idle(sl) &&
+            b->request.operation == SL_QUEUE_SYNCHRONIZE);
+      sync.request_id = b->request.request_id;
+      if (scenario == REJECT_SYNC)
+        sync.status = SL_QUEUE_REJECTED;
+      else
+        CHECK(snapshot(sl, "q3", &entry, 1) == SL_OK);
+      CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+      CHECK(!pump_until_idle(sl) && b->calls == 3);
+      /* No blind retry or permanent reservation of the only mutation slot. */
+      offer.operation = SL_QUEUE_OFFER;
+      offer.text = "unrelated";
+      CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+    }
+    entry.revision = "v4";
+    if (scenario == TOKEN_REPLACED)
+      entry.edit_token = "other";
+    if (scenario == HOLD_RELEASED) {
+      entry.edit_held = 0;
+      entry.edit_token = NULL;
+    }
+    change.previous_revision = "q3";
+    change.revision = "q4";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    if (scenario == REJECT_BEFORE_DELTA || scenario == REJECT_SYNC) {
+      sl_queue_result_t other = {0};
+      other.request_id = b->request.request_id;
+      other.item_id = "unrelated";
+      other.item_revision = "1";
+      CHECK(!pump_until_idle(sl) && b->aborts == 1);
+      CHECK(sl_queue_backend_result(sl, &other) == SL_OK);
+    } else
+      CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
+    CHECK(!pump_until_idle(sl));
+    if (scenario == TOKEN_REPLACED || scenario == HOLD_RELEASED)
+      CHECK(b->aborts == 1);
+    else
+      CHECK(b->aborts == 2 && b->abort_id != abort_result.request_id &&
+            !strcmp(b->revision, "v4"));
+  }
+  if (scenario != TOKEN_REPLACED && scenario != HOLD_RELEASED) {
+    CHECK(!strcmp(b->token, "owned") && !strcmp(b->id, "item"));
+    abort_result.status = SL_QUEUE_ACCEPTED;
+    abort_result.request_id = b->abort_id;
+    abort_result.item_id = entry.id;
+    abort_result.item_revision = "released";
+    CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
+  }
+  CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count);
+  offer.operation = SL_QUEUE_OFFER;
+  offer.text = "next";
+  CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
+}
+
 static int stop_capacity(void) {
   struct bridge b;
   sl_queue_request_t req;
@@ -4589,8 +4740,13 @@ int main(int argc, char **argv) {
     return review_revision();
   if (argc == 2 && !strcmp(argv[1], "history"))
     return native_history();
-  if (argc == 2 && !strcmp(argv[1], "stop-capacity"))
-    return stop_capacity();
+  if (argc == 2 && !strcmp(argv[1], "stop-capacity")) {
+    enum cleanup_case scenario;
+    int failures = stop_capacity();
+    for (scenario = EVICT_AFTER_SYNC; scenario <= HOLD_RELEASED; ++scenario)
+      failures += cleanup_capacity(scenario);
+    return failures;
+  }
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
     int native, kind, failures = 0;
     failures += edit_without_abort(EDIT_QUEUED);

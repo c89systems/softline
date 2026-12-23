@@ -52,7 +52,7 @@ struct sl_backend {
   size_t count, total;
   backend_pending_t *pending;
   backend_pending_t *active_request;
-  size_t pending_count, pending_limit;
+  size_t pending_count, pending_limit, retained_limit;
   sl_queue_request_id_t serial;
   char *revision;
   int synchronized, callback_active, needs_sync, sync_pending;
@@ -221,6 +221,12 @@ static int awaiting_approval(const backend_pending_t *pending) {
          pending->status == SL_QUEUE_ACCEPTED;
 }
 
+static int rejected_release(const backend_pending_t *pending) {
+  return pending->abandoned &&
+         pending->value.operation == SL_QUEUE_ABORT_EDIT &&
+         pending->status == SL_QUEUE_REJECTED;
+}
+
 static void request_remove(sl_backend_t *backend, size_t index) {
   request_free(backend->pending + index);
   --backend->pending_count;
@@ -250,11 +256,11 @@ int sl_backend_create(sl_t *self, const sl_config_t *config) {
   backend = calloc(1, sizeof(*backend));
   if (!backend)
     return SL_ERROR_NOMEM;
-  /* A failed recovery may leave one acknowledged approval waiting per item
-   * in the bounded mirror, independent of the mutation and control slots. */
+  /* Waiting approvals and rejected cleanup attempts share the bounded
+   * continuation space. Always reserve three independent control slots. */
+  backend->retained_limit = limit + (size_t)config->prompt_queue_max_entries;
   backend->pending =
-      calloc(limit + 3 + (size_t)config->prompt_queue_max_entries,
-             sizeof(*backend->pending));
+      calloc(backend->retained_limit + 3, sizeof(*backend->pending));
   if (!backend->pending) {
     free(backend);
     return SL_ERROR_NOMEM;
@@ -311,15 +317,18 @@ static int item_busy(const sl_backend_t *backend, const char *id) {
   return 0;
 }
 
-static int ordinary_slot_available(const sl_backend_t *backend) {
-  size_t index, ordinary = 0;
+static int ordinary_slot_available(const sl_backend_t *backend, int replacing) {
+  size_t index, ordinary = 0, retained = 0;
   for (index = 0; index < backend->pending_count; ++index) {
     const backend_pending_t *pending = backend->pending + index;
-    if (!pending->deferred_approval &&
-        !reserved_operation(pending->value.operation))
+    if (reserved_operation(pending->value.operation))
+      continue;
+    ++retained;
+    if (!pending->deferred_approval && !rejected_release(pending))
       ++ordinary;
   }
-  return ordinary < backend->pending_limit;
+  return ordinary < backend->pending_limit &&
+         (replacing || retained < backend->retained_limit);
 }
 
 /* Suppression belongs to the visible row. Only the pending request survives
@@ -404,7 +413,7 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
       if (backend->pending[index].value.operation == input->operation)
         return error(self, SL_ERROR_NOT_READY,
                      "backend control request already outstanding");
-  } else if (!ordinary_slot_available(backend))
+  } else if (!ordinary_slot_available(backend, 0))
     return error(self, SL_ERROR_FULL, "backend request retention is full");
   if (backend->serial == ULONG_MAX)
     return error(self, SL_ERROR_FULL, "backend request identities exhausted");
@@ -559,6 +568,8 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   pending->result_token = edit_token;
   pending->pending = 0;
   pending->status = result->status;
+  if (rejected_release(pending))
+    pending->seen = 0;
   /* A result never recreates an evicted row or leaves a record outside
    * the bounded view. Duplicate effects are prevented by the backend. */
   if (pending->value.operation == SL_QUEUE_WITHDRAW)
@@ -590,8 +601,9 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
     if (impl->history_auto_add && pending->value.operation == SL_QUEUE_OFFER)
       history_status = sl_history_add(self, pending->value.text);
     /* Retain an acknowledgement while a native action depends on it. */
-    if (!pending->want_edit && !pending->want_steer && !pending->want_approve &&
-        !pending->abandoned)
+    if (pending->value.operation == SL_QUEUE_ABORT_EDIT ||
+        (!pending->want_edit && !pending->want_steer &&
+         !pending->want_approve && !pending->abandoned))
       request_remove(backend, index);
     return history_status;
   }
@@ -600,7 +612,8 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
       (pending->value.operation == SL_QUEUE_SYNCHRONIZE ||
        pending->value.operation == SL_QUEUE_RESOLVE))
     request_remove(backend, index);
-  else if (result->status == SL_QUEUE_REJECTED && !pending->value.text)
+  else if (result->status == SL_QUEUE_REJECTED && !pending->value.text &&
+           !rejected_release(pending))
     request_remove(backend, index);
   return SL_OK;
 }
@@ -612,6 +625,8 @@ static int matches_hold_token(const backend_pending_t *pending,
   int accepted = !pending->pending && pending->status == SL_QUEUE_ACCEPTED;
   const char *edit_token =
       accepted ? pending->result_token : pending->observed.edit_token;
+  if (pending->value.operation == SL_QUEUE_ABORT_EDIT)
+    edit_token = pending->value.edit_token;
   return entry && entry->value.edit_token &&
          !strcmp(entry->value.edit_token, edit_token);
 }
@@ -739,6 +754,16 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
                   (pending->pending ||
                    (!complete && pending->status == SL_QUEUE_UNKNOWN)) &&
                   !find_entry(entries, count, pending->value.item_id);
+    if (rejected_release(pending)) {
+      if (change->kind == SL_QUEUE_SNAPSHOT)
+        pending->seen = 1;
+      else if (change->kind == SL_QUEUE_REMOVE &&
+               !strcmp(changed_item, pending->value.item_id)) {
+        pending->seen = complete;
+        pending->sync_requested = 0;
+      }
+      continue;
+    }
     if (missing ||
         (acquisition && same_item && change->kind == SL_QUEUE_REMOVE)) {
       /* A complete view proves removal even before BEGIN_EDIT returns.
@@ -748,6 +773,8 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
         pending->seen = 1;
       else if (matches_hold_token(pending,
                                   find(backend, pending->value.item_id))) {
+        /* Any earlier snapshot described the hold before this eviction. */
+        pending->sync_requested = 0;
         pending->seen = 0;
         pending->observed_revision[0] = 0;
         pending->observed.edit_token[0] = 0;
@@ -1067,7 +1094,7 @@ sl_queue_request_id_t sl_backend_required_recovery(const sl_impl_t *impl) {
   const sl_backend_t *backend = impl->backend;
   if (!backend || impl->prompt_queue.approval_focused ||
       backend->pending_count < backend->pending_limit ||
-      ordinary_slot_available(backend))
+      ordinary_slot_available(backend, 0))
     return 0;
   return newest_rejected(backend);
 }
@@ -1484,7 +1511,8 @@ pump:
     backend_pending_t *pending = backend->pending + index;
     backend_entry_t *entry;
     int queue_index;
-    if (deferred_only && !pending->deferred_approval)
+    int retry = rejected_release(pending);
+    if (deferred_only && !pending->deferred_approval && !retry)
       continue;
     if (awaiting_approval(pending)) {
       sl_prompt_id_t approve = 0;
@@ -1513,7 +1541,8 @@ pump:
          * until we can recheck the saved revision. */
         if (item_busy(backend, entry->value.id))
           continue;
-        if (pending->deferred_approval && !ordinary_slot_available(backend)) {
+        if (pending->deferred_approval &&
+            !ordinary_slot_available(backend, 1)) {
           pending->seen = 1;
           capacity_wait = 1;
           continue;
@@ -1565,14 +1594,16 @@ pump:
         backend->pending[backend->pending_count - 1].want_edit = edit;
       continue;
     }
-    if (pending->pending || pending->status != SL_QUEUE_ACCEPTED ||
-        pending->value.operation != SL_QUEUE_BEGIN_EDIT)
+    if (!retry && (pending->pending || pending->status != SL_QUEUE_ACCEPTED ||
+                   pending->value.operation != SL_QUEUE_BEGIN_EDIT))
       continue;
-    entry = find(backend, pending->result_id);
+    entry = find(backend, pending->value.item_id);
     if (!matches_hold_token(pending, entry)) {
-      if (pending->seen) {
-        (void)error(self, SL_ERROR_CONFLICT,
-                    "backend item changed before editing could open");
+      if (pending->seen ||
+          (retry && (entry || backend->count == backend->total))) {
+        if (!pending->abandoned)
+          (void)error(self, SL_ERROR_CONFLICT,
+                      "backend item changed before editing could open");
         request_remove(backend, index--);
         redraw = 1;
       } else if (pending->abandoned) {
@@ -1583,6 +1614,19 @@ pump:
       } else if (!wait_for_snapshot(self, pending))
         request_remove(backend, index--);
       continue;
+    }
+    if (retry) {
+      /* Rejection can precede the ordered update. Query once, then only
+       * retry a different revision of the same owned hold. */
+      if (!strcmp(entry->value.revision, pending->value.item_revision)) {
+        if (!pending->sync_requested && !pending->seen)
+          (void)wait_for_snapshot(self, pending);
+        continue;
+      }
+      if (!ordinary_slot_available(backend, 1)) {
+        capacity_wait = 1;
+        continue;
+      }
     }
     /* A metadata update can supersede the acquired revision without
      * releasing our hold. Confirm an unseen acquisition first, then use
@@ -1603,8 +1647,6 @@ pump:
       memset(&request, 0, sizeof(request));
       request.operation = SL_QUEUE_ABORT_EDIT;
       request.item_id = entry->value.id;
-      /* Retain the acknowledged hold until the bridge accepts its release.
-       * No editor draft may open after cancellation, even for a late ACK. */
       /* Reuse this completed request's retention slot, including when the
        * configured ordinary budget is one. Restore it if handoff fails. */
       --backend->pending_count;
@@ -1612,6 +1654,8 @@ pump:
               (backend->pending_count - index) * sizeof(*pending));
       status = sl_queue_backend_request_impl(self, &request, NULL);
       if (status == SL_OK) {
+        /* The abort now owns cleanup until the backend acknowledges it. */
+        backend->pending[backend->pending_count - 1].abandoned = 1;
         request_free(&completed);
         --index;
       } else {
@@ -1636,10 +1680,9 @@ pump:
         redraw = 1;
     }
   }
-  /* Later entries can release the last ordinary slot. Revisit only
-   * deferred approvals before blocking for input. These continuations
-   * do not occupy ordinary slots, so one extra pass is sufficient. */
-  if (!deferred_only && capacity_wait && ordinary_slot_available(backend)) {
+  /* Later entries can release the last ordinary slot. Revisit waiting
+   * approvals and releases once before blocking for input. */
+  if (!deferred_only && capacity_wait && ordinary_slot_available(backend, 1)) {
     deferred_only = 1;
     goto pump;
   }
@@ -1666,6 +1709,7 @@ int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,
     return 0;
   for (index = 0; index < backend->pending_count; ++index) {
     if (backend->pending[index].pending ||
+        rejected_release(backend->pending + index) ||
         backend->pending[index].status == SL_QUEUE_ACCEPTED) {
       if (sl_queue_display_ready(impl, backend->pending[index].display_started,
                                  now, deadline))
