@@ -1390,6 +1390,81 @@ static int cycle_while_acquiring(int wrap) {
   return 0;
 }
 
+static int returning_offer(int edit, int restore) {
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  const char *ids[] = {"older", "newer"};
+  const char *revs[] = {"q0", "q1", "q2"};
+  sl_queue_request_id_t offers[2];
+  sl_queue_request_t request = {0};
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_result_t result = {0};
+  sl_t *sl;
+  int slave, i;
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  sl = create(b, slave, slave, 2);
+  CHECK(sl && sl_set_prompt_queue_profile(
+                  sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  CHECK(snapshot(sl, revs[0], NULL, 0) == SL_OK);
+  request.operation = SL_QUEUE_OFFER;
+  request.text = entry.text = "same text";
+  entry.revision = "v1";
+  change.kind = SL_QUEUE_UPSERT;
+  change.entries = &entry;
+  change.count = 1;
+  for (i = 0; i < 2; ++i) {
+    CHECK(sl_queue_backend_request(sl, &request, &offers[i]) == SL_OK);
+    entry.id = ids[i];
+    change.request_id = offers[i];
+    change.previous_revision = revs[i];
+    change.revision = revs[i + 1];
+    change.index = i;
+    change.total_count = i + 1;
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  }
+  /* Evict the newest row without withdrawing it. Its untagged return
+   * gets a new mirror-local ID before either offer is acknowledged. */
+  change.request_id = 0;
+  change.kind = SL_QUEUE_REMOVE;
+  change.previous_revision = "q2";
+  change.revision = "q3";
+  change.item_id = ids[1];
+  change.entries = NULL;
+  change.count = 0;
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  if (restore) {
+    change.kind = SL_QUEUE_UPSERT;
+    change.previous_revision = "q3";
+    change.revision = "q4";
+    change.item_id = NULL;
+    change.entries = &entry;
+    change.count = 1;
+    entry.revision = "v2";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  }
+  CHECK(sl_set_idle_callback(sl, target_idle, &input) == SL_OK);
+  CHECK(!read_target_burst(&input, edit ? "\033e" : "\033\r"));
+  CHECK(b->calls == 2);
+  for (i = 0; i < 2; ++i) {
+    result.request_id = offers[i];
+    result.item_id = ids[i];
+    result.item_revision = "v1";
+    CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  }
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(b->calls == 3 && !strcmp(b->id, ids[restore]) &&
+        !strcmp(b->revision, restore ? "v2" : "v1") &&
+        b->request.operation ==
+            (edit ? SL_QUEUE_BEGIN_EDIT : SL_QUEUE_SET_INTENT));
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
+}
+
 static int keyboard_targets(void) {
   int i, failed = 0;
   for (i = 0; i <= 1; ++i) {
@@ -4521,6 +4596,8 @@ int main(int argc, char **argv) {
     failures += edit_without_abort(1);
     for (kind = 0; kind <= 1; ++kind) {
       failures += cycle_while_acquiring(kind);
+      failures += returning_offer(0, kind);
+      failures += returning_offer(1, kind);
       failures += superseded_hold(kind, 0);
       failures += superseded_hold(kind, 1);
     }

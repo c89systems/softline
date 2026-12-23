@@ -77,8 +77,10 @@ it, suppression starts when that exact revision appears.
 A replacement revision stays visible independently of the old request.
 Alt-E and Alt-Enter skip withdrawn revisions when choosing the newest
 queue entry, even before the subscription delivers REMOVE.
-An insertion tagged with the offer's request ID lets Softline skip that
-row even before the offer acknowledgement arrives. If the shortcut is
+An insertion tagged with the offer's request ID identifies the pending
+offer by backend item ID. Alt-E and Alt-Enter skip it while it is outside
+the visible window or withdrawn. If it returns before acknowledgement,
+the shortcuts use its current visible revision. If the shortcut is
 already tied to a pending offer when Softline learns that its target was
 withdrawn, the action ends without affecting a different item.
 Queue APIs and dispatch are immediate. Approvals, active edits, rejected/unknown

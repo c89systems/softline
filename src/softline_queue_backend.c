@@ -26,8 +26,11 @@ typedef struct {
   int pending, seen, want_edit, want_steer, want_approve, abandoned;
   int sync_requested, await_reconnect_snapshot;
   int deferred_approval;
-  sl_prompt_id_t offered_id;
-  char observed_revision[TOKEN_CAP], observed_token[TOKEN_CAP];
+  char observed_revision[TOKEN_CAP];
+  union {
+    char offer_id[TOKEN_CAP];
+    char edit_token[TOKEN_CAP];
+  } observed;
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
 } backend_pending_t;
@@ -566,7 +569,7 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   if (result->status == SL_QUEUE_ACCEPTED &&
       pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
       (pending->abandoned || !strcmp(pending->observed_revision, revision)) &&
-      !strcmp(pending->observed_token, edit_token))
+      !strcmp(pending->observed.edit_token, edit_token))
     pending->seen = 1;
   if (pending->value.operation == SL_QUEUE_SYNCHRONIZE &&
       result->status != SL_QUEUE_ACCEPTED) {
@@ -608,7 +611,7 @@ static int matches_hold_token(const backend_pending_t *pending,
                               const backend_entry_t *entry) {
   int accepted = !pending->pending && pending->status == SL_QUEUE_ACCEPTED;
   const char *edit_token =
-      accepted ? pending->result_token : pending->observed_token;
+      accepted ? pending->result_token : pending->observed.edit_token;
   return entry && entry->value.edit_token &&
          !strcmp(entry->value.edit_token, edit_token);
 }
@@ -720,7 +723,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   queue->auto_approval = change->auto_approval;
   /* Match borrowed IDs before releasing mirror or request storage. */
   if (change->kind == SL_QUEUE_UPSERT)
-    changed_item = change->entries[0].id;
+    changed_item = entries[change->index].value.id;
   else if (change->kind == SL_QUEUE_REMOVE)
     changed_item = change->item_id;
   for (index = 0; index < backend->pending_count; ++index) {
@@ -747,7 +750,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
                                   find(backend, pending->value.item_id))) {
         pending->seen = 0;
         pending->observed_revision[0] = 0;
-        pending->observed_token[0] = 0;
+        pending->observed.edit_token[0] = 0;
       }
       continue;
     }
@@ -756,10 +759,13 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (pending->value.request_id == change->request_id &&
         ((!pending->want_approve && !acquisition) || same_item)) {
       pending->seen = 1;
+      /* A row returning to a bounded window gets a new local ID. Keep
+       * the backend ID from the first tagged insertion across evictions. */
       if (pending->value.operation == SL_QUEUE_OFFER &&
           change->kind == SL_QUEUE_UPSERT && count > backend->count &&
-          !pending->offered_id)
-        pending->offered_id = entries[change->index].local_id;
+          !pending->observed.offer_id[0])
+        memcpy(pending->observed.offer_id, changed_item,
+               strlen(changed_item) + 1);
     }
     if (pending->pending || pending->status != SL_QUEUE_ACCEPTED)
       continue;
@@ -807,7 +813,7 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
             !strcmp(item->value.id, pending->value.item_id)) {
           memcpy(pending->observed_revision, item->value.revision,
                  strlen(item->value.revision) + 1);
-          memcpy(pending->observed_token, item->value.edit_token,
+          memcpy(pending->observed.edit_token, item->value.edit_token,
                  strlen(item->value.edit_token) + 1);
         }
       }
@@ -868,7 +874,7 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
        * observation cannot settle a hold after reconnect. */
       if (pending->value.operation == SL_QUEUE_BEGIN_EDIT) {
         pending->observed_revision[0] = 0;
-        pending->observed_token[0] = 0;
+        pending->observed.edit_token[0] = 0;
       }
       if (pending->value.operation == SL_QUEUE_SYNCHRONIZE ||
           pending->value.operation == SL_QUEUE_RESOLVE) {
@@ -1117,8 +1123,8 @@ static backend_pending_t *newest_pending_target(sl_backend_t *backend,
     if (!pending->pending)
       continue;
     if (pending->value.operation == SL_QUEUE_OFFER) {
-      if (pending->offered_id) {
-        backend_entry_t *entry = find_local(backend, pending->offered_id);
+      if (pending->observed.offer_id[0]) {
+        backend_entry_t *entry = find(backend, pending->observed.offer_id);
         if (!entry || entry->withdrawn)
           continue;
       }
