@@ -644,7 +644,9 @@ static int sl_prompt_review_index(const sl_impl_t *impl, sl_prompt_id_t id) {
  * view is not a queue approval, even if a watch later supplies one. */
 static sl_prompt_id_t sl_next_review_approval(const sl_impl_t *impl) {
   int index;
-  if (impl->forms && (!impl->form || impl->form->next))
+  /* Alt-E owns queue input until its acquisition settles. Wrap among
+   * forms instead of reopening a dialog that cannot receive decisions. */
+  if (impl->approval_edit || (impl->forms && (!impl->form || impl->form->next)))
     return 0;
   index = sl_prompt_review_index(impl, 0);
   return index < 0 ? 0 : impl->prompt_queue.items[index].info.id;

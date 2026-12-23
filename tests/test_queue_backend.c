@@ -1360,7 +1360,7 @@ static int read_target_burst(struct target_input *input, const char *keys) {
   return 0;
 }
 
-static int cycle_while_acquiring(void) {
+static int cycle_while_acquiring(int wrap) {
   static const sl_form_request_t forms[] = {
       {"first", "Service", "First?", NULL, 0, NULL, 0},
       {"second", "Service", "Second?", NULL, 0, NULL, 0}};
@@ -1377,9 +1377,11 @@ static int cycle_while_acquiring(void) {
   CHECK(sl_form_open(sl, forms, record_form, NULL, answers, &first) == SL_OK);
   CHECK(sl_form_open(sl, forms + 1, record_form, NULL, answers + 1, &second) ==
         SL_OK);
-  CHECK(sl_form_focus(first) == SL_OK);
+  /* A pending Alt-E owns chat input. From the last form Alt-A must wrap
+   * to the first, so x always acts on the form the operator sees. */
+  CHECK(sl_form_focus(wrap ? second : first) == SL_OK);
   CHECK(!read_target_burst(&input, "\033ax"));
-  CHECK(!answers[0] && answers[1] == 1 && b->calls == 1);
+  CHECK(answers[0] == wrap && answers[1] == !wrap && b->calls == 1);
   sl_form_close(first);
   sl_form_close(second);
   sl_destroy(sl);
@@ -4513,12 +4515,12 @@ int main(int argc, char **argv) {
     return stop_capacity();
   if (argc == 2 && !strcmp(argv[1], "stop-edit")) {
     int native, kind, failures = 0;
-    failures += cycle_while_acquiring();
     failures += withdraw_paste_while_acquiring(0);
     failures += withdraw_paste_while_acquiring(1);
     failures += edit_without_abort(0);
     failures += edit_without_abort(1);
     for (kind = 0; kind <= 1; ++kind) {
+      failures += cycle_while_acquiring(kind);
       failures += superseded_hold(kind, 0);
       failures += superseded_hold(kind, 1);
     }
