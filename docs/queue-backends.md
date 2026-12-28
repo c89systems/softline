@@ -372,7 +372,7 @@ its acknowledged absolute path. Completed images remain in `build/`; set
 See [image handover](image-paste.md#remote-chat-example) for limits and cleanup.
 
 The TCP examples opt in to [c89.systems' libcbor](https://github.com/c89systems/libcbor).
-The TCP run targets and `make build-cbor-debug` resolve the pinned libcbor 0.3.0,
+The TCP run targets and `make build-cbor-debug` resolve the pinned libcbor 0.5.0,
 lonejson 0.52.0 and cpkt 0.8.0 SDKs for supported targets from the verified
 dependency cache.
 Missing archives are downloaded and checked against the pinned SHA-256 digests.
