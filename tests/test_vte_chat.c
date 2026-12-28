@@ -465,7 +465,12 @@ static int approval_resize_case(const char *example) {
   send_input(&c, "start-response\r");
   REQUIRE(wait_frame(&c, "A 4 awaiting approval", "> \n", -1, 2) == 0);
   REQUIRE(pause_producer(&c) == 0 && c.worker > 0);
-  send_input(&c, "ordinary-first\rordinary-second\r\033a\033n\033a\033n");
+  send_input(&c, "ordinary-first\rordinary-second\r");
+  REQUIRE(wait_frame(&c, "Q 6. ordinary-second", "> \n", -1, 2) == 0);
+  /* Each decision belongs to the displayed head, including over TCP. */
+  send_input(&c, "\033a\033n");
+  REQUIRE(wait_frame(&c, "Demo steering request #2:", "> \n", -1, 2) == 0);
+  send_input(&c, "\033a\033n");
   REQUIRE(wait_frame(&c, "Demo queued request #3:", "> \n", -1, 2) == 0);
   s = transcript(&c.screen, frames->observed[0]);
   input_row = s.row;

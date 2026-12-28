@@ -118,8 +118,11 @@ static int exercise(void) {
   mark = e.length;
   REQUIRE(send_bytes(&e, "\033e") == 0);
   REQUIRE(wait_for(&e, "H editing: approval required", mark) == 0);
-  REQUIRE(send_bytes(&e, "\025edited-demo-steer\r") == 0);
+  /* The demo can offer a multiline steer. Stash the entire draft, then
+   * wait for the saved preview before targeting that revision again. */
+  REQUIRE(send_bytes(&e, "\033kedited-demo-steer\r") == 0);
   REQUIRE(wait_for(&e, "Alt-E edit / Steering:", mark) == 0);
+  REQUIRE(wait_for(&e, "  edited-demo-steer", mark) == 0);
   REQUIRE(!quoted(&e, "> edited-demo-steer", printed));
   mark = e.length;
   REQUIRE(send_bytes(&e, "\033a\033e") == 0);
