@@ -82,7 +82,7 @@ offer by backend item ID. Alt-E and Alt-Enter skip it while it is outside
 the visible window or withdrawn. If it returns before acknowledgement,
 the shortcuts use its current visible revision. If the shortcut is
 already tied to a pending offer when Softline learns that its target was
-withdrawn, the action ends without affecting a different item.
+withdrawn, the action ends and discards any input reserved for that edit.
 Queue APIs and dispatch are immediate. Approvals, active edits, rejected/unknown
 outcomes and connection notices remain immediate. The editor's input wait wakes
 at the next display deadline; this adds no worker or recurring polling timer.
@@ -201,8 +201,8 @@ backend work. If the revision has advanced while the token still belongs to
 this attachment, Softline releases the hold with `ABORT_EDIT` at the current
 revision. It discards input buffered for the edit. This also applies
 when the subscription delivers both revisions before the acknowledgement.
-If typing during disconnection created a newer draft, it remains
-editable and submittable; the recovered hold opens only once the editor is empty.
+Disconnection returns input to chat. A recovered hold opens only once the
+editor is empty and any newer chat paste has finished.
 
 Immediate Enter → Alt-E and Alt-Enter promotion preserve that intent while
 admission is pending. Input typed while the edit hold is being acquired stays

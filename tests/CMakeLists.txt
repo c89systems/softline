@@ -464,7 +464,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       LABELS "unit;queue;editing;memcheck" TIMEOUT 10)
   endforeach()
   set(edit_cases missing revision ownership sync_refused sync_rejected ack_first
-    clear_draft submit_draft recovered_hold stale_observation repeat_disconnect)
+    clear_draft submit_draft recovered_hold stale_observation repeat_disconnect
+    chat_paste empty_paste)
   set(edit_case 0)
   foreach(edit_name IN LISTS edit_cases)
     add_test(NAME softline_queue_backend_edit_reconnect_${edit_name}

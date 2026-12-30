@@ -1227,7 +1227,7 @@ static int withdrawn_offer(const char *keys, int tagged) {
           (keys[1] == 'e' ? SL_QUEUE_BEGIN_EDIT : SL_QUEUE_SET_INTENT));
   } else {
     /* Only the result can identify this target. Do not retarget it. */
-    CHECK(bridge->calls == 2 && !info.pending_count);
+    CHECK(bridge->calls == 2 && !info.pending_count && !*sl_buffer(sl));
   }
   sl_destroy(sl);
   close(bridge->master);
@@ -1477,6 +1477,8 @@ static int keyboard_targets(void) {
     failed += withdrawn_offer("\033e", i);
     failed += withdrawn_offer("\033\r", i);
   }
+  failed += withdrawn_offer("\033eaddendum\r", 0);
+  failed += withdrawn_offer("\033e\033[200~addendum\033[201~\r", 0);
   for (i = FOCUSED_PENDING; i <= PROMOTE_WITHDRAWN_ONLY; ++i)
     failed += keyboard_target(i);
   return failed;
@@ -3966,9 +3968,12 @@ struct reconnect_edit {
   sl_queue_request_id_t acquisition;
 };
 
+#define RECONNECT_CHAT_PASTE 11
+#define RECONNECT_EMPTY_PASTE 12
+
 /* Cases: missing item, changed revision, lost ownership, refused/rejected sync,
  * ACK before snapshot, clear/submit a newer draft, recovered hold, stale seen,
- * and a second disconnect before resolution.
+ * a second disconnect before resolution, and a live chat paste.
  */
 static int reconnect_step(sl_t *sl, struct reconnect_edit *r) {
   struct bridge *b = &r->bridge;
@@ -3977,7 +3982,15 @@ static int reconnect_step(sl_t *sl, struct reconnect_edit *r) {
   sl_queue_change_t change;
   sl_queue_backend_info_t info;
   sl_prompt_queue_entry_info_t draft;
+  const char *new_draft = "newer", *typed = new_draft;
   char drain[4096];
+  if (r->kind == RECONNECT_CHAT_PASTE) {
+    typed = "newer\033[200~fragment";
+    new_draft = "newerfragment";
+  } else if (r->kind == RECONNECT_EMPTY_PASTE) {
+    typed = "\033[200~";
+    new_draft = "";
+  }
   while (read(b->master, drain, sizeof(drain)) > 0) {
   }
   CHECK(++r->ticks < 30);
@@ -4012,9 +4025,19 @@ static int reconnect_step(sl_t *sl, struct reconnect_edit *r) {
     memset(&change, 0, sizeof(change));
     change.kind = SL_QUEUE_DISCONNECTED;
     CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
-    CHECK(write(b->master, "newer", 5) == 5);
+    CHECK(write(b->master, typed, strlen(typed)) == (ssize_t)strlen(typed));
     r->phase = 2;
-  } else if (r->phase == 2 && !strcmp(sl_buffer(sl), "newer")) {
+  } else if (r->phase == 2 && !strcmp(sl_buffer(sl), new_draft)) {
+    if (r->kind >= RECONNECT_CHAT_PASTE) {
+      static const char tail[] = "tail\033[201~X\r";
+      /* Acceptance precedes a complete view without the old edit hold.
+       * This paste belongs to chat and may still have an empty buffer. */
+      CHECK(sl_queue_backend_result(sl, &ack) == SL_OK);
+      CHECK(snapshot(sl, "reconnected", NULL, 0) == SL_OK);
+      CHECK(write(b->master, tail, sizeof(tail) - 1) == sizeof(tail) - 1);
+      r->phase = 8;
+      return 0;
+    }
     if (r->kind == 10) {
       CHECK(snapshot(sl, "first-reconnect", &entry, 1) == SL_OK);
       memset(&change, 0, sizeof(change));
@@ -4122,6 +4145,13 @@ static int reconnect_step(sl_t *sl, struct reconnect_edit *r) {
     r->phase = 7;
   } else if (r->phase == 6 && !strcmp(sl_buffer(sl), "done")) {
     CHECK(!draft.id);
+    CHECK(sl_suspend(sl) == SL_OK);
+    r->phase = 7;
+  } else if (r->phase == 8) {
+    CHECK(
+        !draft.id && b->calls == 2 && b->request.operation == SL_QUEUE_OFFER &&
+        !strcmp(b->text, r->kind == RECONNECT_CHAT_PASTE ? "newerfragmenttailX"
+                                                         : "tailX"));
     CHECK(sl_suspend(sl) == SL_OK);
     r->phase = 7;
   }
