@@ -208,6 +208,25 @@ static void admission(int native) {
   teardown(&f);
 }
 
+static void submit_paste_prefix(sl_t *sl, void *userdata) {
+  struct fixture *f = userdata;
+  static const char rest[] = "discard\033[201~\033e!\r";
+  if (!f->calls && !strcmp(sl_buffer(sl), "/command")) {
+    CHECK(sl_submit(sl) == SL_OK);
+    CHECK(write(f->master, rest, sizeof(rest) - 1) ==
+          (ssize_t)sizeof(rest) - 1);
+  }
+}
+
+static void edit_after_discarded_paste(int native) {
+  struct fixture f;
+  setup(&f, native, 4);
+  CHECK(sl_set_idle_callback(f.sl, submit_paste_prefix, &f) == SL_OK);
+  expect(&f, "\033[200~/command", "/command!", SL_PROMPT_SOURCE_QUEUED, 0);
+  CHECK(f.edited && sl_last_prompt_id(f.sl) == f.edited && f.history == 1);
+  teardown(&f);
+}
+
 static void boundaries(int native) {
   struct fixture f;
   sl_prompt_queue_entry_info_t info;
@@ -1416,6 +1435,7 @@ int main(int argc, char **argv) {
       continue;
     }
     admission(native);
+    edit_after_discarded_paste(native);
     boundaries(native);
     stopped(native);
     fresh_turns_with_paused_backlog(native);

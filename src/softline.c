@@ -9328,12 +9328,12 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         command = SL_EDIT_INSERT;
       sl_edit_begin(&impl->edit, command);
     }
-    /* A watch completion may become ready while a key sequence is being
-     * decoded. Preserve a real key; release FIFO work only on an otherwise
-     * idle iteration. */
-    if (key == SL_KEY_NONE && queue_dispatch && impl->request_queue_dispatch &&
-        !sl_image_pending(impl) && impl->len == 0 &&
-        !impl->history_search_active && !impl->control_x_pending &&
+    /* A consumed key can read as NONE, including a discarded paste closer.
+     * Deliver only after the terminal poll has exhausted buffered input. */
+    if (idle_read && key == SL_KEY_NONE && queue_dispatch &&
+        impl->request_queue_dispatch && !sl_image_pending(impl) &&
+        impl->len == 0 && !impl->history_search_active &&
+        !impl->control_x_pending &&
         (dispatch_index = sl_prompt_queue_dispatch_index(impl)) >= 0) {
       queued = sl_prompt_queue_deliver_raw(&impl->prompt_queue, dispatch_index);
       if (!queued) {
