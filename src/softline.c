@@ -1340,10 +1340,10 @@ static int sl_enable_raw(sl_t *self) {
     return -1;
   }
   impl->raw_active = 1;
-  /* A paste can outlive a read. Never flush a partial delimiter while
-   * a decoder is waiting for it. */
+  /* A paste or focus request can outlive a read. The current view must
+   * finish its buffered input before focus changes. */
   preserve_input = impl->terminal_active || impl->terminal_recovery_pending ||
-                   sl_paste_in_progress(impl);
+                   impl->form_focus_pending || sl_paste_in_progress(impl);
   if (sl_tty_setattr(impl->input_fd, preserve_input ? TCSANOW : TCSAFLUSH,
                      &raw) != 0) {
     sl_disable_raw(self);

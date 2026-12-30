@@ -900,7 +900,9 @@ one-request limit. A pending STOP is not duplicated; on disconnect it remains
 unknown and must be resolved by its original ID. If an automatic release
 is rejected, Softline retries only for the same edit token on a different
 revision of that item. Waiting releases and deferred approvals share up to
-`prompt_queue_max_entries` extra slots. Callbacks run on the
+`prompt_queue_max_entries` extra slots. A native edit or save-and-approve
+needs space for its follow-up. At that limit, Enter can still save an
+open edit for manual approval. Callbacks run on the
 calling coroutine, including when the constructor's coroutine has been
 collected. Callback/context references are owned by the receiver and ordinary
 reference cycles remain collectible. Accepted offers enter auto-add history

@@ -1713,9 +1713,66 @@ static int host_form_focus(int live_output) {
   return 0;
 }
 
+struct suspended_focus {
+  struct focus_host host;
+  int slave, phase, failed;
+};
+
+static void suspend_before_focus(sl_t *editor, void *context) {
+  struct suspended_focus *input = context;
+  struct focus_host *host = &input->host;
+  struct pollfd ready = {input->slave, POLLIN, 0};
+  switch (input->phase++) {
+  case 0:
+    if (write(host->master, "abc", 3) == 3 && poll(&ready, 1, 1000) == 1 &&
+        (ready.revents & POLLIN) && sl_form_focus(host->provider) == SL_OK &&
+        sl_suspend(editor) == SL_OK)
+      return;
+    break;
+  case 1:
+    if (!host->responses && write(host->master, "lx", 2) == 2)
+      return;
+    break;
+  case 2:
+    if (host->responses == 1 && write(host->master, "\r", 1) == 1)
+      return;
+    break;
+  }
+  input->failed = 1;
+  (void)sl_cancel(editor);
+}
+
+static int buffered_focus_after_suspend(void) {
+  struct suspended_focus input = {0};
+  struct winsize size = {24, 80, 0, 0};
+  sl_config_t config;
+  sl_t *editor;
+  char *line;
+  CHECK(!openpty(&input.host.master, &input.slave, NULL, NULL, &size));
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = input.slave;
+  editor = sl_create_with_config(&config);
+  CHECK(editor);
+  CHECK(sl_form_open(editor, &provider, focus_response, NULL, &input.host,
+                     &input.host.provider) == SL_OK);
+  CHECK(sl_set_idle_callback(editor, suspend_before_focus, &input) == SL_OK);
+  CHECK(!sl_readline(editor, "> ") &&
+        sl_last_readline_status(editor) == SL_READLINE_SUSPENDED);
+  line = sl_readline(editor, "> ");
+  CHECK(!input.failed && input.host.responses == 1 && line &&
+        !strcmp(line, "abc"));
+  sl_free_string(editor, line);
+  sl_form_close(input.host.provider);
+  sl_destroy(editor);
+  close(input.host.master);
+  close(input.slave);
+  return 0;
+}
+
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
   failures += search_paste_focus();
+  failures += buffered_focus_after_suspend();
   failures += form_input_boundary(WITHDRAW_OPENER);
   failures += fixed_width_dialog_resize(1);
   failures += fixed_width_dialog_resize(0);

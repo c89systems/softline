@@ -333,6 +333,21 @@ static int ordinary_slot_available(const sl_backend_t *backend, int replacing) {
          (replacing || retained < backend->retained_limit);
 }
 
+/* Reserve space before a native edit can leave work outside the ordinary
+ * mutation slots. The reservation follows the acquisition into its abort. */
+static int edit_continuation_available(const sl_backend_t *backend) {
+  size_t index, reserved = 0;
+  for (index = 0; index < backend->pending_count; ++index) {
+    const backend_pending_t *pending = backend->pending + index;
+    if (automatic_release(pending) ||
+        (pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
+         (pending->want_edit || pending->abandoned)) ||
+        (pending->want_approve && pending->status != SL_QUEUE_REJECTED))
+      ++reserved;
+  }
+  return reserved < backend->retained_limit - backend->pending_limit;
+}
+
 /* Suppression belongs to the visible row. Only the pending request survives
  * eviction. The owner checks identity and revision on any later handoff. */
 static void update_withdrawal(backend_entry_t *entry,
@@ -506,7 +521,8 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
     /* A gap recovery also covers saves accepted before this handoff.
      * Acknowledgements arriving afterwards may postdate its snapshot. */
     for (index = 0; index < backend->pending_count; ++index)
-      if (awaiting_approval(&backend->pending[index]))
+      if (awaiting_approval(&backend->pending[index]) ||
+          rejected_release(&backend->pending[index]))
         backend->pending[index].sync_requested = 1;
   }
   return SL_OK;
@@ -770,10 +786,10 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
       if (same_item || became_complete || change->kind == SL_QUEUE_SNAPSHOT) {
         const backend_entry_t *item =
             find_entry(entries, count, pending->value.item_id);
+        /* A snapshot from before the rejection can still arrive now. Only
+         * a query sent after rejection can settle absence in a partial view. */
         int fresh =
-            change->kind == SL_QUEUE_SNAPSHOT && rejected_release(pending);
-        if (fresh)
-          pending->sync_requested = 1;
+            change->kind == SL_QUEUE_SNAPSHOT && pending->sync_requested;
         if (item)
           pending->seen = !matches_hold_token(pending, item);
         else if (complete || fresh)
@@ -1135,6 +1151,9 @@ int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
     return SL_ERROR_CONFLICT;
   if (op == SL_QUEUE_BEGIN_EDIT && !can_acquire_edit(impl->backend))
     return sl_backend_unsupported(self);
+  if (op == SL_QUEUE_BEGIN_EDIT && !edit_continuation_available(impl->backend))
+    return error(self, SL_ERROR_FULL,
+                 "backend edit continuation limit reached");
   memset(&request, 0, sizeof(request));
   request.operation = op;
   request.item_id = entry->value.id;
@@ -1370,6 +1389,9 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
     if (approve &&
         !(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_APPROVE)))
       return sl_backend_unsupported(self);
+    if (approve && !edit_continuation_available(impl->backend))
+      return error(self, SL_ERROR_FULL,
+                   "backend edit continuation limit reached");
   }
   /* A withdrawal has no replacement draft to recover on rejection. */
   text = empty ? NULL : sl_prepare_prompt(self, impl->buf);

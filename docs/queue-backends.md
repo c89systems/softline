@@ -108,6 +108,10 @@ after ordinary updates. `max_pending_requests` bounds ordinary retained requests
 and one STOP request so saturation cannot prevent reconciliation or stopping.
 Deferred approvals and rejected automatic releases share additional storage
 bounded by `prompt_queue_max_entries`. Both count toward `pending_count`.
+Native edit acquisition and save-and-approve reserve space for their follow-up
+before handoff. If that space fills, they report `SL_ERROR_FULL`. An edit that
+is already open can still be saved with Enter. Unrelated requests can use
+the ordinary mutation slots.
 Duplicate outstanding STOP requests are refused without repeating the handoff.
 
 Native Alt-E requires both `BEGIN_EDIT` and `ABORT_EDIT` before it requests
@@ -274,9 +278,10 @@ Softline tracks an automatic `ABORT_EDIT` through the backend result.
 After a definite rejection, it retries only if the same item still carries
 the owned token at a different revision. If the mirror still shows the
 rejected revision, Softline requests one snapshot and waits for a change
-without occupying a mutation slot. An ordered update showing the hold was
-released or replaced ends cleanup once the result is known. This applies
-even if the item leaves the visible window before the editor runs.
+without occupying a mutation slot. Only a snapshot requested after the
+rejection can settle a missing item in a partial view. An ordered update
+showing the hold was released or replaced ends cleanup once the result is
+known, even if the item leaves the visible window before the editor runs.
 An unknown outcome still requires resolution of the original request.
 
 Custom control bindings still run while a hold is pending, so a host can

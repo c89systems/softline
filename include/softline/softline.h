@@ -870,7 +870,9 @@ typedef struct sl_queue_backend {
    * cannot prevent reconciliation or stopping before an edit is released.
    * After failed synchronization, saved edits awaiting automatic approval
    * can wait separately. They share up to prompt_queue_max_entries additional
-   * slots with rejected automatic releases awaiting a new revision. */
+   * slots with rejected automatic releases awaiting a new revision.
+   * Native edits and save-and-approve reserve follow-up space before handoff.
+   * If that space is full, they fail with SL_ERROR_FULL. */
   size_t max_pending_requests;
 } sl_queue_backend_t;
 

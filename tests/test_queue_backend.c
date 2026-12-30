@@ -94,6 +94,7 @@ struct bridge {
   int calls, detached, reentry, failed, stage, master, signal[2], version;
   enum edit_case edit_case;
   int reject_sync;
+  int mirror_limit;
   unsigned long unsupported;
   int wake_requests;
   int state_before_save;
@@ -203,6 +204,8 @@ static sl_t *create(struct bridge *bridge, int input, int output,
   config.input_fd = input;
   config.output_fd = output;
   config.prompt_queue = 1;
+  if (bridge->mirror_limit)
+    config.prompt_queue_max_entries = bridge->mirror_limit;
   config.queue_backend = &backend;
   config.queue_backend_context = bridge;
   bridge->sl = sl_create_with_config(&config);
@@ -4341,6 +4344,8 @@ enum cleanup_case {
   REJECT_AFTER_DELTA,
   REJECT_BEFORE_DELTA,
   REJECT_SYNC,
+  RELEASE_OLDER_SNAPSHOT,
+  CLEANUP_BUDGET,
   TOKEN_REPLACED,
   HOLD_RELEASED
 };
@@ -4365,6 +4370,8 @@ static int cleanup_capacity(enum cleanup_case scenario,
                   scenario == COMPLETE_AFTER_REJECTION;
   int slave;
   sl_t *sl;
+  if (scenario == CLEANUP_BUDGET)
+    b->mirror_limit = 1;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
   CHECK(!read_edit_shortcut(&input, slave, EDIT_INLINE));
   sl = b->sl;
@@ -4447,9 +4454,59 @@ static int cleanup_capacity(enum cleanup_case scenario,
     change.revision = "q3";
     CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
     CHECK(sl_queue_backend_result(sl, &acquired) == SL_OK);
+    if (scenario == RELEASE_OLDER_SNAPSHOT) {
+      sl_queue_request_t request = {0};
+      request.operation = SL_QUEUE_SYNCHRONIZE;
+      CHECK(sl_queue_backend_request(sl, &request, &sync.request_id) == SL_OK);
+    }
     CHECK(!pump_until_idle(sl) && b->aborts == 1 && !strcmp(b->revision, "v3"));
     abort_result.request_id = b->abort_id;
     abort_result.status = SL_QUEUE_REJECTED;
+    if (scenario == RELEASE_OLDER_SNAPSHOT) {
+      sl_queue_change_t older = {0};
+      CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
+      CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+      older.kind = SL_QUEUE_SNAPSHOT;
+      older.revision = "q3";
+      older.total_count = 1;
+      CHECK(sl_queue_backend_update(sl, &older) == SL_OK);
+      b->reject_sync = 1;
+      CHECK(!pump_until_idle(sl) &&
+            b->request.operation == SL_QUEUE_SYNCHRONIZE &&
+            b->request.request_id != sync.request_id);
+    }
+    if (scenario == CLEANUP_BUDGET) {
+      sl_queue_change_t window = {0};
+      CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
+      window.kind = SL_QUEUE_REMOVE;
+      window.previous_revision = "q3";
+      window.revision = "q4";
+      window.item_id = entry.id;
+      window.total_count = 2;
+      CHECK(sl_queue_backend_update(sl, &window) == SL_OK);
+      b->reject_sync = 1;
+      CHECK(!pump_until_idle(sl));
+      window.kind = SL_QUEUE_UPSERT;
+      window.previous_revision = "q4";
+      window.revision = "q5";
+      entry.id = "second";
+      entry.edit_held = 0;
+      entry.edit_token = NULL;
+      window.entries = &entry;
+      window.count = 1;
+      CHECK(sl_queue_backend_update(sl, &window) == SL_OK);
+      b->stage = 0;
+      CHECK(!pump_until_idle(sl) && b->calls == 3);
+      CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
+            info.pending_count == 1);
+      offer.operation = SL_QUEUE_OFFER;
+      offer.text = "unrelated";
+      CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+      sl_destroy(sl);
+      close(b->master);
+      close(slave);
+      return 0;
+    }
     if (order == EVICT_AFTER_REJECTION)
       CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
     if (scenario == REJECT_BEFORE_DELTA || scenario == REJECT_SYNC) {
