@@ -1643,6 +1643,17 @@ pump:
                    pending->value.operation != SL_QUEUE_BEGIN_EDIT))
       continue;
     entry = find(backend, pending->value.item_id);
+    /* A withdrawal can arrive between acquisition and editor entry. Wait
+     * for the outcome before opening or releasing the hold. */
+    if (item_busy(backend, pending->value.item_id))
+      continue;
+    if (entry && entry->withdrawn) {
+      if (pending->want_edit)
+        sl_backend_discard_keys(impl);
+      request_remove(backend, index--);
+      redraw = 1;
+      continue;
+    }
     if (!matches_hold_token(pending, entry)) {
       if (pending->seen) {
         if (!pending->abandoned)

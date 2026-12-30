@@ -1238,10 +1238,10 @@ static int withdrawn_offer(const char *keys, int tagged) {
 enum edit_start { EDIT_QUEUED, EDIT_INLINE, EDIT_FOCUSED };
 
 static int read_edit_shortcut(struct target_input *input, int slave,
-                              enum edit_start start) {
+                              enum edit_start start, size_t limit) {
   struct bridge *b = &input->bridge;
   sl_queue_entry_t entry = {0};
-  sl_t *sl = create(b, slave, slave, 1);
+  sl_t *sl = create(b, slave, slave, limit);
   CHECK(sl && sl_set_prompt_queue_profile(
                   sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
   entry.id = "item";
@@ -1265,7 +1265,7 @@ static int edit_without_abort(enum edit_start start) {
   int slave;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
   b->unsupported = 1UL << SL_QUEUE_ABORT_EDIT;
-  CHECK(!read_edit_shortcut(&input, slave, start));
+  CHECK(!read_edit_shortcut(&input, slave, start, 1));
   sl = b->sl;
   CHECK(!b->calls && !*sl_buffer(sl));
   /* The slot remains available to a host managing its own edit lifecycle. */
@@ -1377,7 +1377,7 @@ static int cycle_while_acquiring(enum edit_start start, int wrap) {
   sl_t *sl;
   int slave, answers[2] = {0};
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
-  CHECK(!read_edit_shortcut(&input, slave, start));
+  CHECK(!read_edit_shortcut(&input, slave, start, 1));
   sl = b->sl;
   CHECK(b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
   CHECK(sl_form_open(sl, forms, record_form, NULL, answers, &first) == SL_OK);
@@ -1640,7 +1640,7 @@ static int withdraw_paste_while_acquiring(enum edit_start start, int accept) {
   sl_t *sl;
   int slave, answers = 0;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
-  CHECK(!read_edit_shortcut(&input, slave, start));
+  CHECK(!read_edit_shortcut(&input, slave, start, 1));
   sl = b->sl;
   CHECK(b->calls == 1 && b->request.operation == SL_QUEUE_BEGIN_EDIT);
   CHECK(sl_form_open(sl, &question, record_form, NULL, &answers, &form) ==
@@ -4336,6 +4336,58 @@ static int pump_until_idle(sl_t *sl) {
   return 0;
 }
 
+static int withdraw_after_acquisition(int accepted) {
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t entry = {0};
+  sl_queue_change_t change = {0};
+  sl_queue_result_t result = {0};
+  sl_queue_request_t request = {0};
+  sl_queue_backend_info_t info;
+  sl_prompt_queue_entry_info_t draft;
+  int slave;
+  sl_t *sl;
+
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  CHECK(!read_edit_shortcut(&input, slave, EDIT_INLINE, 2));
+  sl = b->sl;
+  CHECK(b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  result.request_id = b->request.request_id;
+  result.item_id = entry.id = "item";
+  result.item_revision = entry.revision = "v2";
+  result.edit_token = entry.edit_token = "owned";
+  entry.text = "original";
+  entry.edit_held = entry.held = 1;
+  change.kind = SL_QUEUE_UPSERT;
+  change.previous_revision = "q1";
+  change.revision = "q2";
+  change.entries = &entry;
+  change.count = change.total_count = 1;
+  CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+  CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  request.operation = SL_QUEUE_WITHDRAW;
+  request.item_id = entry.id;
+  CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
+  CHECK(!pump_until_idle(sl));
+  CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK && !draft.id);
+  result.status = accepted ? SL_QUEUE_ACCEPTED : SL_QUEUE_REJECTED;
+  result.item_revision = "v2";
+  result.edit_token = NULL;
+  CHECK(sl_queue_backend_result(sl, &result) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
+  CHECK(accepted ? !draft.id && !*sl_buffer(sl)
+                 : draft.id && !strcmp(sl_buffer(sl), "original"));
+  CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count);
+  CHECK(b->calls == 2 && !b->aborts);
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
+}
+
 enum cleanup_case {
   EVICT_AFTER_SYNC,
   EVICT_BEFORE_SYNC_ACK,
@@ -4373,7 +4425,7 @@ static int cleanup_capacity(enum cleanup_case scenario,
   if (scenario == CLEANUP_BUDGET)
     b->mirror_limit = 1;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
-  CHECK(!read_edit_shortcut(&input, slave, EDIT_INLINE));
+  CHECK(!read_edit_shortcut(&input, slave, EDIT_INLINE, 1));
   sl = b->sl;
   CHECK(b->request.operation == SL_QUEUE_BEGIN_EDIT);
   acquired.request_id = b->request.request_id;
@@ -4866,6 +4918,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "stop-capacity")) {
     enum cleanup_case scenario;
     int failures = stop_capacity();
+    failures += withdraw_after_acquisition(0);
+    failures += withdraw_after_acquisition(1);
     for (scenario = EVICT_AFTER_SYNC; scenario <= HOLD_RELEASED; ++scenario) {
       failures += cleanup_capacity(scenario, NO_EVICTION);
       if (scenario == REJECT_AFTER_DELTA || scenario == TOKEN_REPLACED ||
