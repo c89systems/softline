@@ -7751,15 +7751,14 @@ static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
   for (;;) {
     if (!ch)
       return SL_KEY_UNKNOWN;
-    if (i && ch == '\033') {
-      /* A literal prefix can run directly into the real terminator. */
+    if (ch != paste_end[i]) {
+      /* Return the literal prefix first. The next byte may start a
+       * character or another delimiter. */
       impl->input_lookahead = (unsigned char)ch + 1;
       return SL_KEY_UNKNOWN;
     }
     buf[i] = ch;
     *len = i + 1;
-    if (ch != paste_end[i])
-      return SL_KEY_UNKNOWN;
     if (++i == sizeof(paste_end) - 1)
       break;
     n = sl_read_escape_byte(self, &ch);
@@ -9233,6 +9232,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (view_key)
         continue;
     }
+    if (key == SL_KEY_CTRL_T && (impl->form || sl_queue_reviewing(impl)) &&
+        !sl_find_key_binding(impl, SL_KEY_CTRL_T))
+      continue;
     if (!impl->bracketed_paste && sl_image_pending(impl)) {
       if (key == SL_KEY_CTRL_C) {
         sl_image_invalidate(self, "image upload cancelled");

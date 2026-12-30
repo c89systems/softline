@@ -4464,8 +4464,12 @@ static int cleanup_capacity(enum cleanup_case scenario,
     abort_result.status = SL_QUEUE_REJECTED;
     if (scenario == RELEASE_OLDER_SNAPSHOT) {
       sl_queue_change_t older = {0};
+      sl_queue_request_t request = {0};
       CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
       CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+      /* The acknowledgement did not release the older snapshot slot. */
+      request.operation = SL_QUEUE_SYNCHRONIZE;
+      CHECK(sl_queue_backend_request(sl, &request, NULL) == SL_ERROR_NOT_READY);
       older.kind = SL_QUEUE_SNAPSHOT;
       older.revision = "q3";
       older.total_count = 1;

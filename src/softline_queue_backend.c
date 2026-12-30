@@ -426,6 +426,10 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   }
   if (reserved_operation(input->operation)) {
     size_t index;
+    /* Acknowledgement can arrive before the ordered snapshot. */
+    if (input->operation == SL_QUEUE_SYNCHRONIZE && backend->sync_pending)
+      return error(self, SL_ERROR_NOT_READY,
+                   "backend synchronization snapshot still outstanding");
     for (index = 0; index < backend->pending_count; ++index)
       if (backend->pending[index].value.operation == input->operation)
         return error(self, SL_ERROR_NOT_READY,

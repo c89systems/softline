@@ -717,7 +717,8 @@ typedef enum sl_queue_operation {
   SL_QUEUE_CLEAR = 9,
   /* Change backend auto-approval policy, including already held items. */
   SL_QUEUE_AUTO_APPROVAL = 10,
-  /* Obtain an ordered bounded snapshot. */
+  /* Obtain an ordered bounded snapshot. Duplicate requests return
+   * SL_ERROR_NOT_READY until the result and snapshot have settled. */
   SL_QUEUE_SYNCHRONIZE = 11,
   /* Resolve an earlier request whose outcome is unknown. */
   SL_QUEUE_RESOLVE = 12

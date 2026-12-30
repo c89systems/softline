@@ -63,10 +63,11 @@ The built-in editing keys are:
 - `Alt-D` kills through the next alphanumeric word's end; `Alt-Backspace`
   kills back to the preceding word's beginning. These word motions may cross
   actual newlines; Ctrl-W retains the line boundary described below.
-- Ctrl+T cycles registered [transcripts](transcripts.md). With no viewers,
-  it transposes adjacent Unicode clusters. At a newline or buffer end it
-  swaps the preceding pair. At buffer start or without a pair it leaves
-  the draft intact.
+- Ctrl+T cycles registered [transcripts](transcripts.md). In chat with no
+  viewers, it transposes adjacent Unicode clusters. At a newline or buffer
+  end it swaps the preceding pair. At buffer start or without a pair it
+  leaves the draft intact. With a focused form or approval and no viewers,
+  an unbound Ctrl+T does nothing.
 - Backspace and Delete operate at the cursor.
 - `Ctrl-K` deletes from the cursor to the next newline or buffer end, preserving
   later lines. At a newline it removes only that newline, joining the lines;

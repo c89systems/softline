@@ -227,6 +227,18 @@ static void edit_after_discarded_paste(int native) {
   teardown(&f);
 }
 
+static void search_paste_after_escape(int native) {
+  struct fixture f;
+  char *text;
+  setup(&f, native, 4);
+  CHECK(sl_history_add(f.sl, "matching [é") == SL_OK);
+  CHECK(sl_history_add(f.sl, "newer [ê") == SL_OK);
+  text = keys(&f, "\022\033[200~\033[é\033[201~\r\r", NULL);
+  CHECK(text && !strcmp(text, "matching [é"));
+  sl_free_string(f.sl, text);
+  teardown(&f);
+}
+
 static void boundaries(int native) {
   struct fixture f;
   sl_prompt_queue_entry_info_t info;
@@ -1436,6 +1448,7 @@ int main(int argc, char **argv) {
     }
     admission(native);
     edit_after_discarded_paste(native);
+    search_paste_after_escape(native);
     boundaries(native);
     stopped(native);
     fresh_turns_with_paused_backlog(native);

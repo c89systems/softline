@@ -703,6 +703,7 @@ enum release_time {
   IDLE_REJECT,
   BOUND_OPEN,
   BOUND_REVIEW,
+  REVIEW_NO_TRANSCRIPT,
   INLINE_APPROVE,
   INLINE_REJECT,
   INLINE_CLEAR,
@@ -796,10 +797,19 @@ static int local_review_step(sl_t *sl, struct local_review *review) {
        * the open dialog. The rest of the same burst is stale. */
       REQUIRE(send_keys(state,
                         review->when == BOUND_OPEN ? "\033ax" : "\033a\024x"));
+    } else if (review->when == REVIEW_NO_TRANSCRIPT) {
+      REQUIRE(send_keys(state, "\033a\024x"));
     } else
       REQUIRE(send_keys(state, "\033a"));
     break;
   case 1:
+    if (review->when == REVIEW_NO_TRANSCRIPT) {
+      REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+              info.id == state->id && !info.held);
+      REQUIRE(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+      REQUIRE(send_keys(state, "!\r"));
+      break;
+    }
     if (review->when == BOUND_OPEN || review->when == BOUND_REVIEW) {
       REQUIRE(review->replaced);
       REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&

@@ -179,7 +179,9 @@ approval for the acknowledged save, even before it moves to deferred storage.
 This applies when the update omits the save request ID or skips the saved
 revision. A new hold requires a new decision, even within the same watch callback.
 
-Ordinary deltas do not cancel an outstanding snapshot request.
+Ordinary deltas do not cancel an outstanding snapshot request. A second
+`SYNCHRONIZE` returns `SL_ERROR_NOT_READY` while the first is still awaiting
+its acknowledgement or ordered snapshot.
 If the connection drops after the save is acknowledged and before the approval
 is sent, the reconnect snapshot determines whether to approve. Softline sends
 approval only if the held item still has the acknowledged revision and text.
