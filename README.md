@@ -347,8 +347,9 @@ the caller's normal chat history. These test stores remain available for
 diagnosis until `make clean`.
 
 The native glibc Debug suite runs application workers with 128 KiB default
-stacks. The check covers nested workers, subprocesses, explicit stack sizes,
-and inaccessible guard pages.
+stacks. The libmdf streaming integration checks the Softline owner and its
+nested renderer, a separate reader with an explicit stack size, and guard
+access on each thread.
 
 Every project-owned C target is compiled as C89 with POSIX terminal APIs.
 For editor setup, run `make build-debug` to prepare the dependencies, generated

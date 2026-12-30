@@ -1189,14 +1189,6 @@ endif()
 # These C executable cases own native Memcheck coverage. Terminal engine
 # adapters keep their ordinary scope rather than instrumenting host tools.
 # The RLIMIT_AS budget check measures native memory use, without analysis overhead.
-if(TARGET sl_test_worker_stack)
-  add_executable(test_worker_stack test_worker_stack.c)
-  softline_apply_warnings(test_worker_stack)
-  softline_local_runtime(test_worker_stack)
-  add_test(NAME softline_worker_stack COMMAND test_worker_stack)
-  set_tests_properties(softline_worker_stack PROPERTIES LABELS "runtime" TIMEOUT 10)
-endif()
-
 function(softline_set_worker_stack_test_environment)
   if(TARGET sl_test_worker_stack)
     get_property(tests DIRECTORY PROPERTY TESTS)
