@@ -1,14 +1,11 @@
 # Composable Live Output: Softline and libmdf
 
-## Status and boundary
+## Renderer boundary
 
-This is the acceptance contract for Softline's live output refactor. Softline
-does not own, include, link, package, or expose libmdf. The application owns
-its producer, event transport, Markdown renderer, renderer options (including
-the two-column margin used by the chat examples), and document boundaries.
-Only the chat examples and integration tests depend on libmdf. A released
-libsoftline, its Lua facade, headers, CMake exports, and package metadata have
-no libmdf dependency.
+The application owns the producer, event transport, Markdown renderer, renderer
+options, and document boundaries. The chat examples and integration tests use
+the libmdf SDK. Softline's installed C and Lua interfaces accept byte strings
+and have no libmdf dependency.
 
 libmdf 0.24.0 supports incremental feed, a bound sink, and in-document width
 and margin changes through `set_geometry()`. The chat composer updates both
@@ -236,19 +233,7 @@ events. The core and Lua libraries do not import libmdf.
 
 ### Shared-library ABI
 
-The current ABI policy supersedes the earlier development ABI 0 exception.
-The reconciliation method advanced released v0.10.0's ABI 0 to ABI 1 in v0.11.0.
-Queue approval extends that released receiver layout and changes insertion
-signatures in ABI 2. Native queue policies extend the receiver and entry layouts,
-advancing released v0.13.0's ABI 2 to ABI 3. Constructor-selected backends advance
-released v0.15.1's ABI 3 to ABI 4. Image handover and later receiver extensions
-use ABI 5, one increment from released v0.17.0. Terminal handoff, transcripts,
-and tracked browser simulation extend the receivers in ABI 6, one increment
-from released v0.20.0. Queue promotion extends the editor receiver in ABI 7,
-one increment from released v0.22.0. Host-controlled focus extends the form
-receiver and the startup banner extends `sl_config_t` in ABI 8, one increment
-from released v0.23.0. See the
-[README](../README.md#build-and-test) for the current SONAME and consumer
+See the [README](../README.md#build-and-test) for the current ABI and rebuild
 requirements.
 
 ### Review exception: withdrawals after queue eviction
@@ -310,34 +295,13 @@ Unicode/tab retained tails also have the opaque-feed limitation below.
 
 VT has one hardware cursor and no atomic operation combining a PTY size
 snapshot with a terminal write. A resize between those operations can apply
-an in-flight producer batch to a different row. This accepted tradeoff also
-affects ASCII, and was reproduced with the withdrawn v0.8.0 library: during
-the live example's mixed 97×24 → 45×24 → 30×18 → 80×28 → 40×12 → 97×24
-sequence, `single` can disappear from `A single line can be italic, bold, or
-code.` No transcript replay, feed wait or terminal-specific workaround is
-introduced to conceal this race.
+an in-flight producer batch to a different row, including for ASCII output.
+This is an accepted limitation of the terminal-native layout. The application
+can reconcile after the geometry settles before resuming synchronous output.
 
-The standard VTE streaming resize check pauses its private example worker
-and freezes the editor at an acknowledged idle poll while the physical
-resize is applied. It drains the completed frame, then resumes the editor
-before asserting prompt reconciliation; the worker stays paused until that
-check passes. The spinner is also a terminal writer, so pausing only the
-worker did not establish a settled resize boundary: a status repaint could
-cross GTK allocation and overwrite the input row. No production timing,
-buffering or repaint behavior is changed by this fixture coordination.
-It verifies continuation, prompt placement and unchanged transcript cells
-once the terminal geometry agrees with the PTY. The former Python
-`--streaming-race` diagnostic is no longer exposed by the native harness;
-the paced gate does not prove race-free VT output. The separately paced tmux
-check has the same scope restriction.
-The themed width-sweep gate likewise pauses its private producer during each
-sweep and freezes the editor only for each physical allocation, resuming it
-before checking prompt updates. The former Python `--resize-race` diagnostic
-is likewise no longer exposed; its unpaused behavior is outside the paced
-gate's proof. The shared coordination
-helper has explicit stop/poll and input barriers, including pending replies
-needed to finish a frame, with resume checks after resize/drain failures.
-Input responsiveness is tested with the editor running.
+The VTE and tmux resize checks coordinate the producer, terminal allocation
+and editor polling so they verify a settled resize. Input responsiveness is
+tested with the editor running.
 
 ### Reconciliation after resize
 
@@ -355,9 +319,8 @@ a physical write remains subject to the resize race described above.
 ### Review exception: opaque feed
 
 The production executive requires zero intentional feed latency, unchanged
-producer bytes, no transcript replay and no glyph-span reflow model. After
-withdrawing v0.8.0 for synchronous Unicode cursor round trips, local scalar
-cell accounting replaces those replies. UTF-8 validation is bounded parser
+producer bytes, no transcript replay and no glyph-span reflow model. Softline
+tracks the cursor locally using scalar cell widths. UTF-8 validation is bounded parser
 state; no grapheme lookahead or full-message buffering is introduced. Prompt
 layout remains separate. Conventional scalar widths cover ordinary accents,
 combining marks, format controls, wide characters and table borders, using
@@ -381,115 +344,22 @@ opaque-feed/latency contract. The CR-tail diagnostic retains a reproducer.
 
 ## Verification
 
-- Isolated PTY tests enable kernel tab expansion before startup, verify literal
-  tabs and configured LF processing, and check restoration after ordinary
-  readline, stream end, and destruction. Input/output sharing one TTY and
-  separate TTYs are covered. Real VTE compares chunked tab output and height
-  changes with direct terminal output.
-  A returning SIGINT handler also preserves literal tab bytes in subsequent
-  native writes and restores the original flags before each write returns.
-- Real VTE PTY responses and tmux compare chunked producer output and the exit
-  cursor with direct terminal bytes. Cases cover exact-width ASCII, combining
-  marks, flags, joined emoji, variation selectors, and keycaps. VTE also checks
-  first editor handoff and live width/height transitions with empty terminals
-  and 100 prior rows, preserving internal blank rows. Finite output in one-byte
-  Unicode chunks ends at the native endpoint before another stream begins.
-  Writes after a retained editor frame and repeated terminal growth resume on
-  the producer's last line, including a width hint between resize and write,
-  with and without prior scrollback. Wrapped Unicode handoff tests keep the
-  width fixed while changing height. Opaque-feed tests compare mixed-width
-  Unicode, tabs and CR tails in one-byte and complete emissions, followed by
-  terminal-owned static width growth. Exact post-reflow opaque continuation is
-  covered by the scoped exception rather than a span reconstruction test.
-  Finite callbacks after ending a live session inside readline continue the
-  producer's last line through repeated width/height changes. Plain text,
-  multiple lines, UTF-8, and ANSI styles run with empty and filled terminals;
-  callbacks pause during a chunk and before EOF so resize cannot be handled
-  by an intervening editor iteration. The full retained transcript, bottom
-  input cursor, absence of stale prompts, and final exit cursor are checked.
-  Ignored SIGINT and returning handlers leave the input mode restored before
-  more output. Session close restores the original input attributes.
-  After `readline` returns, shrinking rows and sometimes columns before session
-  close clears the retained input row at its new location and exits at the new
-  bottom row.
-- When GTK3 VTE and `xvfb-run` are installed, a real-engine regression runs the
-  chat example in an already filled terminal. It compares physical transcript
-  rows across 97↔96 and stepwise 110↔90 column changes with three responses,
-  three prompt themes, and two terminal heights. Blank rows count as part of
-  the transcript, so an erased row wrapping into an extra gap fails the test.
-  A second VTE check generates three varied responses continuously while
-  changing both width and height, with an editable draft and existing
-  scrollback, under plain and Gruvbox prompts. It verifies complete paragraphs
-  remain in order and the draft remains visible.
-- A PTY test writes `Hello`, pauses, and observes it above an editable prompt
-  before EOF. Later writes of ` world` continue the same line. Typing and
-  queue edits remain responsive between writes.
-- Identical output in one-byte and larger chunks yields the same visible
-  screen, including styled ANSI and UTF-8 split across write boundaries.
-- Prompt growth, queue/status rows, width setters, and terminal resize retain
-  native geometry without replaying or clearing producer output.
-  Real-terminal reflow tests use a gated libmdf producer with short paragraphs,
-  lists, quotes, code blocks, combining characters, and wide characters. Each
-  content set runs both without resizing and through width/height transitions;
-  the driver waits until the application observes each requested PTY size.
-  Static resize checks pause the producer and compare surviving transcript
-  cells before and after Softline handles the resize; the terminal's own
-  reflow is the reference. They cover paragraphs, lists, code, Unicode, and
-  queue rows. A separate PTY matrix rejects scroll commands during physical
-  resize and verifies scrolling remains available for ordinary prompt growth.
-  Combined row/column growth tests append to an unfinished wrapped line after
-  native reflow, with and without pre-existing scrollback, and compare the
-  entire retained transcript to ensure earlier output was not overwritten.
-  A producer-only matrix appends after width, height and combined resize,
-  with ASCII, hard line breaks and Unicode, with and without scrollback.
-  It compares the complete transcript to the terminal's native endpoint and
-  then checks the handoff to a bottom-anchored editable prompt.
-  Clipped unfinished-line tests compare native scrollback before and after
-  continuation and reject newly inserted gaps; blank rows already introduced
-  by native resize are preserved. The clipped-line PTY check also covers new
-  output at a hard line boundary.
-- The tmux live-example check spaces resize commands so each PTY notification
-  settles. [tmux queues notifications for 250 ms](https://github.com/tmux/tmux/blob/3.6/server-client.c#L2647-L2713)
-  while changing its grid immediately. Faster successive resizes can leave the
-  visible grid and reported PTY geometry different while output is emitted;
-  that case can still corrupt output. The `--queued-resize` diagnostic in
-  `tests/test_tmux_resize.c` retains this reproducer. The standard paced
-  test does not prove that diagnostic passes. There is no tmux-specific
-  production workaround or transcript replay.
-- The Unicode output matrix compares actual raw and libmdf sink emissions
-  through direct PTYs and active native prompts. It checks complete producer
-  byte equality, fragmented UTF-8, style transitions, width growth, pre-existing
-  scrollback, and input restoration after Ctrl-C. A private endpoint test
-  checks that a previous line's observed movement cannot shift a new line's
-  column. The feed latency regression keeps terminal probing enabled, withholds
-  replies during tiny UTF-8/SGR writes, and rejects any feed cursor request. It
-  also covers physical resize, quoted output and concurrent typing, and fails
-  against the withdrawn v0.8.0 library.
-- First-handoff checks submit an empty prompt after producer-owned output,
-  repeatedly shrink and grow width and height, and append output at each size.
-  They compare against direct terminal bytes for ASCII, styled flags, joined
-  emoji, combining marks, CJK, and hard line breaks, with and without prior
-  scrollback. Fully visible flag lines also cover wrapping and exact-width
-  endpoints.
-- Ordinary readline checks narrow and widen drafts with the caret at their
-  beginning, middle, and end. They preserve every prior transcript row and
-  compare the resized prompt with a fresh prompt at the same width, including
-  Unicode, multiple prompt rows, and existing scrollback.
-- Sink/write failure and session teardown leave a usable editor and report
-  an actionable diagnostic. Repeated begin/end and invalid calls are tested.
-  Native finite-output regressions reject incomplete ANSI/UTF-8 and callback
-  failures, then verify the next call emits its bytes without stale prefixes.
-  Starting a live stream during ordinary readline pages an existing wrapped
-  draft before creating its output surface, preserving two output rows and
-  the complete editable buffer.
-- The C chat example composes a libmdf incremental renderer with the generic
-  session. The composer configures default palette and a two-column
-  left margin, passes submitted prompts to Softline's themed quoted-prompt
-  helper between libmdf output segments, and emits varied Markdown response
-  text one source character per 20 ms while the user may type, queue, promote,
-  and cancel.
-- The Lua facade tests the generic session lifecycle and byte forwarding;
-  the separate Lua chat example remains a plain queued-turn demonstration.
-- Packaging and artifact checks prove that libsoftline, its Lua facade, and
-  installed package metadata have no libmdf link/runtime dependency. Only
-  example and integration-test targets link the pinned libmdf SDK.
+Run the retained-frame and streaming checks with the normal native test
+entrypoint, which prepares the terminal tools and builds the fixtures.
+
+```sh
+./scripts/test.sh -R '^softline_(retained_.*|reconcile|feed_latency|libmdf_.*)$'
+```
+
+The PTY and real-terminal tests check byte fidelity, complete transcript rows,
+scrollback, draft and cursor preservation, and restoration of terminal flags.
+They exercise split UTF-8 and ANSI input, quoted output, tiny terminals,
+partial and complete lines, and the handoff between producer and prompt.
+The tests for raw writes after reflow include cases using
+`sl_output_stream_reconcile()` before the next write.
+
+The standalone `cmake/retained-resize-tests` diagnostic suite also exercises
+raw continuation without reconciliation. That suite includes cases outside
+the supported continuation contract described above. The main native suite
+checks the supported path. Failed diagnostics retain terminal cells and
+scrollback in their owned build directory.

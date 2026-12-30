@@ -195,9 +195,10 @@ live scroll regions, status lines, and spinners are off; the theme is
   compact heading.
   The cursor stays at its draft editing position; only key routing changes.
   Focused Alt-Y/Alt-N approve/reject (case-insensitive). Enter never approves.
-  Escape returns to typing. Alt-E edits the full
-  offered entry in either focus state; submission/requeue
-  keeps its identity, hold, destination and approval priority. Ordinary typing
+  Escape returns to typing. Alt-E edits the full offered entry when the chat
+  draft is empty. Enter saves the edit with its identity, hold, destination
+  and approval priority. In the queued-turns profile, Alt+Return saves and
+  approves the held edit for steering. Ordinary typing
   returns keyboard focus to input and remains unheld; plain Y/N remain
   ordinary text in either focus state.
   The approval prompt uses `A `; normal text starts with two spaces.

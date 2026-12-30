@@ -46,12 +46,11 @@ set(files include/softline/softline.h include/softline/softline_version.h includ
   ${libdir}/cmake/softline/softlineConfigVersion.cmake
   ${libdir}/cmake/softline/softlineTargets.cmake
   ${libdir}/cmake/softline/softlineTargets-release.cmake
-  share/doc/softline/LICENSE share/doc/softline/README.md
+  share/doc/softline/LICENSE share/doc/softline/README.md share/doc/softline/CHANGELOG.md
   share/doc/softline/docs/web-frontend.md share/doc/softline/docs/web-terminal.md
   share/doc/softline/docs/terminal-handoff-design.md share/doc/softline/docs/transcripts.md
   share/doc/softline/docs/softline-spec.md share/doc/softline/docs/image-paste.md
   share/doc/softline/docs/queue-backends.md share/doc/softline/docs/softline-mdf-stream-design.md
-  share/doc/softline/docs/lifecycle-migration.md share/doc/softline/docs/retained-resize-investigation.md
   share/doc/softline/lua/README.md
   share/doc/softline/streaming-markdown/LICENSE share/doc/softline/streaming-markdown/README.softline
   share/doc/softline/jetbrains-mono/OFL.txt share/doc/softline/jetbrains-mono/README.softline

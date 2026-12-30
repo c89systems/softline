@@ -63,6 +63,8 @@ cancellation, interruption, suspension and errors.
 | [Web frontend](docs/web-frontend.md) and [browser terminal](docs/web-terminal.md) | HTTP/WebSocket host integration, replay, and xterm.js |
 | [Lua API](lua/README.md) | Lua 5.5 editor methods and callback contracts |
 
+See the [changelog](CHANGELOG.md) for release changes.
+
 The installed `<softline/softline.h>` documents the editor receiver, including
 terminal handoff and transcript methods. `<softline/transcript.h>` declares
 the matching transcript free functions. `<softline/terminal.h>` exposes the
@@ -364,9 +366,8 @@ for installed C declarations. Lua usage and callback contracts are documented in
 Shared builds use `SOFTLINE_ABI_VERSION=8` for SONAME/SOVERSION. Host-controlled
 form focus extends the public form receiver and the startup banner extends
 `sl_config_t`. Rebuild C and Lua consumers against the matching header and
-library. ABI 8 advances from released v0.23.0's ABI 7,
-independently of the project release version.
-The ABI is fixed by the source, not a CMake option. Reconfiguring an existing
+library. The source fixes the ABI independently of the release version.
+Reconfiguring an existing
 build discards any obsolete cached ABI value before generating library names
 and installed metadata. An untagged Linux build uses the ABI version in its
 shared library filename so an older SONAME keeps its original backing file.
@@ -428,12 +429,9 @@ and every source/Lua artifact and SDK it names, without regenerating checksums.
 `make validate-luarocks` installs the generated source rock and runs it against
 the matching native SDK archive with the interpreter prepared by `make lua-test`.
 
-Select candidate artifact versions with `SL_VERSION_OVERRIDE`, for example
-`SL_VERSION_OVERRIDE=1.2.3 make prerelease`. Preparation must leave release refs
-unchanged; do not reserve synthetic patch versions or create rehearsal tags in
-the owning checkout. Only the intended final release receives a tag, after the
-engineer signs the default-branch commit. A failed final release stops; return
-to authorized development instead of inventing another version to retry it.
+Set `SL_VERSION_OVERRIDE` for incremental candidate builds, for example
+`SL_VERSION_OVERRIDE=1.2.3 make prerelease`. Preparation keeps release refs
+unchanged. `make package-source-smoke` separately exercises the source archive.
 
 `make release` is only for the final exact lightweight `vX.Y.Z` tag on a clean,
 signed commit attached to the default branch resolved by `origin/HEAD`, without
@@ -448,11 +446,11 @@ lane. Cross lanes stay in the checkout. The complete checksum manifest must
 include all source/Lua products and SDKs. Packaged Darwin bytes require target-correct Mach-O
 inspection. A failed release stops; repair is a separate iteration.
 
-Only after that complete local gate passes may an explicitly authorized release
-push the default-branch commit and its lightweight tag, then upload the exact
-checksum-selected local artifacts. Never push to obtain CI feedback. Hosted
-native checks are optional diagnostics; local osxcross supplies Darwin release
-proof. Publication remains a separate, explicitly authorized operation.
+An authorized release pushes the verified default-branch commit and
+lightweight tag after the complete local gate passes. It publishes the
+checksum-selected assets and verifies the remote inventory and digests.
+Hosted native checks are optional diagnostics. Local osxcross supplies Darwin
+release proof.
 
 The `macOS tests` GitHub Actions workflow runs on manual dispatch for an
 existing ref using a native Apple Silicon macOS runner. It builds the libraries
@@ -517,10 +515,11 @@ independently of the caller's working directory or `TMPDIR`, and removes its
 workspace on ordinary success or failure. The terminal/job runner owns the
 whole operation and its cancellation; helpers stay in the foreground.
 
-`cmake/softline.exports` is the source-controlled dynamic export contract for
-`libsoftline`. Build and extracted-package checks fail if a public symbol is
-missing or an accidental symbol becomes linkable. The lifecycle migration record
-is maintained in [docs/lifecycle-migration.md](docs/lifecycle-migration.md).
+`cmake/softline.exports` defines the dynamic exports for `libsoftline`.
+Build and extracted-package checks enforce this list for functions and data.
+The verifier checks versions in installed headers, CMake and pkg-config
+metadata, and the SDK manifest. It also checks the installed file inventory and
+resolves links in the packaged guides.
 
 Version/tag variations are tested in disposable Git fixtures without changing
 active release refs. The signed release fixtures require Git SSH signing support
@@ -533,7 +532,7 @@ supports within its major.minor release line and link the installed target.
 CMake accepts newer patch releases within that line.
 
 ```cmake
-find_package(softline 0.23 CONFIG REQUIRED)
+find_package(softline 0.24 CONFIG REQUIRED)
 target_link_libraries(app PRIVATE softline::softline)
 ```
 

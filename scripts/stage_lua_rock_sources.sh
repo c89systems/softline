@@ -13,7 +13,7 @@ SOFTLINE_GENERATED_PATH="$STAGE_ROOT" source "${BASH_SOURCE[0]%/*}/require-works
 rm -rf "${STAGE_ROOT}"
 mkdir -p "${STAGE_ROOT}"
 files=(
-  LICENSE README.md softline.rockspec.in lua/README.md
+  LICENSE README.md CHANGELOG.md softline.rockspec.in lua/README.md
   lua/softline_lua.c lua/softline_image_source_lua.h
   lua/softline_queue_backend_lua.h lua/softline_terminal_lua.h
   scripts/build_lua_rock.sh scripts/require-host-bash.sh

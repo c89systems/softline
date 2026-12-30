@@ -7,7 +7,7 @@ trap 'rm -rf -- "$work"' EXIT
 fixture="$work/source"
 mkdir -p "$fixture"
 # An extracted-source context supplies its own manifest, even below a checkout.
-files=(LICENSE README.md softline.rockspec.in lua/README.md lua/softline_lua.c
+files=(LICENSE README.md CHANGELOG.md softline.rockspec.in lua/README.md lua/softline_lua.c
   lua/softline_image_source_lua.h
   lua/softline_queue_backend_lua.h
   lua/softline_terminal_lua.h
@@ -64,6 +64,7 @@ for payload in "$work/extracted/softline-9.8.7" "$work/lua/softline-lua-9.8.7"; 
   [[ $(cat "$payload/VERSION") == 9.8.7 ]]
   [[ $(stat -c %a "$payload/scripts/require-host-bash.sh") == 755 ]]
   [[ $(stat -c %a "$payload/include/softline/softline.h") == 644 ]]
+  cmp "$root/CHANGELOG.md" "$payload/CHANGELOG.md"
   for guide in "$root"/docs/*.md; do
     cmp "$guide" "$payload/docs/${guide##*/}"
   done

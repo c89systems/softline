@@ -440,9 +440,8 @@ borrowed strings directly to the native `c89cbor_encoder`. Release the lease
 with `sl_queue_backend_unpin_request(lease)` when the transport finishes or
 discards the write. Release outstanding leases by backend detach.
 
-Both C executables share the current chat frontend, preserving the v0.15.1
-interaction model while adding backend adapters: Softline renders the
-editor, quotes, queue, approvals, reasoning and status rows. Frontend libmdf
+Both C executables share the chat frontend. Softline renders the editor,
+quotes, queue, approvals, reasoning and status rows. Frontend libmdf
 renders response Markdown with the same themes, margins and resize handling.
 The owner emits raw source chunks and lifecycle events; it has no terminal
 renderer or transcript store. `/status`, `/approve [on|off]`, `/steer`, `/resume`,

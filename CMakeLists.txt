@@ -365,7 +365,7 @@ if(SL_INSTALL)
       DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
     )
 
-    install(FILES LICENSE README.md
+    install(FILES LICENSE README.md CHANGELOG.md
       DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/softline
     )
     install(DIRECTORY docs/
