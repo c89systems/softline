@@ -15,9 +15,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 VERSION=$("$ROOT_DIR/scripts/release_version.sh")
 source=$("$ROOT_DIR/scripts/extract-release-source.sh" "$DIST_DIR/softline-$VERSION.tar.gz" "$TMP_DIR")
-cmake -S "$source" -B "$source/build" -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$source/cmake/toolchains/bootlin-linux.cmake" \
-  -DCMAKE_BUILD_TYPE=Release -DSL_BUILD_TESTS=ON -DSL_BUILD_EXAMPLES=ON
-cmake --build "$source/build"
-ctest --test-dir "$source/build" --stop-on-failure --output-on-failure --no-tests=error
+target=$("$source/scripts/native-linux-target.sh")
+"$source/scripts/terminal-test-env.sh" "$source/scripts/build.sh" build "$target-release"
+ctest --test-dir "$source/build/$target-release" \
+  --stop-on-failure --output-on-failure --no-tests=error
 echo 'Source archive Release reconstruction and tests passed.'

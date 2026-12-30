@@ -1,7 +1,11 @@
-set(_softline_toolchain_resolver
-  "${CMAKE_CURRENT_LIST_DIR}/../../scripts/cpkt-toolchains.sh")
+include("${CMAKE_CURRENT_LIST_DIR}/lifecycle.cmake")
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CPKT_OSXCROSS_HOST)
+list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
+if(NOT "${CPKT_OSXCROSS_HOST}" STREQUAL "")
+  set(ENV{CPKT_OSXCROSS_HOST} "${CPKT_OSXCROSS_HOST}")
+endif()
 execute_process(
-  COMMAND "${_softline_toolchain_resolver}" discover arm64-apple-darwin
+  COMMAND "${_softline_resolver}" discover arm64-apple-darwin
   RESULT_VARIABLE _softline_osxcross_result
   OUTPUT_VARIABLE _softline_osxcross_description
   ERROR_VARIABLE _softline_osxcross_error)
@@ -25,6 +29,10 @@ if(NOT _softline_osxcross_status STREQUAL "ready")
     "Darwin osxcross toolchain is unavailable:\n${_softline_osxcross_description}")
 endif()
 
+if(CMAKE_SCRIPT_MODE_FILE)
+  return()
+endif()
+
 _softline_osxcross_value(root _softline_osxcross_root)
 _softline_osxcross_value(prefix _softline_osxcross_host)
 _softline_osxcross_value(sysroot _softline_osxcross_sysroot)
@@ -35,11 +43,6 @@ _softline_osxcross_value(ar _softline_osxcross_ar)
 _softline_osxcross_value(ranlib _softline_osxcross_ranlib)
 _softline_osxcross_value(strip _softline_osxcross_strip)
 _softline_osxcross_value(otool _softline_osxcross_otool)
-set(_softline_osxcross_install_name_tool
-  "${_softline_osxcross_root}/bin/${_softline_osxcross_host}-install_name_tool")
-if(NOT EXISTS "${_softline_osxcross_install_name_tool}")
-  message(FATAL_ERROR "Darwin install_name_tool is required")
-endif()
 
 get_filename_component(_softline_osxcross_bin
   "${_softline_osxcross_cc}" DIRECTORY)
@@ -47,8 +50,10 @@ get_filename_component(_softline_osxcross_bin
 set(ENV{PATH} "${_softline_osxcross_bin}:$ENV{PATH}")
 
 set(CMAKE_SYSTEM_NAME Darwin)
-string(REGEX REPLACE "-.*" "" CMAKE_SYSTEM_PROCESSOR
-  "${_softline_osxcross_host}")
+# The selected wrapper may default to another CPU. Match the arm64 smoke
+# check for the SDK, compiler probes and extracted CMake consumers.
+set(CMAKE_SYSTEM_PROCESSOR arm64)
+set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "Softline Darwin SDK architecture" FORCE)
 
 set(CMAKE_C_COMPILER
   "${_softline_osxcross_cc}"
@@ -66,7 +71,7 @@ set(CMAKE_STRIP
   "${_softline_osxcross_strip}"
   CACHE FILEPATH "Darwin strip" FORCE)
 set(CMAKE_INSTALL_NAME_TOOL
-  "${_softline_osxcross_install_name_tool}"
+  "${_softline_osxcross_root}/bin/${_softline_osxcross_host}-install_name_tool"
   CACHE FILEPATH "Darwin install_name_tool" FORCE)
 set(CMAKE_OTOOL
   "${_softline_osxcross_otool}"

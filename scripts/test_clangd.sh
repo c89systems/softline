@@ -22,33 +22,22 @@ if [ ! -f "${ROOT_DIR}/.clangd" ]; then
 fi
 
 if [ ! -f "${ROOT_DIR}/build/debug/compile_commands.json" ]; then
-  echo "ERROR: missing build/debug/compile_commands.json; run make deps-debug" >&2
+  echo "ERROR: missing build/debug/compile_commands.json; run make build-debug" >&2
   exit 1
 fi
 
-set +e
-# Parse and index the complete translation unit. Per-token editor refactoring
-# self-tests belong to clangd; their failures must never mask semantic errors.
-clangd --check="${ROOT_DIR}/src/softline.c" --check-locations=false >"${LOG_FILE}" 2>&1
-status=$?
-set -e
-
-if ! grep -F "Loading config file at ${ROOT_DIR}/.clangd" "${LOG_FILE}" >/dev/null; then
-  echo "ERROR: clangd did not load project .clangd" >&2
-  cat "${LOG_FILE}" >&2
-  exit 1
-fi
-
-if ! grep -F "Loaded compilation database from ${ROOT_DIR}/build/debug/compile_commands.json" "${LOG_FILE}" >/dev/null; then
-  echo "ERROR: clangd did not load build/debug compile_commands.json" >&2
-  cat "${LOG_FILE}" >&2
-  exit 1
-fi
-
-if [ "${status}" -ne 0 ]; then
-  echo "ERROR: clangd --check failed" >&2
-  cat "${LOG_FILE}" >&2
-  exit "${status}"
-fi
-
-echo "clangd checks passed."
+for path in src/softline.c src/softline_www.c include/softline/softline.h include/softline/www.h; do
+  # Parse and index through ordinary project discovery.
+  if ! clangd --check="${ROOT_DIR}/${path}" --check-locations=false >"${LOG_FILE}" 2>&1; then
+    echo "ERROR: clangd --check failed for ${path}" >&2
+    cat "${LOG_FILE}" >&2
+    exit 1
+  fi
+  if ! grep -Fq "Loading config file at ${ROOT_DIR}/.clangd" "${LOG_FILE}" ||
+     ! grep -Fq "Loaded compilation database from ${ROOT_DIR}/build/debug/compile_commands.json" "${LOG_FILE}"; then
+    echo "ERROR: clangd did not discover the project configuration and database for ${path}" >&2
+    cat "${LOG_FILE}" >&2
+    exit 1
+  fi
+  echo "clangd check passed: ${path}"
+done

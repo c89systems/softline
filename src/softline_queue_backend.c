@@ -1,18 +1,44 @@
 #include "softline_internal.h"
 
 #include <limits.h>
+#include <softline/transcript.h>
+
+enum { TOKEN_CAP = 128 };
+
+typedef struct {
+  sl_queue_request_id_t request_id;
+  int failed;
+  char waiting_revision[TOKEN_CAP];
+} saved_approval_t;
 
 typedef struct {
   sl_queue_entry_t value;
   sl_prompt_id_t local_id;
   int64_t display_started;
+  int withdrawn;
+  char waiting_withdrawal_revision[TOKEN_CAP];
+  saved_approval_t approval;
 } backend_entry_t;
+
+typedef enum {
+  BACKEND_EDIT_NONE,
+  BACKEND_EDIT_WAIT,
+  BACKEND_EDIT_RECOVER
+} backend_edit_intent_t;
 
 typedef struct {
   sl_queue_request_t value;
   sl_queue_request_lease_t *lease;
   int64_t display_started;
-  int pending, seen, want_edit, want_steer, abandoned, sync_requested;
+  backend_edit_intent_t edit_intent;
+  int pending, seen, want_steer, want_approve, abandoned;
+  int sync_requested, await_reconnect_snapshot;
+  int deferred_approval;
+  char observed_revision[TOKEN_CAP];
+  union {
+    char offer_id[TOKEN_CAP];
+    char edit_token[TOKEN_CAP];
+  } observed;
   sl_queue_result_status_t status;
   char *reason, *result_id, *result_revision, *result_token;
 } backend_pending_t;
@@ -22,6 +48,7 @@ struct sl_queue_request_lease {
 typedef struct {
   int key;
   int binding_done;
+  sl_review_target_t review;
   size_t len;
   char bytes[8];
 } backend_key_t;
@@ -33,12 +60,14 @@ struct sl_backend {
   size_t count, total;
   backend_pending_t *pending;
   backend_pending_t *active_request;
-  size_t pending_count, pending_limit;
+  size_t pending_count, pending_limit, retained_limit;
   sl_queue_request_id_t serial;
   char *revision;
-  int synchronized, callback_active, needs_sync, sync_pending;
+  int synchronized, callback_active, needs_sync;
+  sl_queue_request_id_t snapshot_request;
   backend_key_t *keys;
   size_t key_count, key_capacity, key_head;
+  size_t review_openers;
   int reading_paste;
 };
 
@@ -66,7 +95,7 @@ static char *copy(const char *text) {
 }
 
 static int token(const char *text, int optional) {
-  return (!text && optional) || (text && *text && strlen(text) <= 127);
+  return (!text && optional) || (text && *text && strlen(text) < TOKEN_CAP);
 }
 
 static int reserved_operation(sl_queue_operation_t operation) {
@@ -112,13 +141,18 @@ static int entry_copy(backend_entry_t *out, const sl_queue_entry_t *in,
   return SL_OK;
 }
 
-static backend_entry_t *find(sl_backend_t *backend, const char *id) {
+static backend_entry_t *find_entry(backend_entry_t *entries, size_t count,
+                                   const char *id) {
   size_t index;
   if (id)
-    for (index = 0; index < backend->count; ++index)
-      if (!strcmp(backend->entries[index].value.id, id))
-        return backend->entries + index;
+    for (index = 0; index < count; ++index)
+      if (!strcmp(entries[index].value.id, id))
+        return entries + index;
   return NULL;
+}
+
+static backend_entry_t *find(sl_backend_t *backend, const char *id) {
+  return find_entry(backend->entries, backend->count, id);
 }
 
 static backend_entry_t *find_local(sl_backend_t *backend, sl_prompt_id_t id) {
@@ -191,6 +225,30 @@ static int retain_request(backend_pending_t *pending) {
   return 0;
 }
 
+static int awaiting_approval(const backend_pending_t *pending) {
+  return pending->want_approve && !pending->pending &&
+         pending->status == SL_QUEUE_ACCEPTED;
+}
+
+static int awaiting_acquisition(const backend_pending_t *pending) {
+  return pending->value.operation == SL_QUEUE_BEGIN_EDIT && !pending->pending &&
+         pending->status == SL_QUEUE_ACCEPTED;
+}
+
+static int accepted_offer_action(const backend_pending_t *pending) {
+  return !pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
+         (pending->value.operation == SL_QUEUE_OFFER ||
+          pending->value.operation == SL_QUEUE_SET_INTENT);
+}
+
+static int automatic_release(const backend_pending_t *pending) {
+  return pending->abandoned && pending->value.operation == SL_QUEUE_ABORT_EDIT;
+}
+
+static int rejected_release(const backend_pending_t *pending) {
+  return automatic_release(pending) && pending->status == SL_QUEUE_REJECTED;
+}
+
 static void request_remove(sl_backend_t *backend, size_t index) {
   request_free(backend->pending + index);
   --backend->pending_count;
@@ -213,12 +271,18 @@ int sl_backend_create(sl_t *self, const sl_config_t *config) {
       !config->queue_backend->request ||
       !(config->queue_backend->capabilities & (1UL << SL_QUEUE_OFFER)) ||
       !(config->queue_backend->capabilities & (1UL << SL_QUEUE_SYNCHRONIZE)) ||
-      limit > (size_t)INT_MAX / sizeof(backend_pending_t) - 3)
+      limit > (size_t)INT_MAX / sizeof(backend_pending_t) - 3 ||
+      (size_t)config->prompt_queue_max_entries >
+          (size_t)-1 / sizeof(backend_pending_t) - limit - 3)
     return SL_ERROR_INVALID;
   backend = calloc(1, sizeof(*backend));
   if (!backend)
     return SL_ERROR_NOMEM;
-  backend->pending = calloc(limit + 3, sizeof(*backend->pending));
+  /* Waiting approvals and rejected cleanup attempts share the bounded
+   * continuation space. Always reserve three independent control slots. */
+  backend->retained_limit = limit + (size_t)config->prompt_queue_max_entries;
+  backend->pending =
+      calloc(backend->retained_limit + 3, sizeof(*backend->pending));
   if (!backend->pending) {
     free(backend);
     return SL_ERROR_NOMEM;
@@ -262,6 +326,187 @@ int sl_backend_callback_active(const sl_impl_t *impl) {
   return impl && impl->backend && impl->backend->callback_active;
 }
 
+/* An unresolved operation owns its item even while it is out of view. */
+static int item_busy(const sl_backend_t *backend, const char *id) {
+  size_t index;
+  for (index = 0; id && index < backend->pending_count; ++index) {
+    const backend_pending_t *pending = backend->pending + index;
+    if (pending->value.item_id && !strcmp(pending->value.item_id, id) &&
+        pending->value.operation != SL_QUEUE_OFFER &&
+        (pending->pending || pending->status == SL_QUEUE_UNKNOWN))
+      return 1;
+  }
+  return 0;
+}
+
+static int ordinary_slot_available(const sl_backend_t *backend, int replacing) {
+  size_t index, ordinary = 0, retained = 0;
+  for (index = 0; index < backend->pending_count; ++index) {
+    const backend_pending_t *pending = backend->pending + index;
+    if (reserved_operation(pending->value.operation))
+      continue;
+    ++retained;
+    if (!pending->deferred_approval && !rejected_release(pending))
+      ++ordinary;
+  }
+  return ordinary < backend->pending_limit &&
+         (replacing || retained < backend->retained_limit);
+}
+
+/* Reserve space before a native edit can leave work outside the ordinary
+ * mutation slots. The reservation follows the acquisition into its abort. */
+static int edit_continuation_available(const sl_backend_t *backend) {
+  size_t index, reserved = 0;
+  for (index = 0; index < backend->pending_count; ++index) {
+    const backend_pending_t *pending = backend->pending + index;
+    if (automatic_release(pending) ||
+        (pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
+         (pending->edit_intent || pending->abandoned)) ||
+        (pending->want_approve && pending->status != SL_QUEUE_REJECTED))
+      ++reserved;
+  }
+  return reserved < backend->retained_limit - backend->pending_limit;
+}
+
+/* Suppression belongs to the visible row. Only the pending request survives
+ * eviction. The owner checks identity and revision on any later handoff. */
+static void update_withdrawal(sl_impl_t *impl, backend_entry_t *entry,
+                              const backend_pending_t *pending) {
+  sl_prompt_queue_t *queue = &impl->prompt_queue;
+  const char *revision = pending->value.item_revision;
+  if (!entry)
+    return;
+  if (!strcmp(entry->value.revision, revision)) {
+    int withdrawn = pending->pending || pending->status == SL_QUEUE_ACCEPTED;
+    if (withdrawn && !entry->withdrawn &&
+        (entry->local_id == queue->approval_id ||
+         entry->local_id == sl_prompt_queue_approval_head(queue)))
+      sl_prompt_queue_approval_changed(queue);
+    entry->withdrawn = withdrawn;
+  } else if (!pending->pending && pending->status == SL_QUEUE_ACCEPTED)
+    /* The owner can acknowledge a saved revision before its UPSERT. */
+    memcpy(entry->waiting_withdrawal_revision, revision, strlen(revision) + 1);
+}
+
+static int edit_input_available(const sl_impl_t *impl) {
+  return !impl->len && !impl->prompt_queue.editing.info.id &&
+         !impl->history_search_active && !impl->bracketed_paste;
+}
+
+static void discard_edit_input(sl_t *self, backend_edit_intent_t intent) {
+  sl_impl_t *impl = editor(self);
+  if (intent != BACKEND_EDIT_WAIT)
+    return;
+  if (edit_input_available(impl) && !impl->form &&
+      !sl_transcript_visible(self)) {
+    sl_discard_review_input(impl);
+  } else {
+    /* A different view can own live input while the edit still owns the
+     * keys already in the backend buffer. */
+    if (sl_backend_reading_paste(impl))
+      impl->form_paste = SL_FORM_PASTE_DISCARD;
+    sl_backend_discard_keys(impl);
+  }
+}
+
+static void abandon_edit(sl_t *self, backend_pending_t *pending) {
+  discard_edit_input(self, pending->edit_intent);
+  pending->abandoned = 1;
+  pending->edit_intent = BACKEND_EDIT_NONE;
+}
+
+static void cancel_offer_action(sl_t *self, backend_pending_t *pending) {
+  discard_edit_input(self, pending->edit_intent);
+  pending->edit_intent = BACKEND_EDIT_NONE;
+  pending->want_steer = 0;
+}
+
+/* Metadata can advance the revision without replacing the hold. Eviction
+ * and cleanup follow the token even if cancellation comes after eviction. */
+static int matches_hold_token(const backend_pending_t *pending,
+                              const backend_entry_t *entry) {
+  int accepted = !pending->pending && pending->status == SL_QUEUE_ACCEPTED;
+  const char *edit_token =
+      accepted ? pending->result_token : pending->observed.edit_token;
+  if (pending->value.operation == SL_QUEUE_ABORT_EDIT)
+    edit_token = pending->value.edit_token;
+  return entry && entry->value.edit_token &&
+         !strcmp(entry->value.edit_token, edit_token);
+}
+
+static void fail_snapshot(sl_t *self, int refused) {
+  sl_backend_t *backend = editor(self)->backend;
+  size_t i;
+  backend->snapshot_request = 0;
+  backend->needs_sync = 0;
+  /* The subscription may deliver an item before the next editor pump.
+   * Resolve the continuation now so it cannot change the failed outcome. */
+  for (i = 0; i < backend->pending_count; ++i) {
+    backend_pending_t *pending = backend->pending + i;
+    if (!refused && !pending->sync_requested)
+      continue;
+    if (awaiting_acquisition(pending) && !pending->abandoned &&
+        !matches_hold_token(pending, find(backend, pending->value.item_id))) {
+      pending->sync_requested = 1;
+      abandon_edit(self, pending);
+    } else if (accepted_offer_action(pending) &&
+               !find(backend, pending->result_id)) {
+      cancel_offer_action(self, pending);
+    }
+  }
+}
+
+/* A confirmed withdrawal ends the matching shortcut or edit hold even
+ * when the row has left the mirror. Keep unresolved offer results. */
+static size_t retire_withdrawn_actions(sl_t *self, size_t index) {
+  sl_impl_t *impl = editor(self);
+  sl_backend_t *backend = impl->backend;
+  const sl_queue_request_t withdrawal = backend->pending[index].value;
+  size_t edit;
+  for (edit = backend->pending_count; edit-- > 0;) {
+    backend_pending_t *pending = backend->pending + edit;
+    int release = rejected_release(pending);
+    const char *revision, *token;
+    if (pending->value.operation == SL_QUEUE_OFFER) {
+      const char *id = pending->observed.offer_id[0]
+                           ? pending->observed.offer_id
+                           : pending->result_id;
+      revision = pending->observed_revision[0] ? pending->observed_revision
+                                               : pending->result_revision;
+      if (id && revision && !strcmp(id, withdrawal.item_id) &&
+          !strcmp(revision, withdrawal.item_revision))
+        cancel_offer_action(self, pending);
+      continue;
+    }
+    if (!release && !awaiting_acquisition(pending))
+      continue;
+    if (strcmp(pending->value.item_id, withdrawal.item_id))
+      continue;
+    revision =
+        release ? pending->value.item_revision : pending->result_revision;
+    token = release ? pending->value.edit_token : pending->result_token;
+    if (strcmp(revision, withdrawal.item_revision) &&
+        (!withdrawal.edit_token || strcmp(token, withdrawal.edit_token)))
+      continue;
+    discard_edit_input(self, pending->edit_intent);
+    request_remove(backend, edit);
+    index -= edit < index;
+  }
+  return index;
+}
+
+static void track_approval(backend_entry_t *entry,
+                           sl_queue_request_id_t request_id,
+                           const char *waiting_revision) {
+  saved_approval_t *approval = &entry->approval;
+  memset(approval, 0, sizeof(*approval));
+  approval->request_id = request_id;
+  approval->failed = !request_id;
+  if (waiting_revision && strcmp(entry->value.revision, waiting_revision))
+    memcpy(approval->waiting_revision, waiting_revision,
+           strlen(waiting_revision) + 1);
+}
+
 int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
                                   sl_queue_request_id_t *out) {
   sl_impl_t *impl = editor(self);
@@ -300,23 +545,32 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
       return error(self, SL_ERROR_INVALID,
                    "RESOLVE needs an original unknown request identity");
   }
-  {
-    size_t index, ordinary = 0;
-    int control = reserved_operation(input->operation);
-    for (index = 0; index < backend->pending_count; ++index) {
-      sl_queue_operation_t op = backend->pending[index].value.operation;
-      if (!reserved_operation(op))
-        ++ordinary;
-      else if (control && op == input->operation)
+  entry = find(backend, input->item_id);
+  if (item_busy(backend, input->item_id))
+    return error(self, SL_ERROR_NOT_READY,
+                 "an item operation is awaiting its outcome");
+  if (input->operation == SL_QUEUE_WITHDRAW && entry) {
+    const char *target =
+        input->item_revision ? input->item_revision : entry->value.revision;
+    if ((entry->withdrawn && !strcmp(target, entry->value.revision)) ||
+        !strcmp(target, entry->waiting_withdrawal_revision))
+      return error(self, SL_ERROR_NOT_READY,
+                   "backend withdrawal already requested for this revision");
+  }
+  if (reserved_operation(input->operation)) {
+    size_t index;
+    /* Acknowledgement can arrive before the ordered snapshot. */
+    if (input->operation == SL_QUEUE_SYNCHRONIZE && backend->snapshot_request)
+      return error(self, SL_ERROR_NOT_READY,
+                   "backend synchronization snapshot still outstanding");
+    for (index = 0; index < backend->pending_count; ++index)
+      if (backend->pending[index].value.operation == input->operation)
         return error(self, SL_ERROR_NOT_READY,
                      "backend control request already outstanding");
-    }
-    if (!control && ordinary == backend->pending_limit)
-      return error(self, SL_ERROR_FULL, "backend request retention is full");
-  }
+  } else if (!ordinary_slot_available(backend, 0))
+    return error(self, SL_ERROR_FULL, "backend request retention is full");
   if (backend->serial == ULONG_MAX)
     return error(self, SL_ERROR_FULL, "backend request identities exhausted");
-  entry = find(backend, input->item_id);
   if (input->operation >= SL_QUEUE_BEGIN_EDIT &&
       input->operation <= SL_QUEUE_SET_INTENT && !entry)
     return error(self, SL_ERROR_CONFLICT,
@@ -336,17 +590,6 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
       (!entry->value.edit_held || !entry->value.edit_token))
     return error(self, SL_ERROR_CONFLICT,
                  "backend edit hold is not owned by this attachment");
-  {
-    size_t index;
-    for (index = 0; input->item_id && index < backend->pending_count; ++index)
-      if (backend->pending[index].value.item_id &&
-          !strcmp(backend->pending[index].value.item_id, input->item_id) &&
-          backend->pending[index].value.operation != SL_QUEUE_OFFER &&
-          (backend->pending[index].pending ||
-           backend->pending[index].status == SL_QUEUE_UNKNOWN))
-        return error(self, SL_ERROR_NOT_READY,
-                     "an item operation is awaiting its outcome");
-  }
   if ((input->operation == SL_QUEUE_OFFER ||
        input->operation == SL_QUEUE_END_EDIT) &&
       (!input->text || !*input->text))
@@ -366,7 +609,13 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   if (retain_request(&pending))
     return error(self, SL_ERROR_NOMEM, "cannot retain backend request");
   pending.pending = 1;
-  pending.display_started = sl_queue_display_start(impl);
+  /* A hold or withdrawal changes an existing row. Only announce it if
+   * the round trip outlasts the configured delay, even on a visible queue. */
+  if (input->operation == SL_QUEUE_BEGIN_EDIT ||
+      input->operation == SL_QUEUE_WITHDRAW)
+    pending.display_started = sl_queue_display_now();
+  else
+    pending.display_started = sl_queue_display_start(impl);
   backend->callback_active = 1;
   backend->active_request = &pending;
   status = backend->callbacks.request(backend->context, &pending.value);
@@ -378,9 +627,43 @@ int sl_queue_backend_request_impl(sl_t *self, const sl_queue_request_t *input,
   }
   if (out)
     *out = pending.value.request_id;
+  if (pending.value.operation == SL_QUEUE_APPROVE ||
+      pending.value.operation == SL_QUEUE_WITHDRAW) {
+    /* Either explicit action supersedes Alt-Enter at handoff. A rejected
+     * withdrawal can restore the row before the next editor pump, but
+     * must never restore permission to approve it. */
+    size_t index;
+    for (index = 0; index < backend->pending_count; ++index) {
+      backend_pending_t *save = backend->pending + index;
+      if (awaiting_approval(save) &&
+          !strcmp(save->result_id, pending.value.item_id) &&
+          !strcmp(save->result_revision, pending.value.item_revision)) {
+        /* Once the subscription has shown the save, follow its text
+         * through metadata changes. Never wait for an old revision again. */
+        if (pending.value.operation == SL_QUEUE_APPROVE &&
+            (!save->seen || !strcmp(entry->value.text, save->value.text)))
+          track_approval(entry, pending.value.request_id,
+                         save->seen ? NULL : save->result_revision);
+        request_remove(backend, index);
+        break;
+      }
+    }
+  }
   backend->pending[backend->pending_count++] = pending;
-  if (input->operation == SL_QUEUE_SYNCHRONIZE)
-    backend->sync_pending = 1;
+  if (input->operation == SL_QUEUE_WITHDRAW)
+    update_withdrawal(impl, entry, &pending);
+  if (input->operation == SL_QUEUE_SYNCHRONIZE) {
+    size_t index;
+    backend->snapshot_request = pending.value.request_id;
+    /* A gap recovery also covers mutations accepted before this handoff.
+     * Acknowledgements arriving afterwards may postdate its snapshot. */
+    for (index = 0; index < backend->pending_count; ++index)
+      if (awaiting_approval(&backend->pending[index]) ||
+          awaiting_acquisition(&backend->pending[index]) ||
+          accepted_offer_action(&backend->pending[index]) ||
+          rejected_release(&backend->pending[index]))
+        backend->pending[index].sync_requested = 1;
+  }
   return SL_OK;
 }
 
@@ -442,20 +725,52 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   pending->result_token = edit_token;
   pending->pending = 0;
   pending->status = result->status;
-  if (pending->value.operation == SL_QUEUE_SYNCHRONIZE &&
-      result->status != SL_QUEUE_ACCEPTED) {
-    backend->sync_pending = 0;
-    backend->needs_sync = 0; /* Retry is explicit, never interval polling. */
+  if (result->status == SL_QUEUE_UNKNOWN &&
+      pending->edit_intent == BACKEND_EDIT_WAIT)
+    pending->edit_intent = BACKEND_EDIT_RECOVER;
+  /* A result never recreates an evicted row or leaves a record outside
+   * the bounded view. Duplicate effects are prevented by the backend. */
+  if (pending->value.operation == SL_QUEUE_WITHDRAW) {
+    update_withdrawal(impl, find(backend, pending->value.item_id), pending);
+    if (result->status == SL_QUEUE_ACCEPTED) {
+      index = retire_withdrawn_actions(self, index);
+      pending = backend->pending + index;
+    }
   }
+  if (awaiting_approval(pending) &&
+      !strcmp(pending->observed_revision, pending->result_revision))
+    pending->seen = 1;
+  if (result->status == SL_QUEUE_ACCEPTED &&
+      pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
+      (pending->abandoned || !strcmp(pending->observed_revision, revision)) &&
+      !strcmp(pending->observed.edit_token, edit_token))
+    pending->seen = 1;
+  if (pending->value.operation == SL_QUEUE_SYNCHRONIZE &&
+      result->status != SL_QUEUE_ACCEPTED &&
+      backend->snapshot_request == result->request_id)
+    fail_snapshot(self, 0);
   if (result->reason)
     (void)error(self, SL_OK, result->reason);
+  if (result->status == SL_QUEUE_REJECTED) {
+    /* A rejected edit cannot leave input queued for chat. The original
+     * text of a rejected proposal remains available for recovery. */
+    discard_edit_input(self, pending->edit_intent);
+    pending->edit_intent = BACKEND_EDIT_NONE;
+    if (pending->value.operation == SL_QUEUE_APPROVE) {
+      backend_entry_t *entry = find(backend, pending->value.item_id);
+      if (entry && entry->value.held &&
+          entry->approval.request_id == result->request_id)
+        entry->approval.failed = 1;
+    }
+  }
   if (result->status == SL_QUEUE_ACCEPTED) {
     int history_status = SL_OK;
     if (impl->history_auto_add && pending->value.operation == SL_QUEUE_OFFER)
       history_status = sl_history_add(self, pending->value.text);
-    /* Typed acquisitions have no native editor to open. Only native edit
-     * intent (including cancelled intent awaiting release) retains its ACK. */
-    if (!pending->want_edit && !pending->want_steer && !pending->abandoned)
+    /* Retain an acknowledgement while a native action depends on it. */
+    if (pending->value.operation == SL_QUEUE_ABORT_EDIT ||
+        (!pending->edit_intent && !pending->want_steer &&
+         !pending->want_approve && !pending->abandoned))
       request_remove(backend, index);
     return history_status;
   }
@@ -464,7 +779,8 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
       (pending->value.operation == SL_QUEUE_SYNCHRONIZE ||
        pending->value.operation == SL_QUEUE_RESOLVE))
     request_remove(backend, index);
-  else if (result->status == SL_QUEUE_REJECTED && !pending->value.text)
+  else if (result->status == SL_QUEUE_REJECTED && !pending->value.text &&
+           !rejected_release(pending))
     request_remove(backend, index);
   return SL_OK;
 }
@@ -476,10 +792,17 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   sl_prompt_queue_t *queue = &impl->prompt_queue;
   sl_backend_t *backend = impl->backend;
   sl_prompt_queue_entry_t *items, edited;
+  const char *changed_item = NULL;
+  int snapshot = change->kind == SL_QUEUE_SNAPSHOT;
+  int complete = count == change->total_count;
+  int became_complete = complete && backend->count < backend->total;
   sl_prompt_id_t serial = queue->serial;
+  /* The next Alt-A target may be hidden behind a form or draft. */
+  sl_prompt_id_t head = sl_prompt_queue_approval_head(queue);
   size_t index, other, used = 0;
   int editing_index = -1;
   int preview_changed = 0;
+  int approval_changed = 0;
   memset(&edited, 0, sizeof(edited));
   items = calloc(count + 1, sizeof(*items));
   if (!items)
@@ -493,10 +816,37 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
     if (before) {
       entries[index].local_id = before->local_id;
       entries[index].display_started = before->display_started;
-      if (before->local_id == queue->approval_preview_id &&
-          (strcmp(before->value.text, entries[index].value.text) ||
-           before->value.mode != entries[index].value.mode))
-        preview_changed = 1;
+      if (!strcmp(before->value.revision, entries[index].value.revision))
+        entries[index].withdrawn = before->withdrawn;
+      if (!strcmp(before->waiting_withdrawal_revision,
+                  entries[index].value.revision))
+        entries[index].withdrawn = 1;
+      else if (*before->waiting_withdrawal_revision)
+        memcpy(entries[index].waiting_withdrawal_revision,
+               before->waiting_withdrawal_revision, TOKEN_CAP);
+      /* An explicit approval and its rejection can both precede the
+       * saved text. Only attach the notice to the acknowledged revision.
+       * After that, metadata-only changes keep it with the same text. */
+      if (entries[index].value.held &&
+          (*before->approval.waiting_revision ||
+           !strcmp(before->value.text, entries[index].value.text))) {
+        entries[index].approval = before->approval;
+        if (!strcmp(before->approval.waiting_revision,
+                    entries[index].value.revision))
+          entries[index].approval.waiting_revision[0] = '\0';
+      }
+      if (before->local_id == head || before->local_id == queue->approval_id ||
+          before->local_id == queue->approval_preview_id) {
+        int changed = strcmp(before->value.text, entries[index].value.text) ||
+                      before->value.mode != entries[index].value.mode;
+        if (before->local_id == queue->approval_preview_id && changed)
+          preview_changed = 1;
+        if ((before->local_id == head ||
+             before->local_id == queue->approval_id) &&
+            (changed ||
+             strcmp(before->value.revision, entries[index].value.revision)))
+          approval_changed = 1;
+      }
     } else {
       if (serial == ULONG_MAX)
         goto invalid;
@@ -537,8 +887,115 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
                 "backend edit ended; unsent text remains in the draft");
   queue->editing = edited;
   queue->editing_index = editing_index < 0 ? 0 : editing_index;
+  /* Observe each transition, even if a later delta in this callback
+   * restores the same head before the editor next handles input. */
+  if (approval_changed || head != sl_prompt_queue_approval_head(queue))
+    sl_prompt_queue_approval_changed(queue);
   queue->stopped = change->stopped;
   queue->auto_approval = change->auto_approval;
+  /* Match borrowed IDs before releasing mirror or request storage. */
+  if (change->kind == SL_QUEUE_UPSERT)
+    changed_item = entries[change->index].value.id;
+  else if (change->kind == SL_QUEUE_REMOVE)
+    changed_item = change->item_id;
+  for (index = 0; index < backend->pending_count; ++index) {
+    backend_pending_t *pending = backend->pending + index;
+    int acquisition = pending->value.operation == SL_QUEUE_BEGIN_EDIT;
+    int offer = pending->value.operation == SL_QUEUE_OFFER;
+    int needs_item = acquisition || pending->want_approve ||
+                     pending->value.operation == SL_QUEUE_SET_INTENT;
+    int release = automatic_release(pending);
+    int same_item = changed_item && (needs_item || release) &&
+                    !strcmp(changed_item, pending->value.item_id);
+    int query_predates_edit =
+        backend->snapshot_request &&
+        backend->snapshot_request < pending->value.request_id;
+    /* A snapshot can hide an observed hold even if its query was too old
+     * to establish that the hold is gone. */
+    int missing = acquisition && snapshot &&
+                  (pending->pending || pending->status == SL_QUEUE_UNKNOWN ||
+                   (backend->snapshot_request && !pending->sync_requested)) &&
+                  !find_entry(entries, count, pending->value.item_id);
+    /* Even a count-only delta can prove an evicted item is gone. Record
+     * that proof before another update can make the window partial again. */
+    if (became_complete && !snapshot && acquisition &&
+        pending->status != SL_QUEUE_UNKNOWN &&
+        !find_entry(entries, count, pending->value.item_id)) {
+      pending->seen = 1;
+      continue;
+    }
+    if (release) {
+      /* The hold can end before or after the abort result. Eviction
+       * alone cannot prove release or undo an observed token change. */
+      if (same_item || became_complete || change->kind == SL_QUEUE_SNAPSHOT) {
+        const backend_entry_t *item =
+            find_entry(entries, count, pending->value.item_id);
+        /* A snapshot from before the rejection can still arrive now. Only
+         * a query sent after rejection can settle absence in a partial view. */
+        int fresh =
+            change->kind == SL_QUEUE_SNAPSHOT && pending->sync_requested;
+        if (item)
+          pending->seen = !matches_hold_token(pending, item);
+        else if (complete || fresh)
+          pending->seen = 1;
+        else
+          pending->sync_requested = 0;
+      }
+      continue;
+    }
+    if (missing ||
+        (acquisition && same_item && change->kind == SL_QUEUE_REMOVE)) {
+      /* A complete view from the original subscription can prove removal
+       * before acceptance. A reconnect snapshot can predate the result of
+       * an UNKNOWN request. A partial or older view only hides the hold. */
+      if (complete && (!snapshot || (pending->pending && !query_predates_edit)))
+        pending->seen = 1;
+      else if (matches_hold_token(pending,
+                                  find(backend, pending->value.item_id))) {
+        /* Any earlier snapshot described the hold before this eviction. */
+        pending->sync_requested = 0;
+        pending->seen = 0;
+        pending->observed_revision[0] = 0;
+        pending->observed.edit_token[0] = 0;
+      }
+      continue;
+    }
+    if (pending->value.request_id == change->request_id) {
+      if (offer) {
+        /* A queue-wide change can precede the offer's insertion.
+         * Keep the backend ID of the row even if it is later evicted. */
+        if (change->kind == SL_QUEUE_UPSERT && count > backend->count &&
+            !pending->observed.offer_id[0]) {
+          const char *revision = entries[change->index].value.revision;
+          memcpy(pending->observed.offer_id, changed_item,
+                 strlen(changed_item) + 1);
+          memcpy(pending->observed_revision, revision, strlen(revision) + 1);
+          pending->seen = 1;
+        }
+      } else if (!needs_item || same_item) {
+        pending->seen = 1;
+      }
+    }
+    if (pending->pending || pending->status != SL_QUEUE_ACCEPTED)
+      continue;
+    /* Untagged subscription updates can expose and then supersede the
+     * acquired revision before the next pump. Record it while visible. */
+    if (acquisition && same_item &&
+        (!strcmp(change->entries[0].revision, pending->result_revision) ||
+         (pending->abandoned &&
+          matches_hold_token(pending, entries + change->index))))
+      pending->seen = 1;
+    /* A snapshot can confirm a hold by showing its token. Absence can
+     * settle an accepted acquisition only on reconnect or from a query
+     * handed off after acceptance. */
+    if (snapshot &&
+        (pending->sync_requested || pending->await_reconnect_snapshot ||
+         (acquisition &&
+          (!backend->snapshot_request ||
+           matches_hold_token(
+               pending, find_entry(entries, count, pending->value.item_id))))))
+      pending->seen = 1;
+  }
   entries_free(backend->entries, backend->count);
   backend->entries = entries;
   backend->count = count;
@@ -548,17 +1005,53 @@ static int mirror_commit(sl_t *self, backend_entry_t *entries, size_t count,
   backend->synchronized = 1;
   if (change->kind == SL_QUEUE_SNAPSHOT) {
     backend->needs_sync = 0;
-    backend->sync_pending = 0;
+    backend->snapshot_request = 0;
   }
-  for (index = 0; index < backend->pending_count; ++index)
-    if (backend->pending[index].value.request_id == change->request_id)
-      backend->pending[index].seen = 1;
-    else if (change->kind == SL_QUEUE_SNAPSHOT &&
-             !backend->pending[index].pending &&
-             backend->pending[index].status == SL_QUEUE_ACCEPTED &&
-             (backend->pending[index].value.operation == SL_QUEUE_BEGIN_EDIT ||
-              backend->pending[index].sync_requested))
-      backend->pending[index].seen = 1;
+  /* Ordered item updates can precede their independent edit results.
+   * Keep the first owned hold or unlocked save until the result identifies
+   * it, even if a later update supersedes it before the next pump. */
+  if (change->kind != SL_QUEUE_STATE) {
+    for (index = 0; index < backend->pending_count; ++index) {
+      backend_pending_t *pending = backend->pending + index;
+      const backend_entry_t *item;
+      /* Until acceptance the request itself tracks a future withdrawal.
+       * It must not replace an earlier confirmed one on another revision. */
+      if (pending->pending && pending->value.operation == SL_QUEUE_WITHDRAW)
+        update_withdrawal(impl, find(backend, pending->value.item_id), pending);
+      if (pending->value.operation == SL_QUEUE_BEGIN_EDIT &&
+          (pending->pending || pending->status == SL_QUEUE_UNKNOWN) &&
+          !pending->observed_revision[0] && change->kind != SL_QUEUE_REMOVE) {
+        item = change->kind == SL_QUEUE_UPSERT
+                   ? entries + change->index
+                   : find(backend, pending->value.item_id);
+        if (item && item->value.edit_token &&
+            !strcmp(item->value.id, pending->value.item_id)) {
+          memcpy(pending->observed_revision, item->value.revision,
+                 strlen(item->value.revision) + 1);
+          memcpy(pending->observed.edit_token, item->value.edit_token,
+                 strlen(item->value.edit_token) + 1);
+        }
+      }
+      if (!pending->want_approve)
+        continue;
+      item = find(backend, pending->value.item_id);
+      if (!item || !item->value.held) {
+        /* A new hold always needs a new decision. Keep unacknowledged
+         * requests until their result arrives, even after losing the hold. */
+        if (awaiting_approval(pending))
+          request_remove(backend, index--);
+        else
+          pending->want_approve = 0;
+      } else if (awaiting_approval(pending)) {
+        if (!strcmp(item->value.revision, pending->result_revision))
+          pending->seen = 1;
+      } else if (!pending->observed_revision[0] && !item->value.edit_held &&
+                 !strcmp(item->value.text, pending->value.text)) {
+        memcpy(pending->observed_revision, item->value.revision,
+               strlen(item->value.revision) + 1);
+      }
+    }
+  }
   return SL_OK;
 invalid:
   for (index = 0; index < used; ++index)
@@ -587,19 +1080,39 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
   if (change->kind == SL_QUEUE_DISCONNECTED) {
     backend->synchronized = 0;
     backend->needs_sync = 0;
-    backend->sync_pending = 0;
+    backend->snapshot_request = 0;
     for (index = 0; index < backend->pending_count; ++index) {
-      backend->pending[index].sync_requested = 0;
-      backend->pending[index].seen = 0;
-      if (backend->pending[index].value.operation == SL_QUEUE_SYNCHRONIZE ||
-          backend->pending[index].value.operation == SL_QUEUE_RESOLVE) {
+      backend_pending_t *pending = backend->pending + index;
+      pending->sync_requested = 0;
+      pending->seen = 0;
+      /* Chat can accept a draft now, including already deferred typing.
+       * A recovered hold no longer owns input in the editor. */
+      if (pending->edit_intent == BACKEND_EDIT_WAIT)
+        pending->edit_intent = BACKEND_EDIT_RECOVER;
+      /* Edit ownership is attachment-specific. An earlier subscription's
+       * observation cannot settle a hold after reconnect. */
+      if (pending->value.operation == SL_QUEUE_BEGIN_EDIT) {
+        pending->observed_revision[0] = 0;
+        pending->observed.edit_token[0] = 0;
+      }
+      if (pending->value.operation == SL_QUEUE_SYNCHRONIZE ||
+          pending->value.operation == SL_QUEUE_RESOLVE) {
         request_remove(backend, index--);
         continue;
       }
-      if (backend->pending[index].pending ||
-          backend->pending[index].status == SL_QUEUE_ACCEPTED) {
-        backend->pending[index].pending = 0;
-        backend->pending[index].status = SL_QUEUE_UNKNOWN;
+      /* Accepted saves and cancelled acquisitions have known outcomes.
+       * The reconnect snapshot settles the remaining approval or release. */
+      pending->await_reconnect_snapshot = awaiting_approval(pending);
+      if (pending->await_reconnect_snapshot ||
+          (pending->abandoned && !pending->pending &&
+           pending->status == SL_QUEUE_ACCEPTED))
+        continue;
+      if (pending->pending || pending->status == SL_QUEUE_ACCEPTED) {
+        pending->pending = 0;
+        pending->status = SL_QUEUE_UNKNOWN;
+        if (pending->value.operation == SL_QUEUE_WITHDRAW)
+          update_withdrawal(impl, find(backend, pending->value.item_id),
+                            pending);
       }
     }
     return error(self, SL_OK,
@@ -614,10 +1127,10 @@ int sl_queue_backend_update_impl(sl_t *self, const sl_queue_change_t *change) {
     return error(self, SL_ERROR_INVALID, "invalid backend queue state");
   if (backend->revision && !strcmp(change->revision, backend->revision) &&
       (change->kind != SL_QUEUE_SNAPSHOT ||
-       (backend->synchronized && !backend->sync_pending)))
+       (backend->synchronized && !backend->snapshot_request)))
     return SL_OK;
   if (change->kind == SL_QUEUE_SNAPSHOT && backend->revision &&
-      backend->synchronized && !backend->sync_pending)
+      backend->synchronized && !backend->snapshot_request)
     return error(
         self, SL_ERROR_CONFLICT,
         "unsolicited replacement snapshot would regress the subscription");
@@ -757,17 +1270,34 @@ int sl_queue_backend_recover_impl(sl_t *self, sl_queue_request_id_t id) {
   return SL_ERROR_INVALID;
 }
 
-int sl_backend_recover_newest(sl_t *self) {
-  sl_impl_t *impl = editor(self);
-  sl_backend_t *backend = impl->backend;
+static sl_queue_request_id_t newest_rejected(const sl_backend_t *backend) {
   size_t index = backend->pending_count;
   while (index) {
-    backend_pending_t *pending = backend->pending + --index;
+    const backend_pending_t *pending = backend->pending + --index;
     if (!pending->pending && pending->status == SL_QUEUE_REJECTED &&
         pending->value.text)
-      return sl_queue_backend_recover_impl(self, pending->value.request_id);
+      return pending->value.request_id;
   }
-  return SL_ERROR_NOT_READY;
+  return 0;
+}
+
+/* A rejected draft can occupy the last slot needed to acquire an edit.
+ * Keep recovery reachable without retargeting a focused approval. */
+sl_queue_request_id_t sl_backend_required_recovery(const sl_impl_t *impl) {
+  const sl_backend_t *backend = impl->backend;
+  if (!backend || impl->prompt_queue.approval_focused ||
+      backend->pending_count < backend->pending_limit ||
+      ordinary_slot_available(backend, 0))
+    return 0;
+  return newest_rejected(backend);
+}
+
+/* A native acquisition can need cleanup before the editor even opens.
+ * Typed requests leave that lifecycle to the host. */
+static int can_acquire_edit(const sl_backend_t *backend) {
+  const unsigned long required =
+      (1UL << SL_QUEUE_BEGIN_EDIT) | (1UL << SL_QUEUE_ABORT_EDIT);
+  return (backend->callbacks.capabilities & required) == required;
 }
 
 int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
@@ -777,6 +1307,11 @@ int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
   int status;
   if (!entry)
     return SL_ERROR_CONFLICT;
+  if (op == SL_QUEUE_BEGIN_EDIT && !can_acquire_edit(impl->backend))
+    return sl_backend_unsupported(self);
+  if (op == SL_QUEUE_BEGIN_EDIT && !edit_continuation_available(impl->backend))
+    return error(self, SL_ERROR_FULL,
+                 "backend edit continuation limit reached");
   memset(&request, 0, sizeof(request));
   request.operation = op;
   request.item_id = entry->value.id;
@@ -785,64 +1320,112 @@ int sl_backend_action(sl_t *self, sl_prompt_id_t id, sl_queue_operation_t op) {
     request.mode = SL_PROMPT_QUEUE_MODE_STEER;
   status = sl_queue_backend_request_impl(self, &request, NULL);
   if (status == SL_OK && op == SL_QUEUE_BEGIN_EDIT)
-    impl->backend->pending[impl->backend->pending_count - 1].want_edit = 1;
+    impl->backend->pending[impl->backend->pending_count - 1].edit_intent =
+        BACKEND_EDIT_WAIT;
   return status;
 }
 
-int sl_backend_edit(sl_t *self, int index) {
+/* The subscription can still contain a withdrawn revision until REMOVE.
+ * Select from the same rows the editor can display. */
+static sl_prompt_id_t newest_visible(const sl_impl_t *impl) {
+  int index = impl->prompt_queue.len;
+  while (index) {
+    --index;
+    if (!sl_backend_withdrawing(impl, index))
+      return impl->prompt_queue.items[index].info.id;
+  }
+  return 0;
+}
+
+/* Before acknowledgement a tagged UPSERT can already identify an offer.
+ * A shortcut must skip it if that row has since been withdrawn. */
+static backend_pending_t *newest_pending_target(sl_backend_t *backend,
+                                                int edit) {
+  size_t index = backend->pending_count;
+  while (index) {
+    backend_pending_t *pending = backend->pending + --index;
+    if (!pending->pending)
+      continue;
+    if (pending->value.operation == SL_QUEUE_OFFER) {
+      if (pending->observed.offer_id[0]) {
+        backend_entry_t *entry = find(backend, pending->observed.offer_id);
+        if (!entry || entry->withdrawn)
+          continue;
+        memcpy(pending->observed_revision, entry->value.revision,
+               strlen(entry->value.revision) + 1);
+      }
+      return pending;
+    }
+    if (edit && pending->value.operation == SL_QUEUE_SET_INTENT)
+      return pending;
+  }
+  return NULL;
+}
+
+int sl_backend_edit_newest(sl_t *self) {
   sl_impl_t *impl = editor(self);
-  size_t pending_index;
+  sl_prompt_id_t id;
+  sl_queue_request_id_t rejected;
+  backend_pending_t *pending;
+  int status;
   if (impl->len || impl->prompt_queue.editing.info.id)
     return SL_ERROR_NOT_READY;
-  impl->backend->reading_paste = 0;
-  if (sl_backend_recover_newest(self) == SL_OK)
-    return SL_OK;
-  if (!(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_BEGIN_EDIT)))
-    return sl_backend_unsupported(self);
-  for (pending_index = impl->backend->pending_count; pending_index;) {
-    backend_pending_t *pending = impl->backend->pending + --pending_index;
-    if ((pending->value.operation == SL_QUEUE_OFFER ||
-         pending->value.operation == SL_QUEUE_SET_INTENT) &&
-        pending->pending) {
-      pending->want_edit = 1;
+  rejected = newest_rejected(impl->backend);
+  if (rejected)
+    return sl_queue_backend_recover_impl(self, rejected);
+  pending = newest_pending_target(impl->backend, 1);
+  if (pending) {
+    if (can_acquire_edit(impl->backend)) {
+      pending->edit_intent = BACKEND_EDIT_WAIT;
       return SL_OK;
     }
+    status = sl_backend_unsupported(self);
+  } else {
+    id = newest_visible(impl);
+    if (!id)
+      return SL_ERROR_INVALID;
+    status = sl_backend_action(self, id, SL_QUEUE_BEGIN_EDIT);
   }
-  if (index < 0 || index >= impl->prompt_queue.len)
-    return SL_ERROR_INVALID;
-  return sl_backend_action(self, impl->prompt_queue.items[index].info.id,
-                           SL_QUEUE_BEGIN_EDIT);
+  /* The shortcut had an edit target. Its input cannot become a chat draft
+   * if the bridge refuses or cannot support the edit. */
+  if (status != SL_OK)
+    discard_edit_input(self, BACKEND_EDIT_WAIT);
+  return status;
 }
 
 int sl_backend_promote_newest(sl_t *self) {
   sl_impl_t *impl = editor(self);
-  size_t index = impl->backend->pending_count;
+  sl_prompt_id_t id;
+  backend_pending_t *pending;
   if (!(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_SET_INTENT)))
     return sl_backend_unsupported(self);
-  while (index) {
-    backend_pending_t *pending = impl->backend->pending + --index;
-    if (pending->value.operation == SL_QUEUE_OFFER && pending->pending) {
-      pending->want_steer = 1;
-      return SL_OK;
-    }
+  pending = newest_pending_target(impl->backend, 0);
+  if (pending) {
+    pending->want_steer = 1;
+    return SL_OK;
   }
-  return impl->prompt_queue.len
-             ? sl_backend_action(
-                   self,
-                   impl->prompt_queue.items[impl->prompt_queue.len - 1].info.id,
-                   SL_QUEUE_SET_INTENT)
-             : SL_OK;
+  id = newest_visible(impl);
+  return id ? sl_backend_action(self, id, SL_QUEUE_SET_INTENT) : SL_OK;
+}
+
+int sl_backend_withdrawing(const sl_impl_t *impl, int index) {
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  if (!impl->backend)
+    return 0;
+  /* The editor takes its row out of the ordered mirror projection. */
+  if (queue->editing.info.id && index >= queue->editing_index)
+    ++index;
+  return impl->backend->entries[index].withdrawn;
 }
 
 int sl_backend_wait_edit(const sl_impl_t *impl) {
   size_t i;
-  if (!impl->backend || impl->len || impl->prompt_queue.editing.info.id ||
-      impl->history_search_active)
+  if (!impl->backend || !edit_input_available(impl))
     return 0;
   for (i = 0; i < impl->backend->pending_count; ++i) {
     backend_pending_t *p = impl->backend->pending + i;
     if ((p->pending || p->status == SL_QUEUE_ACCEPTED) && !p->abandoned &&
-        p->want_edit)
+        p->edit_intent == BACKEND_EDIT_WAIT)
       return 1;
   }
   return 0;
@@ -850,7 +1433,7 @@ int sl_backend_wait_edit(const sl_impl_t *impl) {
 int sl_backend_reading_paste(const sl_impl_t *impl) {
   return impl->backend && impl->backend->reading_paste;
 }
-static int pending_item(const sl_impl_t *impl) {
+int sl_backend_item_pending(const sl_impl_t *impl) {
   size_t i;
   if (!impl->backend)
     return 0;
@@ -862,22 +1445,21 @@ static int pending_item(const sl_impl_t *impl) {
   }
   return 0;
 }
+int sl_backend_has_keys(const sl_impl_t *impl) {
+  return impl->backend && impl->backend->key_count;
+}
+int sl_backend_review_pending(const sl_impl_t *impl) {
+  return impl->backend && impl->backend->review_openers;
+}
 int sl_backend_wait_keys(const sl_impl_t *impl) {
   return sl_backend_wait_edit(impl) ||
-         (impl->backend && impl->backend->key_count && pending_item(impl));
+         (sl_backend_has_keys(impl) && sl_backend_item_pending(impl));
 }
-int sl_backend_wait_key(const sl_impl_t *impl, int key) {
-  if (!pending_item(impl))
-    return 0;
-  return key == SL_KEY_ALT_A || key == SL_KEY_ALT_Y ||
-         key == SL_KEY_ALT_BASE + 'Y' || key == SL_KEY_ALT_BASE + 'n' ||
-         key == SL_KEY_ALT_BASE + 'N' ||
-         key == (int)impl->prompt_queue.keys.edit_newest ||
-         (key == (int)impl->prompt_queue.keys.submit_or_promote_newest &&
-          sl_prompt_is_empty(impl));
+static int review_opener(int key, const sl_review_target_t *review) {
+  return key == SL_KEY_ALT_A && (review->id || review->inline_id);
 }
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
-                        int binding_done) {
+                        int binding_done, sl_review_target_t review) {
   sl_impl_t *impl = editor(self);
   sl_backend_t *b = impl->backend;
   backend_key_t *keys;
@@ -912,10 +1494,13 @@ int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
   index = (b->key_head + b->key_count) % b->key_capacity;
   b->keys[index].key = key;
   b->keys[index].binding_done = binding_done;
+  b->keys[index].review = review;
   b->keys[index].len = len;
   if (len)
     memcpy(b->keys[index].bytes, bytes, len);
   ++b->key_count;
+  if (review_opener(key, &review))
+    ++b->review_openers;
   if (key == SL_KEY_PASTE_BEGIN)
     b->reading_paste = 1;
   if (key == SL_KEY_PASTE_END)
@@ -923,16 +1508,23 @@ int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
   return SL_OK;
 }
 int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
-                       int *binding_done) {
+                       int *binding_done, sl_review_target_t *review) {
   sl_backend_t *b = impl->backend;
   if (!b || !b->key_count)
     return 0;
   *key = b->keys[b->key_head].key;
   *binding_done = b->keys[b->key_head].binding_done;
+  *review = b->keys[b->key_head].review;
   *len = b->keys[b->key_head].len;
   if (*len)
     memcpy(bytes, b->keys[b->key_head].bytes, *len);
   --b->key_count;
+  if (review_opener(*key, review))
+    --b->review_openers;
+  /* Once replay catches up, the editor owns any unfinished paste and
+   * consumes its terminator directly from the terminal. */
+  if (!b->key_count)
+    b->reading_paste = 0;
   b->key_head = b->key_count ? (b->key_head + 1) % b->key_capacity : 0;
   return 1;
 }
@@ -941,7 +1533,7 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
   sl_impl_t *impl = editor(self);
   sl_queue_request_t request;
   char *text;
-  int status, empty;
+  int status, empty, approve = 0;
   if (sl_image_pending(impl))
     return SL_ERROR_NOT_READY;
   empty = sl_prompt_is_empty(impl);
@@ -961,15 +1553,25 @@ int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode) {
         mode == SL_PROMPT_QUEUE_MODE_STEER ? mode : entry->value.mode;
     request.enabled = !empty && mode == SL_PROMPT_QUEUE_MODE_STEER;
     request.edit_token = entry->value.edit_token;
+    approve = request.enabled && entry->value.held;
+    if (approve &&
+        !(impl->backend->callbacks.capabilities & (1UL << SL_QUEUE_APPROVE)))
+      return sl_backend_unsupported(self);
+    if (approve && !edit_continuation_available(impl->backend))
+      return error(self, SL_ERROR_FULL,
+                   "backend edit continuation limit reached");
   }
-  text = sl_prepare_prompt(self, impl->buf);
-  if (!text)
+  /* A withdrawal has no replacement draft to recover on rejection. */
+  text = empty ? NULL : sl_prepare_prompt(self, impl->buf);
+  if (!empty && !text)
     return SL_ERROR_NOMEM;
   request.text = text;
   status = sl_queue_backend_request_impl(self, &request, NULL);
   sl_free_string(self, text);
   if (status != SL_OK)
     return status;
+  if (approve)
+    impl->backend->pending[impl->backend->pending_count - 1].want_approve = 1;
   if (impl->prompt_queue.editing.info.id)
     sl_queue_cached_edit_restore(self);
   else {
@@ -1006,116 +1608,297 @@ int sl_backend_cancel_edit(sl_t *self) {
   return status;
 }
 
+/* A modal opener owns everything after it. Inline focus leaves ordinary
+ * typing with chat, so remove only the focus shortcuts in that case. */
+int sl_backend_dismiss_review(sl_impl_t *impl) {
+  sl_backend_t *b = impl->backend;
+  size_t i, kept = 0;
+  if (!sl_backend_review_pending(impl) || b->reading_paste)
+    return 0;
+  for (i = 0; i < b->key_count; ++i) {
+    const backend_key_t *queued = &b->keys[(b->key_head + i) % b->key_capacity];
+    if (review_opener(queued->key, &queued->review)) {
+      if (queued->review.id)
+        break;
+      continue;
+    }
+    if (kept != i)
+      b->keys[(b->key_head + kept) % b->key_capacity] = *queued;
+    ++kept;
+  }
+  b->key_count = kept;
+  b->review_openers = 0;
+  return 1;
+}
+
+void sl_backend_discard_keys(sl_impl_t *impl) {
+  impl->backend->key_count = 0;
+  impl->backend->review_openers = 0;
+  impl->backend->key_head = 0;
+  impl->backend->reading_paste = 0;
+}
+
 void sl_backend_cancel_waiting(sl_impl_t *impl) {
   sl_backend_t *backend = impl->backend;
   size_t i;
   if (!backend)
     return;
-  backend->key_count = 0;
-  backend->key_head = 0;
-  backend->reading_paste = 0;
+  sl_backend_discard_keys(impl);
   for (i = 0; i < backend->pending_count; ++i) {
     backend_pending_t *p = backend->pending + i;
-    if (p->value.operation == SL_QUEUE_BEGIN_EDIT && p->want_edit)
+    if (p->value.operation == SL_QUEUE_BEGIN_EDIT && p->edit_intent)
       p->abandoned = 1;
-    p->want_edit = p->want_steer = 0;
+    p->edit_intent = BACKEND_EDIT_NONE;
+    p->want_steer = p->want_approve = 0;
     if (!p->abandoned && !p->pending && p->status == SL_QUEUE_ACCEPTED)
       request_remove(backend, i--);
   }
+}
+
+static void request_synchronization(sl_t *self) {
+  sl_backend_t *backend = editor(self)->backend;
+  sl_queue_request_t request = {0};
+  size_t index;
+  if (!backend->needs_sync || backend->snapshot_request)
+    return;
+  /* The previous snapshot can arrive before its acknowledgement. Wait for
+   * that reserved request slot to become available. */
+  for (index = 0; index < backend->pending_count; ++index)
+    if (backend->pending[index].value.operation == SL_QUEUE_SYNCHRONIZE)
+      return;
+  request.operation = SL_QUEUE_SYNCHRONIZE;
+  if (sl_queue_backend_request_impl(self, &request, NULL) != SL_OK)
+    fail_snapshot(self, 1);
 }
 
 /* Results can precede ordered state. Query once after acceptance rather than
  * trusting a pre-acceptance reconnect snapshot or waiting for a lost delta. */
 static int wait_for_snapshot(sl_t *self, backend_pending_t *pending) {
   sl_backend_t *backend = editor(self)->backend;
-  if (pending->sync_requested && !backend->sync_pending &&
+  if (!backend->snapshot_request && !pending->sync_requested) {
+    pending->sync_requested = 1;
+    backend->needs_sync = 1;
+    request_synchronization(self);
+  }
+  if (pending->sync_requested && !backend->snapshot_request &&
       !backend->needs_sync) {
     (void)error(self, SL_ERROR_NOT_READY,
                 "accepted item is unavailable; queue synchronization failed");
     return 0;
   }
-  if (!backend->sync_pending && !pending->sync_requested) {
-    pending->sync_requested = 1;
-    backend->needs_sync = 1;
-  }
   return 1;
 }
 
-void sl_backend_pump(sl_t *self) {
+static size_t defer_approval(sl_backend_t *backend, size_t index) {
+  backend_pending_t *pending = backend->pending + index;
+  size_t other;
+  pending->deferred_approval = 1;
+  for (other = 0; other < backend->pending_count; ++other) {
+    const backend_pending_t *other_save = backend->pending + other;
+    if (other != index && other_save->deferred_approval &&
+        !strcmp(other_save->result_id, pending->result_id)) {
+      /* Only the newest accepted save for the item can still need approval. */
+      request_remove(backend, other < index ? other : index);
+      return index - 1;
+    }
+  }
+  return index;
+}
+
+int sl_backend_pump(sl_t *self) {
   sl_impl_t *impl = editor(self);
   sl_backend_t *backend = impl ? impl->backend : NULL;
   sl_queue_request_t request;
   size_t index;
+  int redraw = 0, capacity_wait = 0, deferred_only = 0;
   if (!backend || backend->callback_active)
-    return;
-  if (backend->needs_sync && !backend->sync_pending) {
-    int outstanding = 0;
-    for (index = 0; index < backend->pending_count; ++index)
-      if (backend->pending[index].value.operation == SL_QUEUE_SYNCHRONIZE)
-        outstanding = 1;
-    /* The previous snapshot can arrive before its request's acknowledgement.
-     * Wait for that reserved control slot rather than treating it as failure.
-     */
-    if (!outstanding) {
-      memset(&request, 0, sizeof(request));
-      request.operation = SL_QUEUE_SYNCHRONIZE;
-      if (sl_queue_backend_request_impl(self, &request, NULL) != SL_OK)
-        backend->needs_sync = 0;
-    }
-  }
+    return 0;
+  request_synchronization(self);
   if (!backend->synchronized)
-    return;
+    return 0;
+pump:
   for (index = 0; index < backend->pending_count; ++index) {
     backend_pending_t *pending = backend->pending + index;
     backend_entry_t *entry;
     int queue_index;
-    if (!pending->pending && pending->status == SL_QUEUE_ACCEPTED &&
-        (pending->value.operation == SL_QUEUE_OFFER ||
-         pending->value.operation == SL_QUEUE_SET_INTENT) &&
-        (pending->want_edit || pending->want_steer)) {
-      sl_prompt_id_t local_id;
-      int edit = pending->want_edit, steer;
+    int retry = rejected_release(pending);
+    if (deferred_only && !pending->deferred_approval && !retry)
+      continue;
+    if (awaiting_approval(pending)) {
+      sl_prompt_id_t approve = 0;
       entry = find(backend, pending->result_id);
-      if (!entry && !pending->seen) {
-        if (!wait_for_snapshot(self, pending))
-          request_remove(backend, index--);
+      if (!entry || strcmp(entry->value.revision, pending->result_revision) ||
+          entry->value.edit_held ||
+          strcmp(entry->value.text, pending->value.text)) {
+        if (!pending->seen) {
+          /* A failed snapshot leaves the live subscription able to deliver
+           * the saved revision. Waiting for it does not reserve a mutation. */
+          if (!pending->deferred_approval &&
+              !wait_for_snapshot(self, pending)) {
+            if (entry && entry->value.held)
+              index = defer_approval(backend, index);
+            else {
+              request_remove(backend, index--);
+              redraw = 1;
+            }
+          }
+          continue;
+        }
+        (void)error(self, SL_ERROR_CONFLICT,
+                    "saved draft changed before it could be approved");
+      } else if (entry->value.held && !entry->withdrawn) {
+        /* An operation on the previous revision only delays Alt-Enter
+         * until we can recheck the saved revision. */
+        if (item_busy(backend, entry->value.id))
+          continue;
+        if (pending->deferred_approval &&
+            !ordinary_slot_available(backend, 1)) {
+          pending->seen = 1;
+          capacity_wait = 1;
+          continue;
+        }
+        approve = entry->local_id;
+      }
+      request_remove(backend, index--);
+      if (approve &&
+          sl_backend_action(self, approve, SL_QUEUE_APPROVE) == SL_OK) {
+        track_approval(
+            entry,
+            backend->pending[backend->pending_count - 1].value.request_id,
+            NULL);
         continue;
       }
-      local_id = entry ? entry->local_id : 0;
-      steer = pending->want_steer && entry &&
+      if (approve)
+        track_approval(entry, 0, NULL);
+      redraw = 1;
+      continue;
+    }
+    if (accepted_offer_action(pending)) {
+      sl_prompt_id_t local_id;
+      backend_edit_intent_t edit;
+      int steer;
+      if (!pending->edit_intent && !pending->want_steer) {
+        request_remove(backend, index--);
+        redraw = 1;
+        continue;
+      }
+      entry = find(backend, pending->result_id);
+      if (!entry && !pending->seen && wait_for_snapshot(self, pending))
+        continue;
+      edit = pending->edit_intent;
+      /* An offer may be visible and then withdrawn before its result.
+       * Retire the action with its target, never redirect it to another row. */
+      if (!entry || entry->withdrawn) {
+        discard_edit_input(self, edit);
+        request_remove(backend, index--);
+        redraw = 1;
+        continue;
+      }
+      local_id = entry->local_id;
+      steer = pending->want_steer &&
               entry->value.mode != SL_PROMPT_QUEUE_MODE_STEER;
       request_remove(backend, index--);
-      if (local_id && (steer || edit) &&
-          sl_backend_action(self, local_id,
-                            steer ? SL_QUEUE_SET_INTENT
-                                  : SL_QUEUE_BEGIN_EDIT) == SL_OK &&
-          steer)
-        backend->pending[backend->pending_count - 1].want_edit = edit;
+      if (steer || edit) {
+        if (sl_backend_action(self, local_id,
+                              steer ? SL_QUEUE_SET_INTENT
+                                    : SL_QUEUE_BEGIN_EDIT) == SL_OK)
+          backend->pending[backend->pending_count - 1].edit_intent = edit;
+        else {
+          discard_edit_input(self, edit);
+          redraw = 1;
+        }
+      }
       continue;
     }
-    if (pending->pending || pending->status != SL_QUEUE_ACCEPTED ||
-        pending->value.operation != SL_QUEUE_BEGIN_EDIT)
+    if (!retry && !awaiting_acquisition(pending))
       continue;
-    entry = find(backend, pending->result_id);
-    if (!entry || strcmp(entry->value.revision, pending->result_revision) ||
-        !entry->value.edit_token ||
-        strcmp(entry->value.edit_token, pending->result_token)) {
+    entry = find(backend, pending->value.item_id);
+    /* A withdrawal can arrive between acquisition and editor entry. Wait
+     * for the outcome before opening or releasing the hold. */
+    if (item_busy(backend, pending->value.item_id))
+      continue;
+    if (entry && entry->withdrawn) {
+      discard_edit_input(self, pending->edit_intent);
+      request_remove(backend, index--);
+      redraw = 1;
+      continue;
+    }
+    if (!matches_hold_token(pending, entry)) {
       if (pending->seen) {
-        (void)error(self, SL_ERROR_CONFLICT,
-                    "backend item changed before editing could open");
+        if (!pending->abandoned)
+          (void)error(self, SL_ERROR_CONFLICT,
+                      "backend item changed before editing could open");
+        discard_edit_input(self, pending->edit_intent);
         request_remove(backend, index--);
-      } else if (!wait_for_snapshot(self, pending))
-        request_remove(backend, index--);
+        redraw = 1;
+      } else if (pending->abandoned) {
+        /* Cancellation owes the owner an ABORT_EDIT. A failed query
+         * cannot disprove a hold still in flight on the subscription. */
+        if (!pending->sync_requested)
+          (void)wait_for_snapshot(self, pending);
+      } else if (!wait_for_snapshot(self, pending)) {
+        /* Stop waiting for the editor, but retain the acknowledged hold
+         * until the subscription proves removal or lets us release it. */
+        abandon_edit(self, pending);
+        redraw = 1;
+      }
       continue;
     }
-    if (pending->abandoned) {
+    if (retry) {
+      /* Rejection can precede the ordered update. Query once, then only
+       * retry a different revision of the same owned hold. */
+      if (!strcmp(entry->value.revision, pending->value.item_revision)) {
+        if (!pending->sync_requested)
+          (void)wait_for_snapshot(self, pending);
+        continue;
+      }
+      if (!ordinary_slot_available(backend, 1)) {
+        capacity_wait = 1;
+        continue;
+      }
+    }
+    /* A metadata update can supersede the acquired revision without
+     * releasing our hold. Confirm an unseen acquisition first, then use
+     * the current revision for cleanup, never for opening the editor. */
+    if (!pending->abandoned &&
+        strcmp(entry->value.revision, pending->result_revision)) {
+      if (!pending->seen && wait_for_snapshot(self, pending))
+        continue;
+      (void)error(self, SL_ERROR_CONFLICT,
+                  "backend item changed before editing could open");
+      abandon_edit(self, pending);
+      redraw = 1;
+    }
+    if (!pending->abandoned) {
+      /* Queue shortcuts must run before a recovered hold can open. They
+       * may start a new acquisition that owns the following input. */
+      if (!edit_input_available(impl) || impl->paste_begin_prefix ||
+          (pending->edit_intent == BACKEND_EDIT_RECOVER &&
+           (sl_backend_has_keys(impl) || sl_backend_wait_edit(impl))))
+        continue;
+      for (queue_index = 0; queue_index < impl->prompt_queue.len; ++queue_index)
+        if (impl->prompt_queue.items[queue_index].info.id == entry->local_id)
+          break;
+      if (queue_index < impl->prompt_queue.len &&
+          sl_queue_cached_edit_begin(self, queue_index) == SL_OK &&
+          impl->prompt_queue.editing.info.id == entry->local_id) {
+        request_remove(backend, index--);
+        /* A deferred edit key will paint its own result on this iteration. */
+        if (!sl_backend_has_keys(impl) || sl_backend_wait_keys(impl))
+          redraw = 1;
+        continue;
+      }
+      /* FIFO may have changed after the owner granted the hold. Release
+       * it if the editor cannot take it. */
+      abandon_edit(self, pending);
+      redraw = 1;
+    }
+    {
       backend_pending_t completed = *pending;
       int status;
       memset(&request, 0, sizeof(request));
       request.operation = SL_QUEUE_ABORT_EDIT;
       request.item_id = entry->value.id;
-      /* Retain the acknowledged hold until the bridge accepts its release.
-       * No editor draft may open after cancellation, even for a late ACK. */
       /* Reuse this completed request's retention slot, including when the
        * configured ordinary budget is one. Restore it if handoff fails. */
       --backend->pending_count;
@@ -1123,6 +1906,8 @@ void sl_backend_pump(sl_t *self) {
               (backend->pending_count - index) * sizeof(*pending));
       status = sl_queue_backend_request_impl(self, &request, NULL);
       if (status == SL_OK) {
+        /* The abort now owns cleanup until the backend acknowledges it. */
+        backend->pending[backend->pending_count - 1].abandoned = 1;
         request_free(&completed);
         --index;
       } else {
@@ -1131,18 +1916,27 @@ void sl_backend_pump(sl_t *self) {
         *pending = completed;
         ++backend->pending_count;
       }
-      continue;
     }
-    if (impl->len || impl->prompt_queue.editing.info.id ||
-        impl->history_search_active)
-      continue;
-    for (queue_index = 0; queue_index < impl->prompt_queue.len; ++queue_index)
-      if (impl->prompt_queue.items[queue_index].info.id == entry->local_id)
-        break;
-    if (queue_index < impl->prompt_queue.len &&
-        sl_queue_cached_edit_begin(self, queue_index) == SL_OK)
-      request_remove(backend, index--);
   }
+  /* Later entries can release the last ordinary slot. Revisit waiting
+   * approvals and releases once before blocking for input. */
+  if (!deferred_only && capacity_wait && ordinary_slot_available(backend, 1)) {
+    deferred_only = 1;
+    goto pump;
+  }
+  return redraw;
+}
+
+const char *sl_backend_approval_notice(const sl_impl_t *impl) {
+  const sl_backend_t *backend = impl->backend;
+  size_t index;
+  if (backend)
+    for (index = 0; index < backend->count; ++index)
+      if (backend->entries[index].approval.failed &&
+          !*backend->entries[index].approval.waiting_revision &&
+          !backend->entries[index].withdrawn)
+        return "Edit saved. Approval failed. Alt+A to review.";
+  return NULL;
 }
 
 int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,
@@ -1153,6 +1947,7 @@ int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,
     return 0;
   for (index = 0; index < backend->pending_count; ++index) {
     if (backend->pending[index].pending ||
+        rejected_release(backend->pending + index) ||
         backend->pending[index].status == SL_QUEUE_ACCEPTED) {
       if (sl_queue_display_ready(impl, backend->pending[index].display_started,
                                  now, deadline))
@@ -1165,11 +1960,15 @@ int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,
   *visible = pending != 0;
   if (!backend->synchronized || pending || rejected || unknown ||
       backend->total > backend->count) {
-    (void)snprintf(
-        text, size,
-        "P %lu pending / %lu rejected (Alt-E recover) / %lu unknown%s",
-        (unsigned long)pending, (unsigned long)rejected, (unsigned long)unknown,
-        backend->synchronized ? "" : " / disconnected or synchronizing");
+    (void)snprintf(text, size, "P %lu pending / %lu rejected%s / %lu unknown%s",
+                   (unsigned long)pending, (unsigned long)rejected,
+                   rejected && (!impl->prompt_queue.approval_id ||
+                                sl_backend_required_recovery(impl))
+                       ? " (Alt-E recover)"
+                       : "",
+                   (unsigned long)unknown,
+                   backend->synchronized ? ""
+                                         : " / disconnected or synchronizing");
     if (backend->total > backend->count) {
       size_t used = strlen(text);
       (void)snprintf(text + used, size > used ? size - used : 0,

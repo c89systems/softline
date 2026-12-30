@@ -94,6 +94,16 @@ static int bind_symbol(void *library, const char *name, void *slot,
     if (bind_symbol(l, n, &v.f, sizeof(v.f)))                                  \
       return 1;                                                                \
   } while (0)
+/* Snapshots borrow their destination until the next capture into that
+ * buffer. Keep reference frames independent of polling and diagnostics. */
+enum { SNAPSHOT_CAP = 32768 };
+typedef char snapshot_text[SNAPSHOT_CAP];
+static struct snapshot_storage {
+  snapshot_text reference[3], observed[2], probe, diagnostic;
+  snapshot_text baseline, normalized;
+} *frames;
+static void free_frames(void) { free(frames); }
+
 static int load(void) {
   void *gtk = dlopen("libgtk-3.so.0", RTLD_NOW | RTLD_GLOBAL);
   void *glib = dlopen("libglib-2.0.so.0", RTLD_NOW | RTLD_GLOBAL);
@@ -130,6 +140,12 @@ static int load(void) {
   BIND(glib, free, "g_free");
   BIND(glib, iterate, "g_main_context_iteration");
   BIND(gobject, unref, "g_object_unref");
+  frames = calloc(1, sizeof(*frames));
+  if (!frames || atexit(free_frames)) {
+    free(frames);
+    fprintf(stderr, "Cannot prepare VTE snapshot storage\n");
+    return 1;
+  }
   v.init(NULL, NULL);
   return 0;
 }
@@ -138,7 +154,7 @@ struct screen {
   void *terminal, *window;
 };
 struct snapshot {
-  char text[32768];
+  char *text;
   long row, column;
 };
 static struct screen create(void) {
@@ -175,18 +191,19 @@ static void resize(struct screen *s, int columns, int rows) {
     ++errors;
   }
 }
-static struct snapshot snapshot(struct screen *s, int handoff) {
+static struct snapshot snapshot(struct screen *s, int handoff, char *buffer) {
   struct snapshot result;
   long row;
   size_t used = 0;
-  memset(&result, 0, sizeof(result));
+  result.text = buffer;
+  memset(buffer, 0, SNAPSHOT_CAP);
   v.cursor(s->terminal, &result.column, &result.row);
   for (row = 0; row <= result.row; ++row) {
     char *text = v.text(s->terminal, row, 0, row, v.columns(s->terminal), NULL,
                         NULL, NULL);
     if (text) {
       size_t count = strlen(text);
-      if ((!handoff || count > 0) && used + count + 2 < sizeof(result.text)) {
+      if ((!handoff || count > 0) && used + count + 2 < SNAPSHOT_CAP) {
         memcpy(result.text + used, text, count);
         used += count;
         result.text[used++] = '\n';
@@ -200,12 +217,13 @@ static struct snapshot snapshot(struct screen *s, int handoff) {
   }
   return result;
 }
-static struct snapshot transcript(struct screen *s) {
+static struct snapshot transcript(struct screen *s, char *buffer) {
   struct snapshot result;
   long row, last = (long)v.adjustment_value(v.adjustment(s->terminal)) +
                    v.rows(s->terminal);
   size_t used = 0, end = 0;
-  memset(&result, 0, sizeof(result));
+  result.text = buffer;
+  memset(buffer, 0, SNAPSHOT_CAP);
   v.cursor(s->terminal, &result.column, &result.row);
   for (row = 0; row < last; ++row) {
     char *text = v.text(s->terminal, row, 0, row, v.columns(s->terminal), NULL,
@@ -216,7 +234,7 @@ static struct snapshot transcript(struct screen *s) {
       continue;
     }
     count = strlen(text);
-    if (used + count + 2 >= sizeof(result.text)) {
+    if (used + count + 2 >= SNAPSHOT_CAP) {
       fprintf(stderr, "Terminal transcript capture exhausted\n");
       ++errors;
       v.free(text);

@@ -15,7 +15,7 @@
   } while (0)
 
 struct fixture {
-  int master, calls, acknowledged, kind, expansions;
+  int master, calls, acknowledged, kind, expansions, idle;
   sl_queue_request_id_t request;
   const char *text, *keys;
 };
@@ -76,6 +76,13 @@ static int suspend_key(sl_t *sl, sl_key_t key, void *context,
   (void)context;
   *action = SL_KEY_ACTION_SUSPEND;
   return SL_OK;
+}
+static void suspend_after_rejection(sl_t *sl, void *context) {
+  struct fixture *f = context;
+  if (f->acknowledged) {
+    f->idle = 1;
+    (void)sl_suspend(sl);
+  }
 }
 static int start(sl_t *sl, const sl_watch_event_t *event, void *context) {
   struct fixture *f = context;
@@ -164,9 +171,21 @@ static int run(int native, int kind) {
   CHECK(sl_bind_key(sl, SL_KEY_CTRL_T, acknowledge, &f) == SL_OK);
   CHECK(sl_bind_key(sl, SL_KEY_ALT_BASE + 's', suspend_key, &f) == SL_OK);
   CHECK(sl_watch_add(sl, wake[0], SL_WATCH_READ, start, &f, &watch) == SL_OK);
+  if (kind == 3)
+    CHECK(sl_set_idle_callback(sl, suspend_after_rejection, &f) == SL_OK);
   CHECK(write(wake[1], "x", 1) == 1);
   CHECK(!(native ? sl_next_prompt(sl, "> ", NULL) : sl_readline(sl, "> ")));
   CHECK(sl_last_readline_status(sl) == SL_READLINE_SUSPENDED && f.acknowledged);
+  if (kind == 3) {
+    /* Rejection discards the edit's buffered Tab and Alt-S. A fresh Tab
+     * belongs to chat and can invoke the host binding again. */
+    CHECK(f.idle && !*sl_buffer(sl) && !f.calls);
+    CHECK(sl_set_idle_callback(sl, NULL, NULL) == SL_OK);
+    f.keys = "\t\033s";
+    CHECK(write(wake[1], "x", 1) == 1);
+    CHECK(!(native ? sl_next_prompt(sl, "> ", NULL) : sl_readline(sl, "> ")));
+    CHECK(sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  }
   CHECK(!strcmp(sl_buffer(sl), expected) &&
         f.calls == (kind == 2 || kind == 3));
   CHECK(f.expansions == (kind == 4));

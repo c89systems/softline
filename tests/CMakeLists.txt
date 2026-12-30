@@ -6,14 +6,17 @@ endforeach()
 find_package(Threads REQUIRED)
 if(UNIX)
   add_executable(test_forms test_forms.c)
-  target_link_libraries(test_forms PRIVATE softline)
+  target_link_libraries(test_forms PRIVATE softline sl_vterm_obj)
+  target_include_directories(test_forms SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/vendor/libvterm/include")
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_forms PRIVATE util)
   endif()
   softline_apply_warnings(test_forms)
+  target_compile_options(test_forms PRIVATE -std=c99 -include "${_sl_vterm_namespace}")
   softline_local_runtime(test_forms)
   add_test(NAME softline_forms COMMAND test_forms)
-  set_tests_properties(softline_forms PROPERTIES LABELS "integration;terminal;web;memcheck" TIMEOUT 10)
+  set_tests_properties(softline_forms PROPERTIES LABELS "integration;terminal;web;memcheck" TIMEOUT 15)
   add_executable(test_transcript test_transcript.c)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET softline_static)
     target_link_libraries(test_transcript PRIVATE softline_static Threads::Threads)
@@ -343,7 +346,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_tests_properties(softline_image_paste_input PROPERTIES LABELS "unit;clipboard;editing;memcheck" TIMEOUT 15)
     set_tests_properties(softline_image_paste_redraw PROPERTIES LABELS "unit;clipboard;editing;memcheck" TIMEOUT 15)
     set_tests_properties(softline_image_paste PROPERTIES LABELS "unit;clipboard;editing;memcheck" TIMEOUT 15)
-    set_property(TEST softline_image_paste APPEND PROPERTY ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+    if(NOT TARGET sl_test_worker_stack AND SL_TARGET_ID MATCHES "-linux-gnu$")
+      set_property(TEST softline_image_paste APPEND PROPERTY ENVIRONMENT
+        "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+    endif()
   endif()
   add_executable(test_osc8 test_osc8.c)
   target_link_libraries(test_osc8 PRIVATE softline util)
@@ -427,14 +433,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   softline_apply_warnings(test_queue_backend)
   softline_local_runtime(test_queue_backend)
   add_test(NAME softline_queue_backend COMMAND test_queue_backend)
+  add_test(NAME softline_queue_backend_review COMMAND test_queue_backend review-revision)
+  # Both aggregate many ordered PTY scenarios with real idle intervals.
+  # Serial Debug runs spend about 14-15 seconds in each even without load.
+  set_tests_properties(softline_queue_backend_review PROPERTIES
+    LABELS "integration;queue;editing;memcheck" TIMEOUT 30)
   add_test(NAME softline_queue_backend_history COMMAND test_queue_backend history)
   set_tests_properties(softline_queue_backend_history PROPERTIES
     LABELS "integration;queue;history;memcheck" TIMEOUT 5)
   set_tests_properties(softline_queue_backend PROPERTIES
-    LABELS "unit;queue;editing;memcheck" TIMEOUT 15)
+    LABELS "unit;queue;editing;memcheck" TIMEOUT 30)
   add_test(NAME softline_queue_backend_large_edit COMMAND test_queue_backend large-edit)
   set_tests_properties(softline_queue_backend_large_edit PROPERTIES
     LABELS "integration;queue;editing;memcheck" TIMEOUT 15)
+  add_test(NAME softline_queue_paste COMMAND test_queue_backend paste)
+  set_tests_properties(softline_queue_paste PROPERTIES
+    LABELS "integration;queue;editing;memcheck" TIMEOUT 20)
   add_test(NAME softline_queue_backend_controls COMMAND test_queue_backend controls)
   set_tests_properties(softline_queue_backend_controls PROPERTIES
     LABELS "unit;queue;editing;memcheck" TIMEOUT 5)
@@ -450,7 +464,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       LABELS "unit;queue;editing;memcheck" TIMEOUT 10)
   endforeach()
   set(edit_cases missing revision ownership sync_refused sync_rejected ack_first
-    clear_draft submit_draft recovered_hold stale_observation repeat_disconnect)
+    clear_draft submit_draft recovered_hold stale_observation repeat_disconnect
+    chat_paste empty_paste)
   set(edit_case 0)
   foreach(edit_name IN LISTS edit_cases)
     add_test(NAME softline_queue_backend_edit_reconnect_${edit_name}
@@ -459,6 +474,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       LABELS "integration;queue;editing;memcheck" TIMEOUT 5)
     math(EXPR edit_case "${edit_case} + 1")
   endforeach()
+  add_test(NAME softline_queue_backend_concurrent_edits COMMAND test_queue_backend concurrent-edits)
+  set_tests_properties(softline_queue_backend_concurrent_edits PROPERTIES
+    LABELS "integration;queue;editing;memcheck" TIMEOUT 12)
   add_executable(test_edit test_edit.c "${PROJECT_SOURCE_DIR}/src/softline_edit.c")
   softline_apply_warnings(test_edit)
   softline_local_runtime(test_edit)
@@ -641,6 +659,11 @@ endif()
 
 add_test(NAME softline_unit COMMAND test_softline)
 set_tests_properties(softline_unit PROPERTIES LABELS "unit" TIMEOUT 30)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME softline_startup_banner COMMAND test_softline startup-banner)
+  set_tests_properties(softline_startup_banner PROPERTIES
+    LABELS "integration;terminal;streaming" TIMEOUT 10)
+endif()
 
 # RLIMIT_AS cannot bound ASan's reserved virtual address space.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
@@ -667,10 +690,19 @@ if(TARGET softline_shared AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(softline_export_reconfigure PROPERTIES
     LABELS "integration;abi" TIMEOUT 90)
 elseif(TARGET softline_shared AND APPLE)
+  set(_sl_darwin_otool "${CMAKE_OTOOL}")
+  if(NOT CMAKE_CROSSCOMPILING AND NOT _sl_darwin_otool)
+    execute_process(COMMAND xcrun --sdk macosx --find otool
+      OUTPUT_VARIABLE _sl_darwin_otool OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+  endif()
+  if(NOT _sl_darwin_otool)
+    message(FATAL_ERROR "The Darwin ABI upgrade test requires the target otool")
+  endif()
   add_test(NAME softline_darwin_abi_upgrade COMMAND bash
     "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle/darwin-abi-upgrade.sh"
     "${PROJECT_SOURCE_DIR}" "${CMAKE_COMMAND}" "${CMAKE_C_COMPILER}"
-    "${CMAKE_OTOOL}" "${SOFTLINE_ABI_VERSION}" "${CMAKE_TOOLCHAIN_FILE}")
+    "${_sl_darwin_otool}" "${SOFTLINE_ABI_VERSION}" "${CMAKE_TOOLCHAIN_FILE}")
   set_tests_properties(softline_darwin_abi_upgrade PROPERTIES
     LABELS "integration;abi" TIMEOUT 90)
 endif()
@@ -1170,6 +1202,15 @@ endif()
 # These C executable cases own native Memcheck coverage. Terminal engine
 # adapters keep their ordinary scope rather than instrumenting host tools.
 # The RLIMIT_AS budget check measures native memory use, without analysis overhead.
+function(softline_set_worker_stack_test_environment)
+  if(TARGET sl_test_worker_stack)
+    get_property(tests DIRECTORY PROPERTY TESTS)
+    set_property(TEST ${tests} APPEND PROPERTY ENVIRONMENT "SOFTLINE_TEST_WORKER_STACK=1")
+    set_property(TEST ${tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+      "GLIBC_TUNABLES=string_append::glibc.pthread.stack_cache_size=0")
+  endif()
+endfunction()
+
 set(_softline_memcheck_tests softline_history softline_unit softline_readline_edit softline_queue_approval softline_approval_ui
   softline_libmdf_stream softline_examples softline_prompt_frames softline_native_resize)
 # Legacy geometry/interaction fixtures explicitly select immediate previews.
@@ -1196,4 +1237,5 @@ foreach(_softline_test IN LISTS _softline_tests)
     "SOFTLINE_HISTORY_DIR=${PROJECT_BINARY_DIR}/test-history/${_softline_test}")
 endforeach()
 
+softline_set_worker_stack_test_environment()
 add_subdirectory(repros)

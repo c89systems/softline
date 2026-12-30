@@ -478,7 +478,7 @@ typedef enum sl_key {
   SL_KEY_BACKTAB = 1027,
   /* Base value for Alt-letter bindings not listed as dedicated constants. */
   SL_KEY_ALT_BASE = 4096,
-  /* Alt-A, focus the oldest pending approval when the draft is empty. */
+  /* Alt-A, cycle forms and queue approvals while preserving the draft. */
   SL_KEY_ALT_A = SL_KEY_ALT_BASE + 'a',
   /* Alt-E, edit the newest queued draft by default. */
   SL_KEY_ALT_E = SL_KEY_ALT_BASE + 'e',
@@ -703,7 +703,9 @@ typedef enum sl_queue_operation {
   SL_QUEUE_ABORT_EDIT = 3,
   /* Release the item's human approval hold. */
   SL_QUEUE_APPROVE = 4,
-  /* Withdraw an unclaimed item. */
+  /* Withdraw an unclaimed item. A duplicate returns SL_ERROR_NOT_READY
+   * while outstanding or suppressed on a visible row. Eviction drops the
+   * row's record. The owner must check item ID and revision on every call. */
   SL_QUEUE_WITHDRAW = 5,
   /* Change Q/S intent, preserving identity and position. */
   SL_QUEUE_SET_INTENT = 6,
@@ -715,7 +717,8 @@ typedef enum sl_queue_operation {
   SL_QUEUE_CLEAR = 9,
   /* Change backend auto-approval policy, including already held items. */
   SL_QUEUE_AUTO_APPROVAL = 10,
-  /* Obtain an ordered bounded snapshot. */
+  /* Obtain an ordered bounded snapshot. Duplicate requests return
+   * SL_ERROR_NOT_READY until the result and snapshot have settled. */
   SL_QUEUE_SYNCHRONIZE = 11,
   /* Resolve an earlier request whose outcome is unknown. */
   SL_QUEUE_RESOLVE = 12
@@ -859,11 +862,18 @@ typedef struct sl_queue_backend {
   int (*request)(void *context, const sl_queue_request_t *request);
   /* Cancel/unsubscribe frontend observations; never clear/stop the backend. */
   void (*detach)(void *context);
-  /* Supported operations: bit (1UL << sl_queue_operation_t). */
+  /* Supported operations: bit (1UL << sl_queue_operation_t). Native edit
+   * acquisition requires BEGIN_EDIT and ABORT_EDIT so Softline can release
+   * a cancelled or superseded hold. Typed requests check each operation. */
   unsigned long capabilities;
   /* Bound on ordinary retained requests; zero selects 16. Three additional
    * slots reserve one SYNCHRONIZE, RESOLVE and STOP each, so ordinary pressure
-   * cannot prevent reconciliation or stopping before an edit is released. */
+   * cannot prevent reconciliation or stopping before an edit is released.
+   * After failed synchronization, saved edits awaiting automatic approval
+   * can wait separately. They share up to prompt_queue_max_entries additional
+   * slots with rejected automatic releases awaiting a new revision.
+   * Native edits and save-and-approve reserve follow-up space before handoff.
+   * If that space is full, they fail with SL_ERROR_FULL. */
   size_t max_pending_requests;
 } sl_queue_backend_t;
 
@@ -879,7 +889,9 @@ typedef struct sl_queue_backend_info {
   size_t visible_count;
   /* Authoritative total accepted pending count. */
   size_t total_count;
-  /* Retained requests, including rejected text and unknown outcomes. */
+  /* Retained requests, including rejected text and unknown outcomes.
+   * Deferred approvals and rejected automatic releases awaiting updated
+   * state count here without using an ordinary mutation slot. */
   size_t pending_count;
 } sl_queue_backend_info_t;
 
@@ -1098,6 +1110,12 @@ typedef struct sl_config {
   sl_osc8_mode_t osc8_mode;
   /* Non-zero preserves leading and trailing whitespace on submission. */
   int disable_prompt_trim;
+  /* Optional NUL-terminated banner for the first live TTY output stream.
+   * NULL or empty disables it. Keep the text alive until a TTY output stream
+   * opens successfully or the editor is destroyed. Multiple lines are
+   * allowed. Use complete live-output bytes as documented by
+   * sl_output_stream_write(). */
+  const char *startup_banner;
 } sl_config_t;
 
 /*
@@ -1180,9 +1198,11 @@ struct sl {
    * boundary. */
   int (*set_cursor)(sl_t *self, size_t cursor);
   /* Submit the active buffer or reverse-search match through queue admission.
-   * Idle/watch submissions have ordinary queued intent. */
+   * Idle/watch submissions have ordinary queued intent. Submitting during
+   * a chat paste discards its suffix even if queueing keeps the editor open. */
   int (*submit)(sl_t *self);
-  /* Cancel the active readline() call from a callback or idle hook. */
+  /* Cancel the active readline() call from a callback or idle hook.
+   * The next read discards any unfinished chat paste through its end. */
   int (*cancel)(sl_t *self);
   /* Suspend the active editor from an owner-thread callback, preserving the
    * draft/undo and returning SL_READLINE_SUSPENDED without stopping backlog. */
@@ -1344,6 +1364,7 @@ struct sl {
   int (*watch_clear)(sl_t *self);
   /*
    * Open one live output session on this editor's owner thread.
+   * The first TTY session emits the configured startup banner.
    * A new native terminal owner starts on a fresh bottom row. An ordinary
    * close and reopen can reuse the tracked append point.
    */
@@ -1452,7 +1473,8 @@ struct sl {
   int (*get_osc8_info)(const sl_t *self, sl_osc8_info_t *info);
   /* Copy and schedule a prompt on an empty TTY draft. Null `options` inserts
    * and submits immediately with queued intent once the editor runs.
-   * An occupied draft or active simulation returns `SL_ERROR_NOT_READY`. */
+   * An occupied draft, focused dialog or active simulation returns
+   * `SL_ERROR_NOT_READY`. */
   int (*simulate_prompt)(sl_t *self, const char *text,
                          const sl_prompt_simulation_options_t *options);
   /* Cancel a pending simulation, preserving the visible draft. */
@@ -1568,8 +1590,9 @@ char *sl_readline(sl_t *self, const char *prompt);
 
 /*
  * Return the next application prompt. Automatic delivery returns queued prompts
- * FIFO without entering the terminal editor and sets *source to
- * SL_PROMPT_SOURCE_QUEUED. Manual delivery always opens the editor while
+ * FIFO and sets *source to SL_PROMPT_SOURCE_QUEUED. It waits for any
+ * unfinished paste, including a partial opening delimiter, before delivery.
+ * Manual delivery always opens the editor while
  * retaining queued entries. Queued-turns cancellation retains drafts and
  * stops automatic release until a direct submit or Alt-Enter promotion. A
  * queued-turns Alt-Enter promotion sets *source to SL_PROMPT_SOURCE_PROMOTED.
@@ -1781,6 +1804,8 @@ int sl_prompt_queue_set_mode(sl_t *self, size_t index,
 int sl_prompt_queue_clear(sl_t *self);
 
 /* Queue the active nonempty draft and clear it atomically while editing.
+ * Success discards the rest of a paste into that draft. Failure leaves
+ * the paste active.
  * An empty queued edit deletes its entry; an ordinary empty draft is invalid.
  */
 int sl_prompt_queue_enqueue_draft(sl_t *self);
@@ -1790,8 +1815,9 @@ int sl_prompt_queue_info(const sl_t *self, size_t index,
                          sl_prompt_queue_entry_info_t *out);
 /* Inspect a queued edit; id is zero for a draft without a queued origin.
  * Alt-E retains identity, mode and hold, reserving its queue position and
- * capacity. Enter or a submit callback requeues nonempty held edits there
- * without delivering them. Empty submission or requeue deletes the edited
+ * capacity. Enter saves a nonempty held edit there for approval. The mapped
+ * steering key (Alt-Enter in queued-turns) saves and approves the edited
+ * entry for steering delivery. Empty submission or requeue deletes the edited
  * entry, including approvals. Alt-N discards the active queued edit without
  * submission; undo recovers only its text as a fresh draft. Cancellation, EOF
  * or read failure restores the
@@ -1988,8 +2014,9 @@ size_t sl_cursor(const sl_t *self);
 int sl_set_cursor(sl_t *self, size_t cursor);
 
 /* Submit the active readline() buffer or reverse-search match from a callback.
- * Applies queue admission; idle/watch submissions have ordinary queued intent.
- */
+ * Queue admission applies. Idle/watch submissions have ordinary queued intent.
+ * Softline discards the rest of a chat paste after successful submission,
+ * including when queue admission keeps the editor open. */
 int sl_submit(sl_t *self);
 
 /* Enable or disable trimming of Unicode White_Space at both ends of a
@@ -2015,7 +2042,8 @@ char *sl_prepare_prompt(const sl_t *self, const char *text);
  * The editor advances it during readline/next_prompt and submits via the
  * normal admission path. Steer requires the editor's steer key to be
  * configured. Real input takes over the draft. Escape cancels and clears
- * the simulated text. Paced input follows normal completion-trigger removal.
+ * the simulated text. Focusing a dialog cancels automation and keeps text
+ * already typed. Paced input follows normal completion-trigger removal.
  *
  * Copies `text` during this call. Null `options` selects all-zero timing
  * and queued intent. Returns `SL_OK` after scheduling, or
@@ -2027,7 +2055,8 @@ int sl_simulate_prompt(sl_t *self, const char *text,
  * for an invalid editor. */
 int sl_cancel_prompt_simulation(sl_t *self);
 
-/* Cancel the active readline() operation from inside a callback. */
+/* Cancel the active readline() operation from inside a callback.
+ * The next read discards any unfinished chat paste through its end. */
 int sl_cancel(sl_t *self);
 
 /* Request the existing terminal-handoff suspension from an owner-thread idle
@@ -2066,6 +2095,10 @@ int sl_print_above(sl_t *self, sl_stream_callback_t callback, void *userdata);
  * scrollback cells and spacing.
  * Rapid tmux resizes can leave its grid ahead of the reported PTY size while
  * output is emitted; exact output during that interval is not guaranteed.
+ * The first TTY stream writes the configured startup banner, adding a line
+ * break if needed. If delivery fails, the call closes the stream and reports
+ * the error. A later open does not repeat a banner that may have been partly
+ * written.
  * Returns SL_ERROR_INVALID if a session is already open.
  * An ordinary close and reopen keep the tracked append point and quote
  * spacing while Softline has exclusive terminal output. Use the handoff close

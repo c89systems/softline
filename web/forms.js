@@ -33,6 +33,17 @@ export class FormPanel {
     document.getElementById('request-back').addEventListener('click', () => this.leave(true));
     this.panel.addEventListener('keydown', event => {
       if (event.isComposing) return;
+      // Match the logical letter. Only use the physical C key to disambiguate
+      // macOS Option+C (ç) from a layout with a separate ç key.
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+          (event.key.toLowerCase() === 'c' || (event.key === 'ç' && event.code === 'KeyC'))) {
+        const cancel = this.active?.actions.find(action => action.kind === 'cancel');
+        if (!cancel || !this.isReady()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) this.choose(cancel);
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -59,9 +70,20 @@ export class FormPanel {
         }
         return;
       }
+      const field = this.active?.fields.values().next().value;
+      if (field?.move && event.target === field.input && !event.altKey && !event.metaKey && !event.shiftKey) {
+        const key = event.ctrlKey ? 'Ctrl+' + event.key.toLowerCase() : event.key;
+        const editing = field.input.tagName === 'TEXTAREA';
+        const prev = ['ArrowUp', 'Ctrl+p'].includes(key) || (!editing && ['ArrowLeft', 'h', 'p'].includes(key));
+        const next = ['ArrowDown', 'Ctrl+n'].includes(key) || (!editing && ['ArrowRight', 'l', 'n'].includes(key));
+        if (prev || next) {
+          event.preventDefault();
+          field.move(prev ? -1 : 1);
+          return;
+        }
+      }
       if (event.key !== 'Enter') return;
       const answer = this.active?.actions.find(action => action.kind === 'answer');
-      const field = this.active?.fields.values().next().value;
       if (answer && !event.shiftKey && event.target === field?.input) {
         event.preventDefault();
         if (!event.repeat) this.choose(answer);
@@ -92,7 +114,7 @@ export class FormPanel {
       for (const form of this.requests.values()) {
         const entries = [...form.fields];
         if (form.pending || (!form.restoredDraft && !entries.some(([, field]) => field.read))) continue;
-        const fields = entries.map(([id, field]) => [id, field.initial, field.selection]);
+        const fields = entries.map(([id, field]) => [id, field.initial, field.selection, field.writeIn]);
         this.drafts.set(form.id, { signature: form.signature, fields });
       }
     }
@@ -105,11 +127,14 @@ export class FormPanel {
     if (this.active) {
       for (const field of this.active.fields.values()) {
         field.initial = field.read();
+        if (field.capture) field.writeIn = field.capture();
         field.errorText = field.error.textContent;
-        if (field.input.tagName === 'TEXTAREA')
-          field.selection = [field.input.selectionStart, field.input.selectionEnd, field.input.selectionDirection];
+        const text = field.textarea;
+        if (text) field.selection = [text.selectionStart, text.selectionEnd, text.selectionDirection];
       }
       this.active.errorText = this.error.textContent;
+      if (this.fields.contains(this.error))
+        this.panel.insertBefore(this.error, this.actions.closest('.request-footer'));
     }
     this.active = null;
     this.panel.inert = true;
@@ -169,8 +194,13 @@ export class FormPanel {
       form.pending = false;
       if (form === this.active) {
         this.wait(false);
-        if (field) this.fieldError(field, event.text || '', this.panel.contains(this.document.activeElement));
-        else this.error.textContent = event.text || '';
+        const focused = this.panel.contains(this.document.activeElement);
+        if (field) this.fieldError(field, event.text || '', focused);
+        else {
+          this.error.textContent = event.text || '';
+          if (focused && form.kind === 'Question') this.focusRequest(form);
+          this.revealRequestError();
+        }
       } else if (field) field.errorText = event.text || '';
       else form.errorText = event.text || '';
       return;
@@ -191,7 +221,7 @@ export class FormPanel {
         break;
       case 'form_option': {
         const field = form.fields.get(event.field);
-        if (!field || !['select', 'multi'].includes(field.kind) ||
+        if (!field || !['text', 'select', 'multi'].includes(field.kind) ||
             !validId(event.option) || field.options.length >= 32 ||
             field.options.some(option => option.id === event.option))
           this.staging = null;
@@ -209,11 +239,13 @@ export class FormPanel {
         if (form.actions.length && !this.requests.has(form.id)) {
           form.kind = form.actions.some(action => action.kind === 'answer')
             ? 'Question' : form.fields.size ? 'Form' : 'Approval';
+          if ([...form.fields.values()].some(field => field.kind === 'text' && field.options.length) &&
+              (form.kind !== 'Question' || form.fields.size !== 1)) return;
           form.signature = formSignature(form);
           const draft = this.drafts.get(form.id);
           if (draft && draft.signature === form.signature) {
-            for (const [id, initial, selection] of draft.fields)
-              Object.assign(form.fields.get(id), { initial, selection });
+            for (const [id, initial, selection, writeIn] of draft.fields)
+              Object.assign(form.fields.get(id), { initial, selection, writeIn });
             form.restoredDraft = true;
           } else this.drafts.delete(form.id);
           this.requests.set(form.id, form);
@@ -229,9 +261,7 @@ export class FormPanel {
     if (this.active !== form) this.leave();
     else {
       if (!this.panel.contains(this.document.activeElement)) {
-        const answer = form.kind === 'Question' && !form.pending
-          ? form.fields.values().next().value?.input : null;
-        (answer || this.message).focus({ preventScroll: true });
+        this.focusRequest(form);
       }
       return;
     }
@@ -253,8 +283,9 @@ export class FormPanel {
       const button = this.document.createElement('button');
       button.type = 'button';
       button.textContent = action.label;
-      button.title = 'Press x when focused';
-      button.setAttribute('aria-keyshortcuts', 'x');
+      const cancel = action.kind === 'cancel';
+      button.title = cancel ? 'Alt+C to cancel or x when focused' : 'Press x when focused';
+      button.setAttribute('aria-keyshortcuts', cancel ? 'x Alt+C' : 'x');
       button.className = action.kind === 'collect' || action.kind === 'answer' ? 'request-primary' : '';
       button.addEventListener('click', () => this.choose(action));
       action.button = button;
@@ -265,17 +296,100 @@ export class FormPanel {
     this.panel.inert = false;
     this.panel.scrollTop = 0;
     this.updateList();
-    const field = form.fields.values().next().value;
-    if (answer && field && !form.pending) {
-      field.input.focus({ preventScroll: true });
-      if (field.selection) field.input.setSelectionRange(...field.selection);
-    } else this.message.focus({ preventScroll: true });
+    this.focusRequest(form);
+    this.revealRequestError();
+  }
+
+  revealRequestError() {
+    if (!this.error.textContent) return;
+    const field = this.active.fields.values().next().value;
+    const row = field?.input.closest('.answer-choice');
+    if (row) row.closest('fieldset').insertBefore(this.error, row);
+    this.reveal(row || this.error, this.error);
+  }
+
+  focusRequest(form) {
+    const field = form.kind === 'Question' && !form.pending ? form.fields.values().next().value : null;
+    if (field) this.focusField(field, { preventScroll: true });
+    else this.message.focus({ preventScroll: true });
+  }
+
+  focusField(field, options) {
+    const row = field.input.closest('.answer-choice');
+    if (!row) {
+      field.input.focus(options);
+      return;
+    }
+    field.input.focus({ preventScroll: true });
+    // Keep a rejection and its answer together. For a taller label reveal
+    // the error and the start of the answer without moving the conversation.
+    this.reveal(row, field.error.textContent ? field.error : row);
+  }
+
+  reveal(last, first = last) {
+    const bounds = first.getBoundingClientRect();
+    const panel = this.panel.getBoundingClientRect();
+    const bottom = first === last ? bounds.bottom : Math.max(bounds.bottom, last.getBoundingClientRect().bottom);
+    if (bounds.top < panel.top || bottom - bounds.top > panel.height)
+      this.panel.scrollTop += bounds.top - panel.top;
+    else if (bottom > panel.bottom)
+      this.panel.scrollTop += bottom - panel.bottom;
+  }
+
+  renderAnswerChoices(field, element, error) {
+    const labels = field.options.map(option => option.label);
+    const other = labels.length;
+    const text = this.document.createElement('textarea');
+    field.textarea = text;
+    text.rows = 2;
+    text.placeholder = 'Other…';
+    text.setAttribute('aria-label', 'Other answer');
+    text.setAttribute('aria-describedby', error.id);
+    const initial = field.initial ? labels.indexOf(field.initial) : 0;
+    let index = field.writeIn?.index ?? (initial < 0 ? other : initial);
+    text.value = field.writeIn?.text ?? (initial < 0 ? field.initial : '');
+    const buttons = [...labels, null].map((label, i) => {
+      const row = this.document.createElement(i === other ? 'div' : 'label');
+      row.className = 'answer-choice';
+      const radio = this.document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'answer-' + field.field;
+      radio.setAttribute('aria-describedby', error.id);
+      radio.addEventListener('click', () => select(i));
+      row.append(radio);
+      if (i === other) {
+        radio.setAttribute('aria-label', 'Other answer');
+        row.append(text);
+      } else row.append(this.document.createTextNode(label));
+      element.append(row);
+      return radio;
+    });
+    const changed = () => {
+      this.error.textContent = '';
+      this.fieldError(field, '');
+    };
+    const select = (i, focus = true) => {
+      if (index !== i) changed();
+      index = i;
+      buttons.forEach((radio, at) => { radio.checked = at === i; });
+      text.tabIndex = i === other ? 0 : -1;
+      buttons[other].tabIndex = i === other ? -1 : 0;
+      field.input = i === other ? text : buttons[i];
+      if (focus) this.focusRequest(this.active);
+    };
+    text.addEventListener('focus', () => { if (index !== other) select(other, false); });
+    text.addEventListener('input', changed);
+    field.move = step => select((index + step + buttons.length) % buttons.length);
+    field.read = () => index === other ? text.value : labels[index];
+    field.capture = () => ({ index, text: text.value });
+    select(index, false);
   }
 
   renderField(field) {
     const multi = field.kind === 'multi', select = field.kind === 'select' || field.kind === 'boolean';
-    const element = this.document.createElement(multi ? 'fieldset' : 'div');
-    const label = this.document.createElement(multi ? 'legend' : 'label');
+    const presets = field.kind === 'text' && field.options.length && this.active.kind === 'Question';
+    const element = this.document.createElement(multi || presets ? 'fieldset' : 'div');
+    const label = this.document.createElement(multi || presets ? 'legend' : 'label');
     const error = this.document.createElement('p');
     const id = `request-field-${field.field}`;
     label.textContent = field.required === '1' ? `${field.label} (required)` : field.label;
@@ -283,7 +397,10 @@ export class FormPanel {
     error.className = 'request-field-error';
     error.setAttribute('role', 'status');
     field.error = error;
-    if (multi) {
+    if (presets) {
+      element.append(label);
+      this.renderAnswerChoices(field, element, error);
+    } else if (multi) {
       const initial = new Set((field.initial || '').split('\n'));
       element.append(label);
       const choices = field.options.map(option => {
@@ -314,22 +431,28 @@ export class FormPanel {
           input.append(entry);
         }
       } else if (field.kind !== 'text') input.inputMode = 'decimal';
-      else input.rows = this.active.kind === 'Question' ? 2 : 3;
+      else {
+        field.textarea = input;
+        input.rows = this.active.kind === 'Question' ? 2 : 3;
+      }
       input.value = field.initial || '';
       input.addEventListener('input', () => this.fieldError(field, ''));
       element.append(label, input);
       field.input = input;
       field.read = () => input.value;
     }
+    if (field.selection && field.textarea) field.textarea.setSelectionRange(...field.selection);
     element.append(error);
     this.fields.append(element);
     if (field.errorText) this.fieldError(field, field.errorText);
   }
 
   fieldError(field, message, focus = false) {
+    const row = message && field.input.closest('.answer-choice');
+    if (row) row.closest('fieldset').insertBefore(field.error, row);
     field.error.textContent = message;
     field.input.setAttribute('aria-invalid', String(!!message));
-    if (focus) field.input.focus();
+    if (focus) this.focusField(field);
   }
 
   wait(pending) {
@@ -359,7 +482,7 @@ export class FormPanel {
         if (error) firstError ||= field;
         if (value) payload[`f_${key}`] = value;
       }
-      if (firstError) { firstError.input.focus(); return; }
+      if (firstError) { this.focusField(firstError); return; }
     }
     if (this.send('form_result', payload)) this.wait(true);
   }

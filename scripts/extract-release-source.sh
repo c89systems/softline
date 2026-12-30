@@ -49,4 +49,5 @@ source="$workspace/softline-$version"
 (cd "$source"; find . -type f | sed 's|^\./||' | sort) > "$workspace/actual-manifest"
 sort "$source/RELEASE_MANIFEST" > "$workspace/expected-manifest"
 cmp "$workspace/actual-manifest" "$workspace/expected-manifest" || { echo 'ERROR: source RELEASE_MANIFEST differs from payload' >&2; exit 1; }
+cmake "-DDOC_ROOT=$source" -P "$ROOT_DIR/cmake/softline_verify_docs.cmake" >&2
 printf '%s\n' "$source"

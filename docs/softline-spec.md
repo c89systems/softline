@@ -52,6 +52,9 @@ The built-in editing keys are:
   submitting or queueing it; a subsequent Enter follows the normal keymap.
   Escape or `Ctrl-G` restores the draft. An explicit Enter binding requesting
   `SL_KEY_ACTION_SUBMIT` can opt into immediate submission during search.
+  Bracketed paste adds printable text to the search query. Pasted controls
+  are ignored. Host-requested form focus waits for the closing delimiter,
+  even across suspension and resume.
 - Ctrl+V acquires PNG or JPEG data on Linux with X11. A custom Ctrl+V
   binding takes precedence. See [clipboard and image handover](image-paste.md).
 - `Alt-B` moves to the current or preceding alphanumeric word's beginning;
@@ -60,10 +63,11 @@ The built-in editing keys are:
 - `Alt-D` kills through the next alphanumeric word's end; `Alt-Backspace`
   kills back to the preceding word's beginning. These word motions may cross
   actual newlines; Ctrl-W retains the line boundary described below.
-- Ctrl+T cycles registered [transcripts](transcripts.md). With no viewers,
-  it transposes adjacent Unicode clusters. At a newline or buffer end it
-  swaps the preceding pair. At buffer start or without a pair it leaves
-  the draft intact.
+- Ctrl+T cycles registered [transcripts](transcripts.md). In chat with no
+  viewers, it transposes adjacent Unicode clusters. At a newline or buffer
+  end it swaps the preceding pair. At buffer start or without a pair it
+  leaves the draft intact. With a focused form or approval and no viewers,
+  an unbound Ctrl+T does nothing.
 - Backspace and Delete operate at the cursor.
 - `Ctrl-K` deletes from the cursor to the next newline or buffer end, preserving
   later lines. At a newline it removes only that newline, joining the lines;
@@ -102,7 +106,24 @@ The built-in editing keys are:
   a new readline resets undo; cancelling reverse search preserves it. The kill
   ring persists across these boundaries. Undo contains draft edits only.
 - Bracketed paste mode is enabled while editing; pasted carriage returns become
-  buffer content instead of submitting the prompt.
+  buffer content instead of submitting the prompt. When readline resumes during
+  a paste, Softline keeps unread bytes even if it must reacquire raw mode.
+  A lone Escape keeps its normal timeout. Once `ESC [` arrives, a possible
+  paste opener survives input timeouts and suspension. A fresh Escape
+  starts a new sequence and Ctrl-C retains its interrupt behavior, even
+  when the read was suspended after the first Escape.
+  An unfinished opener stops prompt simulation and delays automatic queue
+  delivery and host-requested form focus. Idle callbacks continue while
+  Softline waits for the remaining bytes, including after a form closes.
+  Cancelling, submitting or queuing a chat draft discards the rest of a
+  paste into that draft through its closing delimiter. This includes a
+  watch queuing the draft between bytes of the opener. If the sequence
+  resolves to another key such as F9, that key and subsequent input still
+  work normally. If queuing fails, the paste continues in the original draft.
+  A paste into a focused form continues across chat reads, even when the
+  opening delimiter spans reads. Closing the form discards its unfinished paste
+  before another form or chat can receive input. A partial closing
+  delimiter survives suspension and input timeouts.
 - Input is limited by `line_max_len`.
 - The editable input viewport occupies at most half the terminal rows (at least
   one row), independently of the complete draft length. Queue/status rows are
@@ -137,6 +158,14 @@ native output session keeps the prompt at the terminal bottom. The
 [streaming output guide](softline-mdf-stream-design.md) covers producer
 ownership, geometry and resize reconciliation.
 
+While a form or approval dialog is open, Softline waits for 100 ms of stable
+terminal dimensions before rebuilding the dialog for a resize. The interval
+starts when the editor observes the latest width or height change. The terminal
+can rewrap existing text during the drag. Typing and switching dialogs still
+update the screen immediately. Live output continues above the rewrapped
+dialog. If fewer than two output rows remain, Softline redraws the dialog
+immediately to make room for the next write.
+
 The prompt, queue previews, and status lines share a theme. Use
 `sl_set_prompt_theme()`, `sl_set_statusline()` and the `sl_set_status_*`
 methods to configure them. The application supplies status text and busy state.
@@ -163,9 +192,10 @@ the queue and clears the editor; Tab on an ordinary empty editor does nothing.
 Submitting or requeueing an empty queued edit deletes that entry. Alt-E
 removes the most recent queue entry and restores it to the active editor for
 editing. In the queued-turns profile, Enter saves the edit with its existing
-delivery intent and stop state. Alt-Enter saves it as a steer and releases that
-entry's stop. When idle, an eligible entry is delivered immediately. Otherwise
-it waits for execution readiness and any required approval. In the default
+delivery intent, approval hold, and stop state. Alt-Enter saves it as a steer,
+explicitly approves the edited entry if held, and releases its stop. When idle,
+an eligible entry is delivered immediately. Otherwise it waits for execution
+readiness. In the default
 profile, with no queue policy, ordinary Enter submits eligible
 recalled edits directly from `readline()` and manual `next_prompt()`. Automatic
 `next_prompt()` dispatches ordinary edits in queue order and returns eligible
@@ -187,8 +217,9 @@ queue entries must be removable and must reflow with the active editor.
 Application key bindings retain precedence over the Tab and Alt-E defaults.
 
 Queue and pending-send previews use a 500 ms display delay while the queue is
-hidden. New entries appear immediately while the queue is visible. An empty
-rendered queue rearms the delay. Change it with
+hidden. New entries appear immediately while the queue is visible. Pending
+notices for remote edit holds and withdrawals still use the configured delay.
+An empty rendered queue rearms the delay. Change it with
 `sl_config_t.prompt_queue_display_delay_ms` or
 `sl_set_prompt_queue_display_delay()`. Zero displays immediately. Queue
 operations and dispatch are immediate, as are approvals, active edits and
@@ -214,9 +245,9 @@ releases all waiting holds as described below.
 
 Alt-E retains the entry's identity, mode and hold while editing and reserves
 its queue slot. `sl_prompt_queue_draft_info()` / `queue_draft_info()` expose
-that origin. Requeueing or submitting a nonempty held edit retains the same ID, hold and
-arrival position for delivery, including when auto-approval releases waiting holds;
-editing is never implicit approval. Empty submission or requeue deletes the
+that origin. Enter and requeueing retain a nonempty held edit's identity, hold,
+and arrival position. Alt-Enter explicitly approves the replacement in FIFO
+order. Empty submission or requeue deletes the
 edited entry, including approvals, without delivering it. Cancellation, EOF or
 read failure restores the original entry, discarding edits. The host may approve or
 reject an active edit by ID; rejection clears its draft. Clearing the queue preserves an active
@@ -250,15 +281,59 @@ Disabling it does not revoke approvals. `sl_get_auto_approval()` / Lua
 Softline renders and handles inline approval controls. The oldest held entry
 is offered only when the input buffer is empty and pending terminal input has
 been consumed; paste, history search and an active queued edit defer it.
-A nonempty draft defers a new question and shows a passive pending count.
-Once offered, a question stays visible when typing resumes; the input keeps
-its contents, cursor and keyboard focus. Sending or clearing a draft permits
+A nonempty draft defers new inline questions and shows a passive pending count.
+Alt-A can open the oldest held entry in the review dialog while preserving the
+draft and cursor. Both local and remote queues use the approval that was
+first when Softline began reading Alt-A. This also applies when cycling
+from the last form or focusing an inline offer. A form announced during the
+read joins the cycle without intercepting that shortcut. If the approval disappears
+or changes revision during the read or its key binding, Softline discards
+the shortcut and its buffered input. Returning `SL_KEY_ACTION_PASS` after
+replacing the item does not transfer focus to the replacement.
+If no approval was present when the read began,
+a newly arrived one requires a fresh Alt-A, even at an empty prompt.
+Form navigation also targets the specific request that was next when the
+read began. If the host focuses a form while Alt-E waits for a remote
+approval edit, Alt-A wraps from the last form to the first. Queue review
+stays out of the cycle while the edit owns input.
+Suspending between Escape and the following `a` preserves the destination.
+When Alt-A wraps from the last form to the first, appending
+a form during that read keeps the first form as the destination.
+If the host closes the destination, Softline discards Alt-A and its buffered
+input, even if the host reuses the same request ID.
+In the dialog, use h/l or Left/Right to select Approve or
+Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.
+Enter neither answers nor submits the draft. Escape restores the draft.
+Alt-E edits the reviewed item only when chat is empty. With a preserved
+draft, Alt-E leaves the dialog focused and the draft unchanged.
+Focusing a dialog cancels simulated typing and submission, keeping the
+partial draft. A passive request leaves prompt simulation running.
+
+An approval or rejection applies to the displayed revision.
+When an edit changes a held prompt that exceeds the dialog height,
+the next review prints the revised text in scrollback before approval.
+When a focused dialog changes revision, Softline discards the buffered
+dialog input and keeps focus on the revised item for a fresh decision.
+On resume, Softline checks the suspended dialog before repainting.
+Buffered input for a replaced, released or removed approval cannot
+answer the new revision or submit the preserved chat draft.
+For a focused inline approval, Softline ignores buffered Alt-Y and Alt-N
+across the change, even through a Ctrl-L redraw. Ordinary typing still
+goes to chat. If a watch, idle callback or key binding removes
+or releases the reviewed item, Softline discards all available dialog input,
+including the rest of any bracketed paste. Ctrl-C outside a paste still
+reaches the host binding or interrupts the read.
+The next input goes to the restored draft at its preserved cursor.
+An open transcript keeps its keyboard input when a review closes behind it.
+
+An inline question stays visible when typing resumes. The input keeps its
+contents, cursor and keyboard focus. Sending or clearing a draft permits
 a new question at the next empty input boundary. Editing, requeueing, cancellation
 and reopening input cannot move another approval ahead of the first. Submitting
 an empty queued edit deletes that entry and releases the editor for the next
 approval; it never approves or delivers the deleted entry. Later held messages
 remain hidden except in the waiting count until earlier entries are decided or deleted.
-The question shows the message and its queued/steering route:
+The inline question shows the message and its queued/steering route.
 Alt-A explicitly focuses the approval, inverting the foreground/background of
 its compact heading. The terminal cursor stays at the draft's editing position;
 focus changes key routing and heading colours, not cursor placement.
@@ -266,11 +341,19 @@ Alt-Y approves and Alt-N rejects
 (case-insensitive), only while focused. Enter never answers an approval;
 arrow keys retain ordinary editor/history behavior. Escape or Alt-A returns
 focus to the ordinary input without answering. Alt-E edits the full offered
-entry with either focus state,
-even if newer entries exist. Approval headings use `A ` in the two-column
+entry with either focus state, even if newer entries exist. If a watch
+suspends input between Escape and `e`, the shortcut keeps the original
+offer and revision. If the offer changes or the first approval arrives
+during suspension or inside a key binding that returns `SL_KEY_ACTION_PASS`,
+Softline discards the shortcut and its buffered input, including Alt-Enter.
+A fresh Alt-E can edit the new offer. When a rejected
+draft occupies the last backend request slot, the unfocused queue shows the
+held count and Alt-E recovers the draft into an empty editor. The inline
+offer can resume once capacity and an empty editor are available.
+Approval headings use `A ` in the two-column
 gutter; normal text and wrapped continuations start with two spaces.
-Editing/submitting/requeueing retains
-its hold until explicit approval or auto-approval. Ctrl-L preserves approval
+Plain Enter and requeueing retain the hold until explicit approval or
+auto-approval. Ctrl-L preserves approval
 focus while recovering layout. Other editing keys return to normal
 editing; plain Y/N are ordinary text even when focused. Focused Alt-Y/Alt-N,
 focus dismissal and offered-entry Alt-E take precedence over application

@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 include("${CMAKE_CURRENT_LIST_DIR}/softline_workspace.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/toolchains/lifecycle.cmake")
 softline_check_workspace("${root}")
 softline_check_generated_path("${root}" "${BINARY_DIR}")
 
@@ -15,10 +16,10 @@ execute_process(
   OUTPUT_VARIABLE target OUTPUT_STRIP_TRAILING_WHITESPACE
   COMMAND_ERROR_IS_FATAL ANY)
 execute_process(
-  COMMAND "${root}/scripts/cpkt-toolchains.sh" ensure "${target}"
+  COMMAND "${_softline_resolver}" ensure "${target}"
   OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
 
-set(options -DSL_ENABLE_CBOR_TCP=ON)
+set(options -DSL_ENABLE_CBOR_TCP=ON "-DCPKT_LIFECYCLE_SCRIPTS_DIR=${CPKT_LIFECYCLE_SCRIPTS_DIR}")
 if(SL_CBOR_SDK_PREFIXES)
   string(REPLACE ";" "\\;" prefixes "${SL_CBOR_SDK_PREFIXES}")
   list(APPEND options "-DSL_CBOR_SDK_PREFIXES=${prefixes}")

@@ -51,6 +51,40 @@ They stay visible if older entries are consumed. Once an empty queue is drawn,
 the delay applies again. Entries added while the queue is hidden age
 independently; consuming them before their deadline never adds a row. Each entry
 keeps its age across subscription updates with the same identity.
+Pending notices for edit holds and withdrawals use the configured delay
+even when the queue is visible. Alt-E keeps the current row in place until
+the owned hold opens, then draws the edit immediately. Discarding an edit
+hides that revision from the preview while the owner processes the withdrawal.
+Rejection or an unknown outcome restores the preview. Retry a rejection or
+resolve an unknown outcome using its original request ID. Submitting an
+empty edit requests withdrawal without retaining an empty recovery draft.
+
+A duplicate withdrawal returns `SL_ERROR_NOT_READY` without calling the
+bridge while the request is outstanding, even if the row leaves the view
+or the first request fills the last slot. After acceptance, the row itself
+suppresses the withdrawn revision. Eviction drops that local record. If a
+stale revision reappears, the bridge can receive another request with a
+new request ID. The owner must check item ID and revision atomically and
+reject stale requests before applying any effects.
+
+Once the bridge accepts a withdrawal, Softline cancels any pending
+automatic approval for that exact item and revision. If the backend
+rejects the withdrawal, the row returns and approval requires a fresh
+decision. A withdrawal targeting an older revision cannot cancel approval
+of a newer save.
+If the owner withdraws a saved revision before the subscription delivers
+it, suppression starts when that exact revision appears.
+A replacement revision stays visible independently of the old request.
+Alt-E and Alt-Enter skip withdrawn revisions when choosing the newest
+queue entry, even before the subscription delivers REMOVE.
+An insertion tagged with the offer's request ID identifies the pending
+offer by backend item ID. Alt-E and Alt-Enter skip it while it is outside
+the visible window or withdrawn. If it returns before acknowledgement,
+the shortcuts use its current visible revision. A tagged queue-wide state
+update leaves the shortcut waiting for the offer's item. If synchronization
+fails before it appears, Softline retires the shortcut and its deferred edit
+input. Confirmed withdrawal similarly ends shortcuts tied to that revision,
+even if a replacement is visible before the offer's acknowledgement arrives.
 Queue APIs and dispatch are immediate. Approvals, active edits, rejected/unknown
 outcomes and connection notices remain immediate. The editor's input wait wakes
 at the next display deadline; this adds no worker or recurring polling timer.
@@ -74,7 +108,20 @@ the UI reports when total count exceeds the window. No full enumeration occurs
 after ordinary updates. `max_pending_requests` bounds ordinary retained requests
 (default 16). Three additional slots reserve one synchronization, one resolution
 and one STOP request so saturation cannot prevent reconciliation or stopping.
+Deferred approvals and rejected automatic releases share additional storage
+bounded by `prompt_queue_max_entries`. Both count toward `pending_count`.
+Native edit acquisition and save-and-approve reserve space for their follow-up
+before handoff. If that space fills, they report `SL_ERROR_FULL`. An edit that
+is already open can still be saved with Enter. Unrelated requests can use
+the ordinary mutation slots.
 Duplicate outstanding STOP requests are refused without repeating the handoff.
+
+Native Alt-E requires both `BEGIN_EDIT` and `ABORT_EDIT` before it requests
+a hold. This lets Softline release a cancelled or superseded acquisition.
+If the bridge refuses a targeted edit or the backend rejects it, Softline
+discards the input reserved for that edit. If another view has taken focus,
+its live input continues normally.
+Saving a nonempty edit requires `END_EDIT`.
 
 Typed `BEGIN_EDIT` acquisitions retire on acceptance without opening the native
 editor. Headless hosts use the acknowledged hold in the ordered view to send
@@ -88,34 +135,174 @@ its stop atomically with the text replacement. Its approval hold still applies.
 Enter offers Q text. Alt-Enter offers S text or promotes the newest visible
 entry. Configured queue keys retain precedence. After successful handoff the
 draft clears, while a provisional record preserves its text until an outcome.
-During an edit, Enter saves with the existing intent and Alt-Enter saves and
-requests steering delivery.
+During an edit, Enter saves with the existing intent and hold. Alt-Enter saves
+and requests steering delivery. For a held edit, Softline also issues an
+approval after the backend acknowledges the save and the mirror contains
+that same revision and text. A queue-wide state update can arrive before the
+saved item and leaves the approval pending. A snapshot or item update can
+also show the saved revision before the acknowledgement identifies it.
+If the bridge accepts an explicit approval request for that same item and
+saved revision first, its result completes the decision. Softline sends
+no second approval while waiting for the subscription to catch up.
+If that approval is rejected before the saved revision arrives, its notice
+appears when the subscription shows that revision.
+If another update supersedes that revision before dispatch, Softline releases
+the request slot. Superseded and rejected saves both leave approval
+to the operator.
+When a subscription gap triggers recovery after the acknowledgement, that
+snapshot also reconciles the save, even if it skips the saved revision.
+A snapshot requested before the acknowledgement may still show the old edit
+hold, so that snapshot alone cannot establish that the saved revision was superseded.
+If the bridge refuses or the backend rejects the automatic approval, the queue
+panel reports that the edit was saved. Alt+A reviews the oldest held prompt
+while preserving any newer draft and its cursor.
+The notice follows the saved text through metadata updates and clears when
+that text is replaced or the hold is lifted. Withdrawing that revision hides
+the notice along with the row. If withdrawal fails or its outcome becomes
+unknown, the notice returns with the held row.
 Late results never overwrite a newer draft. Rejected text can be recovered into
 an empty editor with Alt-E or `sl_queue_backend_recover()`, without resubmitting.
+If rejected text fills the last mutation slot, the unfocused queue shows
+the approval count and reserves Alt-E for recovery. Recovering the draft
+frees its slot. If an approval has explicit focus, leave it with Escape
+before recovering text.
 If a deferred edit/promotion is accepted but its item has not appeared, native
 dispatch requests one fresh snapshot after acceptance. Absence in that view
 retires the intent and releases deferred input; consumed work is never recreated.
-A refused or rejected synchronization also releases that intent without retrying
-the offer. Ordinary deltas do not cancel an outstanding snapshot request.
+A refused or rejected synchronization releases deferred edit or promotion
+input without retrying the offer. An automatic approval still waits for the
+saved revision on the synchronized subscription. After failed synchronization,
+that wait uses one continuation per visible item, separate from ordinary request
+capacity. The saved edit still contributes to `pending_count`. A late matching
+revision can be approved when a mutation slot is free. If processing another
+result frees that slot, Softline rechecks waiting approvals before it waits
+for more input. If another operation on the same item is still in flight,
+Softline waits for its outcome and rechecks the saved revision, text and
+approval hold before sending `APPROVE`. If an ordered update removes the
+item or lifts its hold, Softline immediately retires the pending
+approval for the acknowledged save, even before it moves to deferred storage.
+This applies when the update omits the save request ID or skips the saved
+revision. A new hold requires a new decision, even within the same watch callback.
 
-Alt-E requests an exact ID/revision hold; only an acknowledged owned hold opens
-the edit. A claim that wins leaves the editor untouched. Nonempty submission
-replaces that identity; empty submission or Alt-N withdraws it. The backend
+Ordinary deltas do not cancel an outstanding snapshot request. A second
+`SYNCHRONIZE` returns `SL_ERROR_NOT_READY` while the first is still awaiting
+its acknowledgement or ordered snapshot.
+If the connection drops after the save is acknowledged and before the approval
+is sent, the reconnect snapshot determines whether to approve. Softline sends
+approval only if the held item still has the acknowledged revision and text.
+Otherwise it releases the pending request slot. The save is never resent.
+
+Alt-E on an offered approval requests a hold on that exact ID and revision,
+even when another offer is pending or rejected. Only an acknowledged owned
+hold opens the edit. A claim that wins leaves the editor untouched.
+Submitting text replaces the same entry. Empty submission or Alt-N
+withdraws it. The backend
 preserves position and approval hold, compares revisions and enforces
 FIFO approval decisions. Results never recreate removed mirror entries.
 An accepted native acquisition whose exact owned hold is missing requests one
-fresh snapshot, including when acceptance follows a reconnect snapshot. A
-missing or changed hold in that fresh view retires the intent without altering
-backend work. If typing during disconnection created a newer draft, it remains
-editable and submittable; the recovered hold opens only once the editor is empty.
+fresh snapshot, including when acceptance follows a reconnect snapshot.
+An earlier synchronization can show the owned hold, but its absence
+cannot disprove an acquisition accepted after synchronization started.
+If synchronization fails, Softline discards the edit input and retains
+the acquisition for release if its hold arrives on the subscription.
+A confirmed missing hold or a different token ends the acquisition.
+If the revision has advanced while the token still belongs to
+this attachment, Softline releases the hold with `ABORT_EDIT` at the current
+revision. It discards input buffered for the edit. This also applies
+when the subscription delivers both revisions before the acknowledgement.
+Disconnection or an unknown edit outcome returns input to chat. A recovered
+hold opens once the editor is empty, the current chat paste has finished
+and deferred shortcuts and newer edits no longer own input.
 
 Immediate Enter → Alt-E and Alt-Enter promotion preserve that intent while
 admission is pending. Input typed while the edit hold is being acquired stays
 in a bounded frontend key queue, including whole UTF-8 characters and bracketed
-paste. Subsequent edit/approval keys wait for the preceding item operation's
-outcome. Producer output continues directly to the terminal. Cancelling clears
+paste. From the approval dialog, Alt-E transfers input to the edit immediately,
+even when another operation delays the edit request and the dialog remains
+on screen. Typing `x` during that wait inserts it into the edit. If there is
+a chat draft, Alt-E leaves review focused.
+Subsequent edit/approval keys wait for the preceding item operation's
+outcome. Alt-E targets the revision shown when the operator pressed the key,
+including an inline offer before Alt-A. If that target changes or a first
+approval arrives mid-shortcut, Softline discards the edit shortcut and
+its buffered input. Decisions also require
+continuous focus. Cycling away and returning requires a new decision even
+if the revision is unchanged.
+In the review dialog, `x` retains the button selected at keypress even if
+the selection moves while the operation finishes.
+Decisions keep their input order when a backend acknowledgement arrives
+during a later keypress. Alt-A over a draft reserves the current approval
+even if earlier queued edits clear the draft before replay. If no approval
+was available, a later arrival cannot take focus even if a queued Ctrl-U
+has since cleared the draft.
+If Alt-A and the decision both wait for replay, choose again once the approval
+has focus. Replayed Enter cannot submit the draft behind the dialog.
+While a modal review is waiting to open, dialog keys also wait, even if the
+host binds them in chat. Ctrl-C, Ctrl-L and a bound Ctrl-T remain available.
+Escape dismisses a pending Alt-A immediately. Over a draft, Softline discards
+the opener and any dialog input queued behind it. At an empty prompt, Escape
+clears both pending and active inline focus and preserves chat typing.
+Alt-Y and Alt-N typed before focus opens are discarded and cannot run a
+chat binding after dismissal. Approving or rejecting the item requires
+fresh focus and a new decision. Other queued keys retain their order.
+If the original item changes revision or loses its place at the head of
+the approval queue while Softline reads or replays Alt-A, Softline discards
+the opener and its buffered input. This applies at an empty prompt too,
+even when the same item returns to the front in the same callback.
+Changes behind it leave the review intact. Fresh typing resumes at the
+draft cursor.
+The same rule applies when another deferred Alt-A cycles away from that
+review. The shortcut keeps its original form destination through replay.
+If the form closed or a new form arrived where there was none, a fresh
+Alt-A is required. Softline discards both deferred keys and bytes already waiting in
+the terminal. An unfinished paste is discarded through its closing delimiter.
+A new keystroke is required to edit the draft or review another item.
+A host focus request waits for deferred input and any unfinished paste, even
+if the backend acknowledges the operation midway through the paste.
+Producer output continues directly to the terminal. Cancelling clears
 the deferred edit intent and releases a hold acknowledged after cancellation;
-it cannot reopen the cancelled editor.
+it cannot reopen the cancelled editor. If synchronization fails before the
+hold arrives, Softline retains the acquisition for cleanup. On the original
+subscription, a removal delta or a complete snapshot can prove the item
+is gone before acknowledgement. Softline then frees the slot on acceptance
+without another snapshot or an abort. A reconnect snapshot can predate
+resolution of an unknown acquisition, so that case still needs a fresh check.
+Before acknowledgement, either a removal delta or a replacement snapshot
+can evict an observed hold from a partial window without releasing it.
+An earlier snapshot that predates the edit request can also hide the hold.
+Softline identifies the evicted hold by its edit token, even if metadata
+changed its revision before cancellation. It still requests one fresh
+snapshot after acknowledgement. If that snapshot shows the owned hold
+and a subsequent eviction hides it before cleanup runs, Softline requests
+a new snapshot for that eviction once the previous request settles. A matching
+subscription update or reconnect snapshot releases the exact owned hold
+with `ABORT_EDIT`. If a metadata change advances the item's revision while
+its edit token stays the same, cancellation uses the current revision.
+Opening the editor requires the acknowledged revision and token, as well as
+FIFO eligibility. If an earlier held item takes precedence, Softline releases
+the acquired hold and discards input reserved for it.
+An in-flight withdrawal delays opening the edit. Acceptance retires the
+acquisition and any deferred edit keys, whether or not the row has already
+left the mirror. An unfinished edit paste is discarded through its closing
+delimiter. Rejection lets the editor recheck the current revision and token.
+A fresh snapshot without the hold ends cleanup. An ordered update that
+makes a partial window complete also proves removal if the item is absent,
+even when only the total count changes and synchronization failed.
+If the subscription shows the owned hold and then replaces it before
+acknowledgement, Softline frees the request slot without releasing the
+replacement hold. Disconnecting invalidates those observations because
+edit ownership is attachment-specific.
+
+Softline tracks an automatic `ABORT_EDIT` through the backend result.
+After a definite rejection, it retries only if the same item still carries
+the owned token at a different revision. If the mirror still shows the
+rejected revision, Softline requests one snapshot and waits for a change
+without occupying a mutation slot. Only a snapshot requested after the
+rejection can settle a missing item in a partial view. An ordered update
+showing the hold was released or replaced ends cleanup once the result is
+known, even if the item leaves the visible window before the editor runs.
+A confirmed withdrawal of the same hold also ends cleanup after eviction.
+An unknown outcome still requires resolution of the original request.
 
 Custom control bindings still run while a hold is pending, so a host can
 suspend or leave the frontend without waiting for an acknowledgement. A
@@ -185,6 +372,13 @@ borrowed context after editor destruction has finished.
 
 ## Two-terminal demo
 
+To run both sides in one terminal, use `make run-chat-remote-demo`. It starts
+the loopback owner in `build/`, waits for the queue and owner WebUI, then
+launches the remote TUI and client WebUI. Leaving the TUI stops the demo.
+Use `QUEUE_PORT`, `QUEUE_WEB_PORT` and `WEB_PORT` to change the ports.
+
+To keep the owner running across client restarts, use separate terminals.
+
 ```sh
 # Terminal one:
 make run-chat-queue-server
@@ -203,7 +397,7 @@ its acknowledged absolute path. Completed images remain in `build/`; set
 See [image handover](image-paste.md#remote-chat-example) for limits and cleanup.
 
 The TCP examples opt in to [c89.systems' libcbor](https://github.com/c89systems/libcbor).
-The TCP run targets and `make build-cbor-debug` resolve the pinned libcbor 0.3.0,
+The TCP run targets and `make build-cbor-debug` resolve the pinned libcbor 0.5.0,
 lonejson 0.52.0 and cpkt 0.8.0 SDKs for supported targets from the verified
 dependency cache.
 Missing archives are downloaded and checked against the pinned SHA-256 digests.
@@ -271,9 +465,8 @@ borrowed strings directly to the native `c89cbor_encoder`. Release the lease
 with `sl_queue_backend_unpin_request(lease)` when the transport finishes or
 discards the write. Release outstanding leases by backend detach.
 
-Both C executables share the current chat frontend, preserving the v0.15.1
-interaction model while adding backend adapters: Softline renders the
-editor, quotes, queue, approvals, reasoning and status rows. Frontend libmdf
+Both C executables share the chat frontend. Softline renders the editor,
+quotes, queue, approvals, reasoning and status rows. Frontend libmdf
 renders response Markdown with the same themes, margins and resize handling.
 The owner emits raw source chunks and lifecycle events; it has no terminal
 renderer or transcript store. `/status`, `/approve [on|off]`, `/steer`, `/resume`,
@@ -322,6 +515,8 @@ The `run-chat-without-delay` variants also work in remote mode: the frontend
 requests zero producer delay when it attaches to the owner.
 
 `softline_queue_backend` tests deferred outcomes and native PTY keys.
+`softline_queue_backend_review` exercises revision changes and dismissal
+during terminal input.
 `softline_queue_tcp` starts the actual owner and fd adapter, proving admission
 deduplication, hold handoff, approval FIFO and frontend teardown/reconstruction.
 The released chat policy, shell and approval interactions also run against the

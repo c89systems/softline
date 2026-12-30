@@ -66,9 +66,12 @@ typedef struct sl_prompt_queue {
   int auto_approval;
   sl_prompt_id_t approval_id;
   sl_prompt_id_t approval_preview_id;
+  unsigned long approval_epoch, approval_rendered_epoch;
+  unsigned int focus_epoch, rendered_focus_epoch;
   int approval_overflow;
   int approval_focused;
   int approval_review;
+  int draining_inline;
   int approval_reject;
   /* Own the original while its text is edited; its queue slot stays reserved.
    */
@@ -86,6 +89,9 @@ typedef struct sl_prompt_queue {
   sl_prompt_queue_policy_callback_t policy_callback;
   void *policy_userdata;
 } sl_prompt_queue_t;
+
+sl_prompt_id_t sl_prompt_queue_approval_head(const sl_prompt_queue_t *queue);
+void sl_prompt_queue_approval_changed(sl_prompt_queue_t *queue);
 
 typedef struct sl_backend sl_backend_t;
 typedef struct sl_image sl_image_t;
@@ -134,11 +140,32 @@ typedef struct sl_history_search {
   char *prompt;
 } sl_history_search_t;
 
+typedef struct {
+  sl_prompt_id_t id;
+  sl_queue_request_id_t recovery;
+  unsigned long epoch;
+  unsigned int focus_epoch;
+  sl_prompt_id_t inline_id;
+  unsigned long next_form;
+} sl_review_target_t;
+
+/* The first byte fixes the available targets. The completed shortcut
+ * selects one of them before any deferred key is queued. */
+typedef struct {
+  sl_review_target_t target;
+  sl_prompt_id_t offered, modal;
+  unsigned long cycle_epoch;
+} sl_review_input_t;
+
 typedef struct sl_impl {
-  sl_form_live_t *forms, *form;
-  unsigned long form_epoch;
+  sl_form_live_t *forms, *form, *form_focus_pending;
+  unsigned long form_serial;
   int64_t form_preview_deadline;
-  int form_paste;
+  enum {
+    SL_FORM_PASTE_NONE,
+    SL_FORM_PASTE_EDIT,
+    SL_FORM_PASTE_DISCARD
+  } form_paste;
   sl_image_t *image;
   sl_image_paste_callback_t image_callback;
   void *image_context;
@@ -173,6 +200,7 @@ typedef struct sl_impl {
   int output_write_active;
   int output_trailing_newlines;
   int output_ansi_state;
+  const char *startup_banner;
   sl_osc8_info_t osc8;
   /* One bounded incomplete control/UTF-8 unit; never producer text. */
   char output_pending[SL_OSC8_MAX_BYTES];
@@ -222,8 +250,14 @@ typedef struct sl_impl {
   int history_index;
   char *history_edit;
   int bracketed_paste;
+  size_t paste_begin_prefix, paste_end_prefix;
+  sl_review_input_t review_input;
   int cursor_hidden;
   int rendered_rows;
+  int rendered_dialog;
+  unsigned long rendered_form_serial;
+  int resize_width, resize_height;
+  int64_t resize_deadline;
   int rendered_editor_first;
   int rendered_top_row;
   int rendered_cursor_row;
@@ -231,8 +265,6 @@ typedef struct sl_impl {
   /* Logical cursor is part of the prompt frame; this tracks whether the
    * terminal cursor currently matches it. Output may invalidate only this. */
   int rendered_cursor_valid;
-  /* Owner-requested repaint; cached geometry remains available for reflow. */
-  int render_reset;
   int rendered_width;
   int rendered_height;
   int native_prompt_rows;
@@ -250,6 +282,15 @@ typedef struct sl_impl {
   int output_reconcile_active;
   int active_readline;
   int readline_suspended;
+  /* Input ownership survives a suspended read, including a partial paste. */
+  int draining_dialog;
+  enum {
+    SL_APPROVAL_EDIT_NONE,
+    SL_APPROVAL_EDIT_QUEUED,
+    SL_APPROVAL_EDIT_ACQUIRING
+  } approval_edit;
+  sl_prompt_id_t suspended_review_id;
+  unsigned long suspended_review_epoch;
   sl_history_search_t suspended_search;
   int request_submit;
   unsigned long draft_revision;
@@ -312,25 +353,31 @@ void sl_history_nav_reset(sl_impl_t *impl);
 int sl_backend_create(sl_t *self, const sl_config_t *config);
 void sl_backend_destroy(sl_t *self);
 int sl_backend_callback_active(const sl_impl_t *impl);
-void sl_backend_pump(sl_t *self);
+int sl_backend_pump(sl_t *self);
 int sl_backend_submit(sl_t *self, sl_prompt_queue_mode_t mode);
-int sl_backend_edit(sl_t *self, int index);
+int sl_backend_edit_newest(sl_t *self);
 int sl_backend_promote_newest(sl_t *self);
 int sl_prompt_is_empty(const sl_impl_t *impl);
+int sl_backend_withdrawing(const sl_impl_t *impl, int index);
 int sl_backend_wait_edit(const sl_impl_t *impl);
 int sl_backend_wait_keys(const sl_impl_t *impl);
-int sl_backend_wait_key(const sl_impl_t *impl, int key);
+int sl_backend_item_pending(const sl_impl_t *impl);
 int sl_backend_reading_paste(const sl_impl_t *impl);
+int sl_backend_has_keys(const sl_impl_t *impl);
+int sl_backend_review_pending(const sl_impl_t *impl);
 int sl_backend_push_key(sl_t *self, int key, const char *bytes, size_t len,
-                        int binding_done);
+                        int binding_done, sl_review_target_t review);
 int sl_backend_pop_key(sl_impl_t *impl, int *key, char *bytes, size_t *len,
-                       int *binding_done);
+                       int *binding_done, sl_review_target_t *review);
 int sl_backend_action(sl_t *self, sl_prompt_id_t id,
                       sl_queue_operation_t operation);
 int sl_backend_cancel_edit(sl_t *self);
+int sl_backend_dismiss_review(sl_impl_t *impl);
+void sl_backend_discard_keys(sl_impl_t *impl);
+void sl_discard_review_input(sl_impl_t *impl);
 void sl_backend_cancel_waiting(sl_impl_t *impl);
 int sl_backend_unsupported(sl_t *self);
-int sl_backend_recover_newest(sl_t *self);
+sl_queue_request_id_t sl_backend_required_recovery(const sl_impl_t *impl);
 int64_t sl_queue_display_now(void);
 int sl_prompt_simulation_options_valid(const sl_prompt_simulation_options_t *);
 int sl_quoted_prompt_text_valid(const char *);
@@ -343,6 +390,7 @@ int sl_queue_display_ready(const sl_impl_t *impl, int64_t started, int64_t now,
                            int64_t *deadline);
 int sl_backend_notice(const sl_impl_t *impl, int64_t now, int64_t *deadline,
                       int *visible, char *text, size_t size);
+const char *sl_backend_approval_notice(const sl_impl_t *impl);
 int sl_queue_backend_request_impl(sl_t *, const sl_queue_request_t *,
                                   sl_queue_request_id_t *);
 int sl_queue_backend_result_impl(sl_t *, const sl_queue_result_t *);

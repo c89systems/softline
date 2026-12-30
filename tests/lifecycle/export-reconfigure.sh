@@ -14,7 +14,7 @@ mkdir -p "$root/build"
 work=$(mktemp -d "$root/build/export-reconfigure.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/source"
-cp "$root/"{CMakeLists.txt,LICENSE,README.md} "$work/source/"
+cp "$root/"{CMakeLists.txt,LICENSE,README.md,CHANGELOG.md} "$work/source/"
 cp -r "$root/"{src,include,cmake,scripts,vendor,web,docs} "$work/source/"
 mkdir "$work/source/lua"
 cp "$root/lua/README.md" "$work/source/lua/"
@@ -64,6 +64,7 @@ old_soname=$("$readelf" -d "$build/libsoftline.so.$stale_abi" | sed -n '/(SONAME
 "$cmake" --install "$build" --prefix "$work/install"
 [[ -f "$work/install/share/doc/softline/docs/softline-spec.md" &&
    -f "$work/install/share/doc/softline/lua/README.md" ]]
+cmp "$root/CHANGELOG.md" "$work/install/share/doc/softline/CHANGELOG.md"
 [[ -f "$work/install/lib/libsoftline.so.$abi" &&
    ! -e "$work/install/lib/libsoftline.so.$stale_abi" ]]
 grep -Fq "\"abi_version\": \"$abi\"" "$work/install/share/softline/package-metadata.json"

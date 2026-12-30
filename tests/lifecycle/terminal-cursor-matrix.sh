@@ -172,16 +172,16 @@ case $suite in
     exec 8<>commands 9<>replies
     ack() { IFS=' ' read -r -t 4 columns_seen rows_seen <&9; }
     step() { printf %s "$1" >&8; ack; }
+    geometry_is() {
+      # The fixture reports TIOCGWINSZ without reconciling the stream.
+      step r || return 1
+      [[ $columns_seen == 40 && $rows_seen == "$1" ]]
+    }
     resize() {
-      local rows=$1 tty
-      tty=$(run resize-window -t matrix:0 -x 40 -y "$rows" \; \
-        display-message -p -t "$pane" '#{pane_tty}')
-      # The terminal grid has settled. Publish the same geometry to the
-      # fixture's PTY synchronously so tmux's notification timer cannot
-      # affect the cost or ordering of these cases.
-      stty -F "$tty" rows "$rows" cols 40
-      step r
-      [[ $columns_seen == 40 && $rows_seen == "$rows" ]]
+      run resize-window -t matrix:0 -x 40 -y "$1"
+      # tmux updates the grid before the PTY. Let it be the only writer
+      # so a delayed notification cannot race a separate stty update.
+      wait_for geometry_is "$1"
     }
     ascii=0123456789012345678901234567890123456789
     unicode=${ascii%?}é

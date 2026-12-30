@@ -33,7 +33,8 @@ static int run_case(const char *fixture, int feed, int resized) {
   pid_t child = -1;
   struct winsize size;
   struct pollfd descriptors[2];
-  char fd_text[32], resize_text[8], data[65536];
+  enum { READ_CAP = 65536 };
+  char fd_text[32], resize_text[8], *data = malloc(READ_CAP);
   char *output = NULL;
   size_t used = 0, glyphs = 0;
   int phase = 0, status = 0, result = 1, done = 0;
@@ -44,6 +45,7 @@ static int run_case(const char *fixture, int feed, int resized) {
   size.ws_row = (unsigned short)(feed ? 24 : 5);
   size.ws_col = (unsigned short)(feed ? 80 : 20);
   CHECK(openpty(&master, &slave, NULL, NULL, &size) == 0, "openpty failed");
+  CHECK(data != NULL, "read buffer allocation failed");
   CHECK(pipe(markers) == 0, "marker pipe failed");
   output = (char *)calloc(1, 1024 * 1024);
   CHECK(output != NULL, "capture allocation failed");
@@ -78,7 +80,7 @@ static int run_case(const char *fixture, int feed, int resized) {
     int ready = poll(descriptors, 2, 10);
     CHECK(ready >= 0 || errno == EINTR, "poll failed");
     if (descriptors[0].revents & POLLIN) {
-      count = read(markers[0], data, sizeof(data));
+      count = read(markers[0], data, READ_CAP);
       if (count > 0) {
         ssize_t index;
         for (index = 0; index < count; ++index) {
@@ -95,7 +97,7 @@ static int run_case(const char *fixture, int feed, int resized) {
       }
     }
     if (descriptors[1].revents & (POLLIN | POLLHUP)) {
-      count = read(master, data, sizeof(data));
+      count = read(master, data, READ_CAP);
       if (count == 0 || (count < 0 && errno == EIO)) {
         done = 1;
         break;
@@ -144,6 +146,7 @@ cleanup:
     close(markers[0]);
   if (markers[1] >= 0)
     close(markers[1]);
+  free(data);
   free(output);
   return result;
 }
@@ -156,11 +159,13 @@ static int chat_commands(const char *chat, const char *guard, const char *theme,
   struct winsize size;
   struct termios attributes;
   struct pollfd descriptor;
-  char bytes[262144] = {0}, plain[262144];
+  enum { CAPACITY = 262144 };
+  char *bytes = calloc(1, CAPACITY), *plain = malloc(CAPACITY);
   size_t used = 0, i, p;
   ssize_t count;
   double deadline;
   memset(&size, 0, sizeof(size));
+  CHECK(bytes && plain, "chat capture allocation failed");
   size.ws_row = 24;
   size.ws_col = 80;
   CHECK(openpty(&master, &slave, NULL, NULL, &size) == 0, "openpty failed");
@@ -191,8 +196,8 @@ static int chat_commands(const char *chat, const char *guard, const char *theme,
     CHECK(poll(&descriptor, 1, 20) >= 0, "poll failed");
     if (!(descriptor.revents & (POLLIN | POLLHUP)))
       continue;
-    CHECK(used + 1 < sizeof(bytes), "chat capture exhausted");
-    count = read(master, bytes + used, sizeof(bytes) - used - 1);
+    CHECK(used + 1 < CAPACITY, "chat capture exhausted");
+    count = read(master, bytes + used, CAPACITY - used - 1);
     if (count == 0 || (count < 0 && errno == EIO))
       break;
     CHECK(count > 0, "PTY read failed");
@@ -254,8 +259,10 @@ cleanup:
     close(master);
   if (slave >= 0)
     close(slave);
-  if (result)
+  if (result && bytes)
     fprintf(stderr, "theme=%s\n%s\n", theme, bytes);
+  free(plain);
+  free(bytes);
   return result;
 }
 

@@ -7,14 +7,40 @@ if(NOT EXISTS "${SOFTLINE_LUA_EXECUTABLE}")
   message(FATAL_ERROR "Prepare the local interpreter and facade with make lua-rock")
 endif()
 softline_check_generated_path("${root}" "${SOFTLINE_LUA_EXECUTABLE}")
-find_program(BASH_EXECUTABLE bash REQUIRED)
 get_filename_component(lua_build "${SOFTLINE_LUA_EXECUTABLE}" DIRECTORY)
-set(pty_test "${lua_build}/test_console_pty")
 enable_testing()
-add_test(NAME lua_history COMMAND "${SOFTLINE_LUA_EXECUTABLE}" "${root}/tests/lua_history.lua" "${root}/build")
-add_test(NAME lua_runtime COMMAND "${SOFTLINE_LUA_EXECUTABLE}" "${root}/tests/lua_runtime.lua")
 file(READ "${lua_build}/runtime-root.txt" runtime_root)
 string(STRIP "${runtime_root}" runtime_root)
+if(DEFINED SOFTLINE_LUA_RELEASE_SDK)
+  softline_check_generated_path("${root}" "${SOFTLINE_LUA_RELEASE_SDK}")
+  softline_check_generated_path("${root}" "${SOFTLINE_LUA_RELEASE_MODULE}")
+  softline_check_generated_path("${root}" "${SOFTLINE_LUA_RELEASE_LIBRARY}")
+  set(release_library "${SOFTLINE_LUA_RELEASE_LIBRARY}")
+  get_filename_component(release_libdir "${release_library}" DIRECTORY)
+  get_filename_component(release_moduledir "${SOFTLINE_LUA_RELEASE_MODULE}" DIRECTORY)
+  set(release_sysroot "${SOFTLINE_LUA_RELEASE_SYSROOT}")
+  set(release_loader "${release_sysroot}/lib/ld-linux-x86-64.so.2")
+  # Ignore the development interpreter's SDK RPATH for this process only.
+  add_test(NAME lua_release_consumer COMMAND "${release_loader}"
+    --inhibit-rpath ""
+    --library-path "${release_libdir}:${release_sysroot}/lib:${release_sysroot}/usr/lib"
+    "${SOFTLINE_LUA_EXECUTABLE}"
+    "${root}/tests/lua_release_consumer.lua"
+    "${root}/tests/lua_runtime.lua" "${root}/tests/lua_smoke.lua")
+  set_tests_properties(lua_release_consumer PROPERTIES LABELS "lua;packaging" TIMEOUT 30
+    REQUIRED_FILES "${release_loader};${release_library};${SOFTLINE_LUA_RELEASE_MODULE}")
+  set_property(TEST lua_release_consumer PROPERTY ENVIRONMENT
+    "LUA_PATH_5_5=" "LUA_INIT_5_5=" "LUA_CPATH_5_5=${release_moduledir}/?.so"
+    "LD_PRELOAD=" "LD_LIBRARY_PATH="
+    "SOFTLINE_TOOLCHAIN_ROOT=${runtime_root}"
+    "SOFTLINE_EXPECTED_LIBRARY_ROOT=${SOFTLINE_LUA_RELEASE_SDK}")
+  return()
+endif()
+
+find_program(BASH_EXECUTABLE bash REQUIRED)
+set(pty_test "${lua_build}/test_console_pty")
+add_test(NAME lua_history COMMAND "${SOFTLINE_LUA_EXECUTABLE}" "${root}/tests/lua_history.lua" "${root}/build")
+add_test(NAME lua_runtime COMMAND "${SOFTLINE_LUA_EXECUTABLE}" "${root}/tests/lua_runtime.lua")
 set(library_root "${root}/build/lua-sdk")
 if(SOFTLINE_LUA_DEBUG)
   set(library_root "${root}/build/debug")

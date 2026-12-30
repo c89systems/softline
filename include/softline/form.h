@@ -11,7 +11,7 @@ extern "C" {
 
 /* Maximum fields per form, including optional fields. */
 #define SL_FORM_FIELDS_MAX 12u
-/* Maximum options in one select field. */
+/* Maximum options per field, excluding the built-in Other choice. */
 #define SL_FORM_OPTIONS_MAX 32u
 /* Maximum explicit actions per form. */
 #define SL_FORM_ACTIONS_MAX 9u
@@ -22,7 +22,7 @@ extern "C" {
 
 /* Field type. Result values use the corresponding UTF-8 representation. */
 typedef enum sl_form_type {
-  /* Plain text, including newlines. */
+  /* Plain text, including newlines. Answer questions may offer presets. */
   SL_FORM_TEXT = 0,
   /* Decimal number in JSON syntax, independent of locale. */
   SL_FORM_NUMBER,
@@ -40,7 +40,8 @@ typedef enum sl_form_type {
 typedef struct sl_form_option {
   /* 1–62 ASCII letters, digits, underscores or hyphens. */
   const char *id;
-  /* Nonempty plain UTF-8 display text up to 256 bytes. */
+  /* Nonempty UTF-8 text. Answer presets allow up to SL_FORM_VALUE_MAX bytes
+   * including newlines. Select labels are single lines up to 256 bytes. */
   const char *label;
 } sl_form_option_t;
 
@@ -54,11 +55,20 @@ typedef struct sl_form_field {
   sl_form_type_t type;
   /* Nonzero requires a value when collecting fields. */
   int required;
-  /* Optional default in the result representation for this type. */
+  /* Optional default in the result representation for this type. A preset
+   * question starts on the first option unless initial names a label or
+   * supplies a nonempty write-in answer. */
   const char *initial;
-  /* Options for a select field, otherwise NULL. */
+  /* Select options or suggested answers for an SL_FORM_ANSWER text field.
+   * Suggested answers return the label as text and add an editable Other
+   * choice at the end. In the TUI, Tab and Shift+Tab cycle answers, Enter
+   * submits directly and Escape returns to chat without responding.
+   * Alt+C invokes a supplied Cancel action. Alt+D reveals any Decline
+   * actions. Use h/l to move, x to choose and Tab to return to the answer.
+   * Use NULL for a plain text editor. */
   const sl_form_option_t *options;
-  /* Number of options, zero for other field types. */
+  /* Number of host options, excluding Other. Zero for fields without options.
+   */
   size_t option_count;
 } sl_form_field_t;
 
@@ -68,9 +78,11 @@ typedef enum sl_form_action_kind {
   SL_FORM_COLLECT = 0,
   /* Return the explicit choice with no field values. */
   SL_FORM_DECLINE,
-  /* Return an explicit cancellation choice with no values. */
+  /* Return an explicit cancellation choice with no values. Alt+C invokes
+   * this action while the form has focus in the terminal or WebUI. */
   SL_FORM_CANCEL,
-  /* Collect a conversational answer. Allows Enter in its one text field. */
+  /* Collect one text answer. Enter sends the highlighted label or typed text.
+   */
   SL_FORM_ANSWER
 } sl_form_action_kind_t;
 
@@ -163,27 +175,49 @@ struct sl_form {
   int (*set_error)(sl_form_t *self, const char *field, const char *message);
   /* Private implementation state. */
   void *impl;
+  /* Focus this pending form on the next redraw. See sl_form_focus(). */
+  int (*focus)(sl_form_t *self);
 };
 
-/* Show a pending review in the TTY editor, including from a watch callback.
+/* Queue a pending review in the TTY editor, including from a watch callback.
  * The chat keeps its draft, cursor and ordinary dispatch. The operator uses
- * Alt-A to browse requests and Escape to return to chat. The request persists
- * across editor reads until answered, closed, or the editor is destroyed.
- * The host owns the returned handle and keeps the request and callback
- * context valid until close. A pending request with the same ID returns
- * SL_ERROR_CONFLICT. */
+ * Alt-A to browse requests and Escape to return to chat. Alt+C sends the
+ * Cancel action when available, including on default forms. The request
+ * persists across editor reads until answered, closed, or the editor is
+ * destroyed. The host owns the returned handle and keeps the request and
+ * callback context valid until close. A pending request with the same ID
+ * returns SL_ERROR_CONFLICT. */
 int sl_form_open(sl_t *editor, const sl_form_request_t *request,
                  sl_form_callback_t callback,
                  sl_form_question_renderer_t render_question, void *context,
                  sl_form_t **out);
 
+/* Focus this pending TTY form on redraw after processing buffered keys,
+ * deferred backend input and any unfinished paste in the current view,
+ * including across suspension and resume.
+ * Focusing a form leaves any open transcript. Call on
+ * the editor owner thread, including from a watch callback. The first visit
+ * selects the first field or action. Later visits preserve the form's edits,
+ * cursor, and selection. Escape returns to the preserved chat draft and
+ * cursor. Only operator input can respond.
+ * Returns SL_OK or SL_ERROR_INVALID for NULL. Returns SL_ERROR_NOT_READY
+ * if the form has completed, its editor has been destroyed, or switching
+ * would interrupt a form callback. */
+int sl_form_focus(sl_form_t *self);
+
 /* Dismiss a native form without an operator decision and free the handle.
+ * Withdrawing the visible form discards its buffered input, including
+ * the remainder of an unfinished bracketed paste. Closing the destination
+ * of an in-flight Alt-A discards that shortcut and its buffered input.
  * Call on the editor owner thread. NULL and calls inside the form's callback
  * are ignored. A completed form still needs to be closed by the host. */
 void sl_form_close(sl_form_t *self);
 
 /* Set a field-specific error or, with NULL field, a form-wide error. Pass
- * NULL or an empty message to clear it. Text is copied, up to 1024 bytes. */
+ * NULL or an empty message to clear it. Text is copied, up to 1024 bytes.
+ * On questions with presets, a field error preserves the selected answer
+ * and write-in caret. Changing the answer or editing the write-in clears
+ * both the field and form-wide errors. */
 int sl_form_set_error(sl_form_t *self, const char *field, const char *message);
 
 /* Format one conversational prompt with every question line quoted using

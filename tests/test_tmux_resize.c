@@ -12,7 +12,7 @@
 #define CHECK(c)                                                               \
   do {                                                                         \
     if (!(c)) {                                                                \
-      struct grid failure_grid;                                                \
+      struct grid failure_grid = grid_view(&captures->failure);                \
       fprintf(stderr, "tmux assertion doc=%d flags=%d: %s\n", document, flags, \
               #c);                                                             \
       if (!capture(&t, &failure_grid, 1, 0)) {                                 \
@@ -34,7 +34,7 @@ static int copy_rows(struct grid *destination, const struct grid *source,
   destination->count = count;
   for (row = 0; row < count; ++row) {
     size_t length = strlen(source->rows[row]) + 1;
-    if (used + length > sizeof(destination->text))
+    if (used + length > GRID_CAP)
       return 1;
     destination->rows[row] = destination->text + used;
     memcpy(destination->rows[row], source->rows[row], length);
@@ -61,7 +61,7 @@ static int has_output(const struct grid *g, int count) {
   return 0;
 }
 static int wait_initial(struct terminal *t) {
-  struct grid g;
+  struct grid g = grid_view(&captures->probe);
   int row;
   double deadline = now() + 4;
   do {
@@ -113,7 +113,13 @@ static int controls_valid(const char *bytes, int shifted, int no_erase) {
 static int fixture_case(const char *tmux, const char *fixture,
                         const char *build, int document, int flags) {
   struct terminal t;
-  struct grid before, native, history, actual, prefix, previous, continued;
+  struct grid before = grid_view(&captures->before);
+  struct grid native = grid_view(&captures->native);
+  struct grid history = grid_view(&captures->history);
+  struct grid actual = grid_view(&captures->actual);
+  struct grid prefix = grid_view(&captures->prefix);
+  struct grid previous = grid_view(&captures->previous);
+  struct grid continued = grid_view(&captures->continued);
   const char *draft_tail = flags & PAGED ? " END" : "> draft";
   const char *quote[] = {"hello", "poih", "café"};
   const char *fragments[][8] = {
@@ -131,10 +137,12 @@ static int fixture_case(const char *tmux, const char *fixture,
       prefix_pending = 0;
   int gap_count = 0, gap_sizes[3], shifted, actual_owned, retained, live_row,
       marker_row = -1, marker_copies = 1;
-  char gaps[3][1024], draft[512], cursor[128], raw[65536], compact_text[65536],
-      fragment[512], row_compact[1024];
-  char flattened_before[65536], flattened_after[65536], expected[65536],
-      submitted[128];
+  char gaps[3][1024], draft[512], cursor[128],
+      *raw = captures->raw, *compact_text = captures->compact, fragment[512],
+      row_compact[1024];
+  char *flattened_before = captures->flattened_before,
+       *flattened_after = captures->flattened_after,
+       *expected = captures->expected.text, submitted[128];
   size_t mark, starts[512], offsets[512], total, search_offset, begin,
       finish_offset;
   char *found, *last, *at;
@@ -245,7 +253,7 @@ static int fixture_case(const char *tmux, const char *fixture,
       owned = owned_row(&native, 0);
       if (flags & GROW)
         CHECK(capture(&t, &prefix, 1, 0) == 0);
-      CHECK(recorded_frame(&t, 0, raw, sizeof(raw)) == 0);
+      CHECK(recorded_frame(&t, 0, raw, GRID_CAP) == 0);
       mark = recording_size(&t);
       CHECK(write(t.command_fd, "b", 1) == 1);
       CHECK(exchange(&t, 'v', width, height, draft_tail) == 0);
@@ -271,7 +279,7 @@ static int fixture_case(const char *tmux, const char *fixture,
         }
         shifted = live_row >= retained ? live_row - retained + 1 : 0;
       }
-      CHECK(recorded_frame(&t, mark, raw, sizeof(raw)) == 0);
+      CHECK(recorded_frame(&t, mark, raw, GRID_CAP) == 0);
       CHECK(!strstr(raw, "\033[6n"));
       if ((flags & GROW) && strstr(raw, "\033D")) {
         /* Relative indexing can return pulled rows to history. Compare
@@ -326,7 +334,7 @@ static int fixture_case(const char *tmux, const char *fixture,
           last = at;
         CHECK(last);
         begin = (size_t)(last - flattened_before) + strlen("AFTER RESIZE");
-        CHECK(strlen(flattened_before) + 13 < sizeof(expected));
+        CHECK(strlen(flattened_before) + 13 < GRID_CAP);
         memcpy(expected, flattened_before, begin);
         expected[begin] = 0;
         strcat(expected, "AFTER RESIZE");
@@ -371,7 +379,7 @@ static int fixture_case(const char *tmux, const char *fixture,
     compact(history.rows[index], row_compact);
     starts[index] = total;
     offsets[index] = strlen(row_compact);
-    CHECK(total + offsets[index] < sizeof(compact_text));
+    CHECK(total + offsets[index] < GRID_CAP);
     memcpy(compact_text + total, row_compact, offsets[index]);
     total += offsets[index];
   }
@@ -423,9 +431,9 @@ static int fixture_case(const char *tmux, const char *fixture,
   } while (now() < deadline);
   CHECK(!strcmp(cursor, "1"));
   delay(.05);
-  CHECK(recording(&t, 0, raw, sizeof(raw)) == 0);
+  CHECK(recording(&t, 0, raw, GRID_CAP) == 0);
   CHECK(!strstr(raw, "\033[?25l"));
-  CHECK(command(&t, raw, sizeof(raw), "capture-pane", "-p", "-t", t.pane, "-S",
+  CHECK(command(&t, raw, GRID_CAP, "capture-pane", "-p", "-t", t.pane, "-S",
                 submitted, "-E", submitted, (const char *)NULL) == 0);
   CHECK(!strcmp(raw, "\n") || !*raw);
   strcat(submitted, ",0");
@@ -439,12 +447,14 @@ static int producer_case(const char *tmux, const char *fixture,
                          const char *build, int document, int prefilled,
                          int sequence) {
   struct terminal t;
-  struct grid before, after, expected;
+  struct grid before = grid_view(&captures->before);
+  struct grid after = grid_view(&captures->after);
+  struct grid expected = grid_view(&captures->expected);
   const char *sources[] = {"abcdefghijklmnopqrstuvwxyz", "one\nABC",
                            "café 中文"};
   const int mixed[][2] = {{40, 14}, {18, 6}, {48, 16}, {20, 10}};
   int failed = 0, flags = prefilled, stage, width, height, row;
-  char compact_text[65536], cursor[128];
+  char *compact_text = captures->compact, cursor[128];
   double deadline;
   CHECK(prepare(&t, tmux, build, "producer") == 0);
   CHECK(launch(&t, "producer", fixture, document, prefilled, 20, 10, 1, 0) ==
@@ -570,8 +580,8 @@ static int cursor_input(struct terminal *t, const struct grid *g) {
 static int wait_example(struct terminal *t, const char *marker,
                         const char *tail, size_t mark, int resized, int cursor,
                         int complete) {
-  struct grid g;
-  char raw[65536], text[65536];
+  struct grid g = grid_view(&captures->probe);
+  char *raw = captures->probe_raw, *text = captures->probe_text;
   int last;
   double deadline = now() + 4;
   do {
@@ -587,7 +597,7 @@ static int wait_example(struct terminal *t, const char *marker,
         (!complete || !strstr(text, "Reasoning"))) {
       if (!resized)
         return 0;
-      if (recording(t, mark, raw, sizeof(raw)))
+      if (recording(t, mark, raw, GRID_CAP))
         return 1;
       if (strstr(raw, "\033[6n"))
         return 1;
@@ -604,10 +614,10 @@ static int example_case(const char *tmux, const char *example,
                         const char *build, int height_only, int prefilled,
                         int live_resize, int paced) {
   struct terminal t;
-  struct grid g;
+  struct grid g = grid_view(&captures->actual);
   int failed = 0, document = -1, flags = height_only, stage, width, height;
-  char draft[128], raw[65536], text[65536], cursor[128], exit_row[32],
-      expected[64];
+  char draft[128], *raw = captures->raw, *text = captures->text, cursor[128],
+                   exit_row[32], expected[64];
   size_t mark;
   double deadline;
   const int input_sizes[][2] = {{30, 24}, {80, 24}, {9, 3},
@@ -658,7 +668,7 @@ static int example_case(const char *tmux, const char *example,
   CHECK(
       strstr(text, "Hereisitaliccontext,boldemphasis,andcodeinoneparagraph."));
   delay(.1);
-  CHECK(recording(&t, 0, raw, sizeof(raw)) == 0);
+  CHECK(recording(&t, 0, raw, GRID_CAP) == 0);
   CHECK(!strstr(raw, "\033[?25l"));
   CHECK(!strstr(raw, "\033[6n"));
   CHECK(query(&t, "#{cursor_y}", exit_row, sizeof(exit_row)) == 0);
@@ -676,8 +686,8 @@ static int example_case(const char *tmux, const char *example,
     CHECK(query(&t, "#{pane_dead}", cursor, sizeof(cursor)) == 0);
     if (!strcmp(cursor, "1") && strstr(text, "! Goodbye.") &&
         !strstr(text, "> /quit")) {
-      CHECK(command(&t, raw, sizeof(raw), "capture-pane", "-p", "-t", t.pane,
-                    "-S", exit_row, "-E", exit_row, (const char *)NULL) == 0);
+      CHECK(command(&t, raw, GRID_CAP, "capture-pane", "-p", "-t", t.pane, "-S",
+                    exit_row, "-E", exit_row, (const char *)NULL) == 0);
       CHECK(query(&t, "#{cursor_y},#{cursor_x}", cursor, sizeof(cursor)) == 0);
       if ((!*raw || !strcmp(raw, "\n")) && !strcmp(cursor, expected))
         break;
@@ -711,9 +721,10 @@ static int wait_bottom_frame(struct terminal *t, int width, int height) {
 static int single_grow_case(const char *tmux, const char *example,
                             const char *build, int running) {
   struct terminal t;
-  struct grid g;
+  struct grid g = grid_view(&captures->actual);
   int failed = 0, document = -1, flags = running, row, prompts, banners;
-  char cursor[32], before[65536], after[65536];
+  char cursor[32], *before = captures->flattened_before,
+                   *after = captures->flattened_after;
   const char *draft = "keep café draft";
   CHECK(prepare(&t, tmux, build, "grow") == 0);
   CHECK(launch(&t, "grow", example, 0, 0, 120, 24, 0, running ? 1000 : 5) == 0);
@@ -772,7 +783,7 @@ cleanup:
 static int streaming_tiny_case(const char *tmux, const char *example,
                                const char *build) {
   struct terminal t;
-  struct grid g;
+  struct grid g = grid_view(&captures->actual);
   int failed = 0, document = -1, flags = 0, continuation_row, row;
   char parent[32], path[128], expected[512], *italic;
   FILE *children;
@@ -829,7 +840,7 @@ cleanup:
   return failed;
 }
 
-int main(int argc, char **argv) {
+static int run_cases(int argc, char **argv) {
   const char *mode;
   int document, prefilled, sequence;
   if (argc < 5 || argc > 6)
@@ -894,4 +905,16 @@ int main(int argc, char **argv) {
   } else
     return 2;
   return 0;
+}
+
+int main(int argc, char **argv) {
+  int result;
+  captures = calloc(1, sizeof(*captures));
+  if (!captures) {
+    perror("tmux capture allocation");
+    return 1;
+  }
+  result = run_cases(argc, argv);
+  free(captures);
+  return result;
 }

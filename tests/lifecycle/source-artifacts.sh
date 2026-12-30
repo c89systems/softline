@@ -7,11 +7,11 @@ trap 'rm -rf -- "$work"' EXIT
 fixture="$work/source"
 mkdir -p "$fixture"
 # An extracted-source context supplies its own manifest, even below a checkout.
-files=(LICENSE README.md softline.rockspec.in lua/README.md lua/softline_lua.c
+files=(LICENSE README.md CHANGELOG.md softline.rockspec.in lua/README.md lua/softline_lua.c
   lua/softline_image_source_lua.h
   lua/softline_queue_backend_lua.h
   lua/softline_terminal_lua.h
-  cmake/softline_workspace.cmake scripts/require-workspace.sh
+  cmake/softline_workspace.cmake cmake/softline_verify_docs.cmake scripts/require-workspace.sh
   scripts/package-source.sh scripts/extract-release-source.sh scripts/release_lua_artifacts.sh scripts/stage_lua_rock_sources.sh
   scripts/build_lua_rock.sh scripts/require-host-bash.sh scripts/release_version.sh
   scripts/render_release_rockspec.sh scripts/render_lua_rockspec.sh
@@ -64,13 +64,14 @@ for payload in "$work/extracted/softline-9.8.7" "$work/lua/softline-lua-9.8.7"; 
   [[ $(cat "$payload/VERSION") == 9.8.7 ]]
   [[ $(stat -c %a "$payload/scripts/require-host-bash.sh") == 755 ]]
   [[ $(stat -c %a "$payload/include/softline/softline.h") == 644 ]]
+  cmp "$root/CHANGELOG.md" "$payload/CHANGELOG.md"
   for guide in "$root"/docs/*.md; do
     cmp "$guide" "$payload/docs/${guide##*/}"
   done
   "${CC:-cc}" -E -I"$work/lua-headers" -I"$payload/include" \
     "$payload/lua/softline_lua.c" > /dev/null
-  "$payload/scripts/render_lua_rockspec.sh" "$work/rendered.rockspec" >/dev/null
-  grep -Fxq 'version = "9.8.7-1"' "$work/rendered.rockspec"
+  "$payload/scripts/render_lua_rockspec.sh" "$payload/build/rendered.rockspec" >/dev/null
+  grep -Fxq 'version = "9.8.7-1"' "$payload/build/rendered.rockspec"
 done
 mkdir "$work/rock"
 unzip -q "$fixture/dist/softline-9.8.7-1.src.rock" -d "$work/rock"

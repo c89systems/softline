@@ -885,6 +885,7 @@ int main(int argc, char **argv) {
   void *result;
 #if defined(__GLIBC__)
   pthread_attr_t attributes;
+  pthread_attr_t *worker_attributes = NULL;
 #endif
   if (argc == 2 && !strcmp(argv[1], "redraw"))
     return watched_redraw(0) || watched_redraw(1);
@@ -897,12 +898,17 @@ int main(int argc, char **argv) {
     return failed;
   }
 #if defined(__GLIBC__)
-  CHECK(pthread_getattr_default_np(&attributes) == 0);
-  CHECK(pthread_attr_setstacksize(&attributes, 128u * 1024u) == 0);
-  CHECK(pthread_setattr_default_np(&attributes) == 0);
-  CHECK(pthread_attr_destroy(&attributes) == 0);
-#endif
+  if (!getenv("SOFTLINE_TEST_WORKER_STACK")) {
+    CHECK(pthread_attr_init(&attributes) == 0);
+    CHECK(pthread_attr_setstacksize(&attributes, 128u * 1024u) == 0);
+    worker_attributes = &attributes;
+  }
+  CHECK(pthread_create(&thread, worker_attributes, worker, NULL) == 0);
+  if (worker_attributes)
+    CHECK(pthread_attr_destroy(worker_attributes) == 0);
+#else
   CHECK(pthread_create(&thread, NULL, worker, NULL) == 0);
+#endif
   CHECK(pthread_join(thread, &result) == 0);
   return (int)(size_t)result;
 }

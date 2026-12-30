@@ -63,6 +63,8 @@ cancellation, interruption, suspension and errors.
 | [Web frontend](docs/web-frontend.md) and [browser terminal](docs/web-terminal.md) | HTTP/WebSocket host integration, replay, and xterm.js |
 | [Lua API](lua/README.md) | Lua 5.5 editor methods and callback contracts |
 
+See the [changelog](CHANGELOG.md) for release changes.
+
 The installed `<softline/softline.h>` documents the editor receiver, including
 terminal handoff and transcript methods. `<softline/transcript.h>` declares
 the matching transcript free functions. `<softline/terminal.h>` exposes the
@@ -79,11 +81,16 @@ libcbor and supply a transport.
 | `make run-chat` | Local ANSI chat in the Gruvbox theme |
 | `make run-chat-web` | The same local chat with both ANSI and browser views |
 | `make run-chat-web-only` | The local example with a browser view |
+| `make run-chat-remote-demo` | Queue owner, remote TUI and both WebUIs in one terminal |
 | `make run-chat-queue-server` | The separate queue owner and its browser listener |
 | `make run-chat-remote` | The remote ANSI client and its browser listener |
 | `make lua-debug-simple`, `make lua-debug-chat` | Lua examples using the debug library |
 
-For the queue demo, start the server first. Use `THEME=riced` to choose a
+With `make run-chat-remote-demo`, open the client at <http://127.0.0.1:8080>
+or the queue owner at <http://127.0.0.1:8081>. Exiting the TUI with `/quit`
+or Alt+Q stops both listeners and the queue owner.
+
+For separate terminals, start the server first. Use `THEME=riced` to choose a
 theme or `CHAT_QUEUE=remote` to run a themed C chat against the queue owner.
 Interactive C targets run under the [terminal recovery launcher](docs/terminal-handoff-design.md#independent-launcher).
 
@@ -111,6 +118,26 @@ disconnections while preserving the draft. See the guides for the
 and [remote queue settings](docs/queue-backends.md#two-terminal-demo).
 
 ## Terminal-native chat
+
+Set `config.startup_banner` before calling `sl_create_with_config()`. The
+first live TUI output stream displays this NUL-terminated string before any
+replay or live output. The banner may span multiple lines. Softline adds
+a final line break when needed and borrows the string until that stream
+opens or the editor is destroyed.
+
+```c
+sl_config_t config;
+sl_t *sl;
+
+sl_config_init(&config);
+config.startup_banner = "Welcome to Softline\nType /help for commands.";
+sl = sl_create_with_config(&config);
+if (sl && sl_output_stream_begin(sl) == SL_OK) {
+    /* Feed replay and live output here. */
+    sl_output_stream_end(sl);
+}
+sl_destroy(sl);
+```
 
 Use a persistent output session to stream above a bottom-anchored prompt.
 The renderer owns formatting and the terminal owns scrollback. Softline
@@ -145,9 +172,17 @@ ID, requesting service, review message, optional typed fields, and per-request
 actions. A zero-field request is a confirmation. The default choices are
 Approve, Decline, and Cancel. With fields, the first choice is Submit.
 
-On the terminal, call `sl_form_open()` on the editor owner thread. Alt+A
-cycles through host requests in arrival order, then the queue and steering
-approval stop. That stop reviews the oldest held prompt first. Escape returns
+On the terminal, call `sl_form_open()` on the editor owner thread to queue a
+request. Call `sl_form_focus(form)` to show a specific confirmation, question,
+or form, including from a watch callback. Softline processes buffered and
+deferred keys in the current view and finishes any bracketed paste before
+switching focus on redraw. If the host withdraws the visible form, even
+between reads on a live stream, Softline discards buffered form input and
+the rest of any bracketed paste before accepting fresh input in chat. Suspending
+and resuming the editor preserves both paste handling and pending focus.
+Ctrl-C still reaches the host binding or interrupts the read.
+Alt+A cycles through host requests in arrival
+order, then reviews the oldest held queue or steering prompt. Escape returns
 to the chat draft. The editor keeps each answer draft and caret when cycling,
 and agent output and queue work continue.
 
@@ -162,7 +197,28 @@ questions. The chat demo uses libmdf. Terminal request dialogs use the
 next field or action. Tab and Shift+Tab move forward and backward between
 fields and actions. Use h/l or the arrow keys to navigate buttons and `x`
 to activate the focused button. Space selects a value in a choice field.
-Call `sl_form_close()` after the result or when the host withdraws the request.
+In both the TUI and WebUI, **Alt+C** sends the focused request's
+`SL_FORM_CANCEL` action without field values, even if a required field is
+empty. The default actions include Cancel. For custom actions the shortcut
+is available only if the host supplies Cancel. **Escape** returns to chat
+and leaves the request pending. The host can withdraw any request with
+`sl_form_close()` and `sl_www_dismiss_form()` for its browser viewers.
+Call `sl_form_close()` after an accepted result to release the TUI handle.
+
+To suggest answers, set `options` and `option_count` on the single
+`SL_FORM_TEXT` field of an `SL_FORM_ANSWER` question. Each preset starts on
+a new line and wraps beneath its first word. The final row is a write-in
+editor with an **Other…** placeholder that disappears as you type.
+On short terminals the selected answer takes priority over the shortcuts.
+Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n also move.
+In the TUI, Tab and Shift+Tab cycle only through answers, including the
+write-in. Enter sends the selected label or typed text directly. If the
+host supplies Decline actions, Alt+D reveals them in the prompt. Use h/l
+or Left/Right to move, `x` to choose and Tab to return to the answer.
+Moving away and back keeps the draft and caret, even if the host rejects
+a preset in between. Choosing a different answer or editing the write-in
+clears the previous rejection. Use `SL_FORM_SELECT` for a closed list of
+option IDs.
 
 On the WebUI, send the same descriptor with `sl_www_show_form()` to the
 selected peer. Decode responses with `sl_www_form_result()`. The host binds
@@ -174,7 +230,8 @@ See the [form event contract](docs/web-frontend.md#host-forms).
 
 The web demos schedule automatic samples after the first completed response.
 In the remote demo, the queue owner shares pending requests with the TUI and
-both browser listeners. Use `/form approval`, `/form question`, `/form fields`,
+both browser listeners. Try `/form choice` for the branch presets and write-in
+answer. Use `/form approval`, `/form question`, `/form fields`,
 or `/form yes-no` to open a sample immediately. Set `CHAT_FORM_DEMO=0` when
 starting the local demo or queue owner to disable automatic samples. Approval
 samples use example recipients and attachments.
@@ -260,8 +317,8 @@ hashed. Repository-local extraction and runtime staging are disposable under
 `.cache/deps/x86_64-linux-gnu/terminal-tests`. No package manager installation
 or maintainer scripts run, and none of these tools enter the shipped libraries.
 
-The C examples, integration tests and local Lua tests use a checksum-pinned
-libmdf SDK. CMake requests the libmdf 0.23.1 API baseline and links the SDK's
+The C examples, integration tests and local Lua tests use the checksum-pinned
+libmdf 0.24.0 SDK. CMake requests the 0.24.0 API baseline and links the SDK's
 imported target. Installed Softline packages have no external libmdf requirement.
 
 The pinned native tools use a dated official Ubuntu archive snapshot, an explicit
@@ -289,6 +346,11 @@ Valgrind runs. It overrides inherited `SOFTLINE_HISTORY_DIR` and does not touch
 the caller's normal chat history. These test stores remain available for
 diagnosis until `make clean`.
 
+The native glibc Debug suite runs application workers with 128 KiB default
+stacks. The libmdf streaming integration checks the Softline owner and its
+nested renderer, a separate reader with an explicit stack size, and guard
+access on each thread.
+
 Every project-owned C target is compiled as C89 with POSIX terminal APIs.
 For editor setup, run `make build-debug` to prepare the dependencies, generated
 headers and `build/debug/compile_commands.json`. The checked-in `.clangd` uses
@@ -297,15 +359,16 @@ ordinary C89 `/* ... */` comment immediately above its declaration. Downstream
 clangd setups can add the same flag to display the installed header comments.
 Clangd uses the declared parameter names for signature help at call sites.
 `make test-clangd` verifies configuration/database discovery and semantic parsing
-of `src/softline.c`. `make test-public-header-docs` checks documentation coverage
+of representative implementation files and installed headers.
+`make test-public-header-docs` checks documentation coverage
 for installed C declarations. Lua usage and callback contracts are documented in
 [lua/README.md](lua/README.md) and the facade's source comments.
 
-Shared builds use `SOFTLINE_ABI_VERSION=7` for SONAME/SOVERSION. Queue promotion
-extends the public editor receiver. Rebuild C and Lua consumers against the matching
-header and library. ABI 7 advances from released v0.22.0's ABI 6,
-independently of the project release version.
-The ABI is fixed by the source, not a CMake option. Reconfiguring an existing
+Shared builds use `SOFTLINE_ABI_VERSION=8` for SONAME/SOVERSION. Host-controlled
+form focus extends the public form receiver and the startup banner extends
+`sl_config_t`. Rebuild C and Lua consumers against the matching header and
+library. The source fixes the ABI independently of the release version.
+Reconfiguring an existing
 build discards any obsolete cached ABI value before generating library names
 and installed metadata. An untagged Linux build uses the ABI version in its
 shared library filename so an older SONAME keeps its original backing file.
@@ -364,35 +427,34 @@ is binary-only, with a scoped checksum inventory under `build/package-state/`.
 Its ordinary rehearsal may omit Darwin when osxcross is unavailable.
 `make verify-release-archives` verifies the existing complete release manifest
 and every source/Lua artifact and SDK it names, without regenerating checksums.
+`make validate-luarocks` installs the generated source rock and runs it against
+the matching native SDK archive with the interpreter prepared by `make lua-test`.
 
-Select candidate artifact versions with `SL_VERSION_OVERRIDE`, for example
-`SL_VERSION_OVERRIDE=1.2.3 make prerelease`. Preparation must leave release refs
-unchanged; do not reserve synthetic patch versions or create rehearsal tags in
-the owning checkout. Only the intended final release receives a tag, after the
-engineer signs the default-branch commit. A failed final release stops; return
-to authorized development instead of inventing another version to retry it.
+Set `SL_VERSION_OVERRIDE` for incremental candidate builds, for example
+`SL_VERSION_OVERRIDE=1.2.3 make prerelease`. Preparation keeps release refs
+unchanged. `make package-source-smoke` separately exercises the source archive.
 
 `make release` is only for the final exact lightweight `vX.Y.Z` tag on a clean,
 signed commit attached to the default branch resolved by `origin/HEAD`, without
 a candidate version override. Complete implementation and review on one
 development branch, then squash onto the local default branch before engineer
 amendment/signing. Keep remote refs unchanged during preparation. The gate
-verifies the signature, branch, tag, workstation tools, and cache locations,
-then prepares the pinned toolchains and AFL++ before `make clean`,
-then builds fresh local proof and all
-seven SDK targets. Delivered source supplies the native Release lane; cross
-lanes stay in the checkout. All source/Lua products and SDKs must appear in the
-complete checksum manifest. Packaged Darwin bytes require target-correct Mach-O
+verifies the signature, branch, tag, workstation tools, and cache locations.
+It prepares the pinned toolchains and AFL++ and runs the Darwin compile/link
+smoke check before `make clean`. It reuses that check while building fresh local
+proof and all seven SDK targets. Delivered source supplies the native Release
+lane. Cross lanes stay in the checkout. The complete checksum manifest must
+include all source/Lua products and SDKs. Packaged Darwin bytes require target-correct Mach-O
 inspection. A failed release stops; repair is a separate iteration.
 
-Only after that complete local gate passes may an explicitly authorized release
-push the default-branch commit and its lightweight tag, then upload the exact
-checksum-selected local artifacts. Never push to obtain CI feedback. Hosted
-native checks are optional diagnostics; local osxcross supplies Darwin release
-proof. Publication remains a separate, explicitly authorized operation.
+An authorized release pushes the verified default-branch commit and
+lightweight tag after the complete local gate passes. It publishes the
+checksum-selected assets and verifies the remote inventory and digests.
+Hosted native checks are optional diagnostics. Local osxcross supplies Darwin
+release proof.
 
-The `macOS tests` GitHub Actions workflow runs on branch pushes and manual
-dispatches using a native Apple Silicon macOS runner. It builds the libraries
+The `macOS tests` GitHub Actions workflow runs on manual dispatch for an
+existing ref using a native Apple Silicon macOS runner. It builds the libraries
 and examples, then runs the native CTest suite, including PTY handoff,
 transcripts, browser host integration and libmdf streaming. X11 tests run
 on Linux. The workflow does not publish releases or upload build artifacts.
@@ -410,10 +472,24 @@ the declared shared cpkt caches: checkout-local overrides would belong to the
 parent checkout and cannot be reused by the extracted source. Incompatible
 cache selections fail before extraction or release cleanup.
 
-osxcross discovery selects the newest complete `arm64-apple-darwin25.x`
-compiler prefix, including installations with only dotted executable names.
-`OSXCROSS_ROOT` selects the installation; `CPKT_OSXCROSS_HOST` pins an exact
-prefix and fails if its tools are missing instead of selecting another prefix.
+The lifecycle resolver selects the newest complete `arm64-apple-darwin25.x`
+osxcross prefix, including installations with only dotted executable names.
+It requires the prefix's `install_name_tool` and a usable local macOS SDK.
+Set `OSXCROSS_ROOT` to select the installation, `CPKT_OSXCROSS_HOST` to select
+a specific prefix, or `OSXCROSS_SDKROOT` to select an SDK by absolute path.
+On Linux, `make test-host`, `make test-darwin-linker-route` and
+`make test-lua-platform` prepare pinned host MIG for an explicitly selected
+SDK. Without an override, unavailable Darwin checks are skipped. An unusable
+explicit SDK selection stops the Darwin checks and packaging. When Darwin is selected,
+standalone packaging compiles, links, and inspects a Mach-O smoke executable
+before staging. A nonempty CMake cache setting for `CPKT_OSXCROSS_HOST`
+takes precedence over the environment. Staging checks the selected compiler,
+linker, SDK and arm64 architecture against the configured build. The producer
+and extracted CMake and pkg-config consumers explicitly target arm64 regardless
+of the wrapper default. Archive verification checks Mach-O headers in both
+libraries, including static archive members, and all four consumer executables.
+It uses the build's osxcross installation, wrapper and SDK when the Release build exists.
+Without it, verification uses normal lifecycle discovery.
 
 Linux clipboard protocol tests run without an X server. They check request and
 reply sequence wraparound, I/O failures, final property deletion for direct and
@@ -440,10 +516,11 @@ independently of the caller's working directory or `TMPDIR`, and removes its
 workspace on ordinary success or failure. The terminal/job runner owns the
 whole operation and its cancellation; helpers stay in the foreground.
 
-`cmake/softline.exports` is the source-controlled dynamic export contract for
-`libsoftline`. Build and extracted-package checks fail if a public symbol is
-missing or an accidental symbol becomes linkable. The lifecycle migration record
-is maintained in [docs/lifecycle-migration.md](docs/lifecycle-migration.md).
+`cmake/softline.exports` defines the dynamic exports for `libsoftline`.
+Build and extracted-package checks enforce this list for functions and data.
+The verifier checks versions in installed headers, CMake and pkg-config
+metadata, and the SDK manifest. It also checks the installed file inventory and
+resolves links in the packaged guides.
 
 Version/tag variations are tested in disposable Git fixtures without changing
 active release refs. The signed release fixtures require Git SSH signing support
@@ -452,10 +529,11 @@ No release version is reserved for a lifecycle test. The
 Lua facade supports Lua 5.5 only; LuaRocks builds must select Lua 5.5.
 
 For a released SDK, request the minimum Softline version your application
-supports and link the installed target.
+supports within its major.minor release line and link the installed target.
+CMake accepts newer patch releases within that line.
 
 ```cmake
-find_package(softline 0.22 CONFIG REQUIRED)
+find_package(softline 0.24 CONFIG REQUIRED)
 target_link_libraries(app PRIVATE softline::softline)
 ```
 
@@ -470,7 +548,8 @@ target_link_libraries(app PRIVATE softline::softline)
 Plain C consumers can use the installed pkg-config metadata:
 
 ```sh
-eval "$(./scripts/cpkt-toolchains.sh env x86_64-linux-gnu)"
+toolchain_env="$(./scripts/cpkt-toolchains.sh env x86_64-linux-gnu)" || exit
+eval "$toolchain_env"
 "$CC" $(pkg-config --cflags softline) app.c $(pkg-config --libs softline)
 ```
 

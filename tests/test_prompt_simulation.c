@@ -8,6 +8,7 @@
 #include <pty.h>
 #endif
 #include <errno.h>
+#include <softline/form.h>
 #include <softline/softline.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,13 +27,28 @@
 static const char text[] = "e\314\201x";
 typedef struct {
   double start, first, full, deadline;
-  int steered, master, send_manual;
+  int steered, master, send_manual, paste_phase;
+  sl_form_t *form;
+  int focus_phase;
 } probe_t;
 
 static double milliseconds(void) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   return now.tv_sec * 1000.0 + now.tv_nsec / 1000000.0;
+}
+
+static int unexpected_answer(void *context, const sl_form_result_t *result) {
+  probe_t *probe = context;
+  (void)result;
+  probe->focus_phase = -1;
+  return SL_OK;
+}
+
+static void try_hidden_prompt(sl_t *sl, void *userdata) {
+  int *result = userdata;
+  *result = sl_simulate_prompt(sl, "hidden", NULL);
+  (void)sl_cancel(sl);
 }
 
 static void observe(sl_t *sl, void *userdata) {
@@ -42,10 +58,44 @@ static void observe(sl_t *sl, void *userdata) {
     probe->first = milliseconds();
   if (!probe->full && !strcmp(draft, text))
     probe->full = milliseconds();
+  if (probe->form) {
+    if (!probe->focus_phase && !strcmp(draft, "a")) {
+      probe->focus_phase = sl_form_focus(probe->form) == SL_OK ? 1 : -1;
+      probe->first = milliseconds();
+    } else if (probe->focus_phase == 1 && milliseconds() > probe->first + 250) {
+      /* Wait past both the next character and the submission deadline. */
+      probe->focus_phase = write(probe->master, "\033", 1) == 1 ? 2 : -1;
+    } else if (probe->focus_phase == 2)
+      probe->focus_phase = write(probe->master, "!\r", 2) == 2 ? 3 : -1;
+  }
   if (probe->send_manual == 1)
     probe->send_manual = write(probe->master, "manual\r", 7) == 7 ? 0 : -1;
   if (probe->deadline && milliseconds() >= probe->deadline)
     (void)sl_cancel(sl);
+}
+
+static void delayed_paste(sl_t *sl, void *userdata) {
+  probe_t *probe = userdata;
+  if (milliseconds() >= probe->deadline) {
+    (void)sl_cancel(sl);
+    return;
+  }
+  if (!probe->paste_phase) {
+    probe->paste_phase = write(probe->master, "\033[20", 4) == 4 ? 1 : -1;
+  } else if (probe->paste_phase == 1 && milliseconds() >= probe->start + 350) {
+    /* A new simulation must also be refused while the opener is pending. */
+    if (sl_simulate_prompt(sl, "second", NULL) != SL_ERROR_NOT_READY ||
+        sl_prompt_queue_insert(sl, 0, "queued", 0, NULL) != SL_OK)
+      probe->paste_phase = -1;
+    else
+      probe->paste_phase = 2;
+  } else if (probe->paste_phase == 2) {
+    static const char suffix[] = "0~pasted\033[201~\r";
+    probe->paste_phase =
+        write(probe->master, suffix, sizeof(suffix) - 1) == sizeof(suffix) - 1
+            ? 3
+            : -1;
+  }
 }
 
 static int complete(sl_t *sl, char trigger, sl_completion_emit_t emit,
@@ -68,6 +118,8 @@ static int admit(sl_t *sl, const char *draft, sl_prompt_queue_mode_t mode,
 }
 
 static int simulate(int master, int slave) {
+  static const sl_form_request_t request = {
+      "confirm", "Service", "Proceed?", NULL, 0, NULL, 0};
   sl_config_t config;
   sl_prompt_simulation_options_t options = {40, 30, 50,
                                             SL_PROMPT_QUEUE_MODE_QUEUED};
@@ -76,6 +128,7 @@ static int simulate(int master, int slave) {
   sl_t *sl;
   char *line;
   probe_t probe = {0};
+  int hidden = SL_OK;
   sl_prompt_source_t source;
   probe.master = master;
   sl_config_init(&config);
@@ -125,6 +178,34 @@ static int simulate(int master, int slave) {
   CHECK(!probe.send_manual && line && !strcmp(line, "manual"));
   sl_free_string(sl, line);
   CHECK(sl_cancel_prompt_simulation(sl) == SL_OK);
+  /* Hold the rest of the opener until after the simulated submission. */
+  options.start_delay_ms = 300;
+  probe.start = milliseconds();
+  probe.deadline = probe.start + 2000;
+  CHECK(sl_set_idle_callback(sl, delayed_paste, &probe) == SL_OK);
+  CHECK(sl_simulate_prompt(sl, "automatic", &options) == SL_OK);
+  line = sl_next_prompt(sl, "> ", &source);
+  CHECK(probe.paste_phase == 3 && source == SL_PROMPT_SOURCE_DIRECT && line &&
+        !strcmp(line, "pasted"));
+  sl_free_string(sl, line);
+  line = sl_next_prompt(sl, "> ", &source);
+  CHECK(source == SL_PROMPT_SOURCE_QUEUED && line && !strcmp(line, "queued"));
+  sl_free_string(sl, line);
+  CHECK(sl_set_idle_callback(sl, observe, &probe) == SL_OK);
+  CHECK(sl_form_open(sl, &request, unexpected_answer, NULL, &probe,
+                     &probe.form) == SL_OK);
+  options.start_delay_ms = 0;
+  options.character_delay_ms = 100;
+  options.submit_delay_ms = 50;
+  probe.deadline = milliseconds() + 2000;
+  CHECK(sl_simulate_prompt(sl, "ab", &options) == SL_OK);
+  line = sl_readline(sl, "> ");
+  CHECK(probe.focus_phase == 3 && line && !strcmp(line, "a!"));
+  sl_free_string(sl, line);
+  CHECK(sl_form_focus(probe.form) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, try_hidden_prompt, &hidden) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") && hidden == SL_ERROR_NOT_READY);
+  sl_form_close(probe.form);
   sl_destroy(sl);
   return 0;
 }

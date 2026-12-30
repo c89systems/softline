@@ -85,7 +85,7 @@ run-simple: build-debug ## Run C simple example (THEME=default|plain|...)
 run-chat: $(CHAT_BUILD) ## Run C chat example (Gruvbox by default; THEME=... overrides)
 	@SOFTLINE_PROMPT_THEME="$(if $(strip $(THEME)),$(THEME),gruvbox)" $(CHAT_DEMO_ENV) $(CHAT_COMMAND)
 
-.PHONY: run-chat-local run-chat-remote run-chat-queue-server
+.PHONY: run-chat-local run-chat-remote run-chat-queue-server run-chat-remote-demo
 run-chat-local: ## Run chat with the native local queue
 	@$(MAKE) run-chat CHAT_QUEUE=local
 
@@ -94,6 +94,10 @@ run-chat-remote: ## Attach chat to the separate TCP queue owner
 
 run-chat-queue-server: build-cbor-debug ## Run CBOR queue owner plus web chat/terminal (QUEUE_PORT=7635, QUEUE_WEB_PORT=8081)
 	@cd "$(BUILD_DIR)" && SOFTLINE_WEB=1 SOFTLINE_WEB_PORT="$(QUEUE_WEB_PORT)" $(CHAT_DEMO_ENV) "$(CBOR_BUILD_DIR)/examples/example_queue_owner" "$(QUEUE_PORT)"
+
+run-chat-remote-demo: build-cbor-debug ## Run the queue owner, remote TUI and both WebUIs until the TUI exits
+	@SOFTLINE_PROMPT_THEME="$(if $(strip $(THEME)),$(THEME),gruvbox)" $(CHAT_DEMO_ENV) \
+		./scripts/run-chat-remote-demo.sh "$(CBOR_BUILD_DIR)" "$(QUEUE_PORT)" "$(QUEUE_WEB_PORT)" "$(WEB_PORT)"
 
 .PHONY: run-chat-web run-chat-web-only
 run-chat-web: build-debug ## Run local ANSI and web chat together (WEB_PORT=8080)
@@ -174,7 +178,7 @@ test-terminal-cache: ## Verify offline reconstruction of cached terminal test to
 
 .PHONY: test-lua-platform
 test-lua-platform: ## Verify local Lua builds with Darwin platform settings
-	@./scripts/test-host.sh -R "^(lua_platform)$$"
+	@./scripts/test-host.sh --darwin -R "^(lua_platform)$$"
 
 .PHONY: test-lua-env
 test-lua-env: ## Verify Lua environments reject missing local interpreters
@@ -287,7 +291,7 @@ test-tool-discovery: ## Verify cross-target tool discovery
 
 .PHONY: test-darwin-linker-route
 test-darwin-linker-route: ## Verify osxcross Darwin links use the target linker
-	@./scripts/test-host.sh -R "^(darwin_linker_route)$$"
+	@./scripts/test-host.sh --darwin -R "^(darwin_linker_route)$$"
 
 .PHONY: test-release-version
 test-release-version: ## Verify release version source precedence
@@ -301,12 +305,8 @@ test-package-source-worktree: ## Verify source packaging from a linked Git workt
 test-toolchain-contract: ## Verify toolchain provisioning and environment contracts
 	@./scripts/test-host.sh -R "^(toolchain_contract)$$"
 
-.PHONY: test-lifecycle-surface
-test-lifecycle-surface: ## Verify standard lifecycle command and preset surfaces
-	@./scripts/test-host.sh -R "^(lifecycle_surface|deps_target|source_workspace)$$"
-
 .PHONY: test-clangd
-test-clangd: deps-debug ## Verify clangd project configuration and semantic parsing
+test-clangd: build-debug ## Verify clangd project configuration and semantic parsing
 	@./scripts/test_clangd.sh
 
 .PHONY: test-public-header-docs
@@ -348,14 +348,12 @@ prerelease-hardening: prerelease ## Run the deterministic preparation gate
 
 .PHONY: release
 release: ## Final tagged release only: clean, reconstruct source, verify complete artifacts
-	@$(MAKE) lifecycle-version-contract
-	@./scripts/release.sh preflight
-	@$(MAKE) clean
 	@./scripts/release.sh
 
 .PHONY: prerelease-checks prerelease-runtime-checks
 prerelease-checks: prerelease-runtime-checks package-consumer-smoke
-prerelease-runtime-checks: format-check test-all test-clangd
+prerelease-runtime-checks: format-check test-all
+	@./scripts/test_clangd.sh
 
 .PHONY: lifecycle-version-contract
 lifecycle-version-contract: ## Verify exact lightweight-tag release version behavior

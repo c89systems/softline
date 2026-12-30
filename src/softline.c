@@ -34,10 +34,14 @@ typedef struct sl_row {
 } sl_row_t;
 
 typedef struct sl_render {
-  int width;
+  int width, columns;
   sl_row_t *rows;
   int cap;
   int count;
+  int dialog;
+  /* Full repaint applies only to this frame, including after dialog reflow. */
+  int reset;
+  int preset_cursor;
   int cursor_row;
   int cursor_col;
   int editor_first;
@@ -282,15 +286,27 @@ static int sl_buf_set(sl_t *self, const char *s);
 static int sl_completion_finish(sl_t *self);
 static void sl_completion_prepare(sl_t *self);
 
+/* A host can release the focused item with decisions still buffered.
+ * Invalidate the displayed revision before detaching its input owner. */
+static void sl_prompt_queue_release_approval(sl_prompt_queue_t *queue,
+                                             sl_prompt_id_t id) {
+  if (!id || id != queue->approval_id)
+    return;
+  sl_prompt_queue_approval_changed(queue);
+  queue->approval_id = 0;
+  queue->approval_focused = 0;
+  queue->approval_preview_id = 0;
+}
+
 static void sl_prompt_queue_clear_raw(sl_prompt_queue_t *queue) {
   int i;
   if (!queue)
     return;
+  sl_prompt_queue_release_approval(queue, queue->approval_id);
   for (i = 0; i < queue->len; i++)
     free(queue->items[i].text);
   queue->len = 0;
   queue->editing_index = 0;
-  queue->approval_id = 0;
 }
 
 static int sl_prompt_queue_reserve(sl_prompt_queue_t *queue, int entries) {
@@ -421,12 +437,30 @@ static void sl_prompt_queue_restore_edit_order(sl_prompt_queue_t *queue) {
   queue->items[index] = entry;
 }
 
+void sl_prompt_queue_approval_changed(sl_prompt_queue_t *queue) {
+  ++queue->approval_epoch;
+  /* Inline review shares input with chat. A repaint is not evidence that
+   * the operator has seen a replacement and typed a new decision. */
+  if (queue->approval_focused && !queue->approval_review)
+    queue->draining_inline = 1;
+}
+
+static void sl_invalidate_approval(sl_prompt_queue_t *queue,
+                                   sl_prompt_id_t id) {
+  if (queue->approval_preview_id == id)
+    queue->approval_preview_id = 0;
+  if (queue->approval_id == id || sl_prompt_queue_approval_head(queue) == id)
+    sl_prompt_queue_approval_changed(queue);
+}
+
 static void sl_prompt_queue_finish_requeue(sl_prompt_queue_t *queue) {
   if (queue->editing.info.id)
     sl_prompt_queue_restore_edit_order(queue);
   if (queue->editing.info.held) {
     queue->approval_id = queue->editing.info.id;
     queue->approval_focused = 0;
+    if (strcmp(queue->editing.text, queue->items[queue->editing_index].text))
+      sl_invalidate_approval(queue, queue->approval_id);
   }
   sl_prompt_queue_finish_edit(queue);
 }
@@ -554,8 +588,7 @@ static void sl_prompt_queue_schedule(sl_impl_t *impl) {
 
 /* Approval order follows arrival identity, including an entry temporarily
  * removed for editing. Requeueing or inserting cannot bypass that decision. */
-static sl_prompt_id_t
-sl_prompt_queue_approval_head(const sl_prompt_queue_t *queue) {
+sl_prompt_id_t sl_prompt_queue_approval_head(const sl_prompt_queue_t *queue) {
   sl_prompt_id_t id = queue->editing.info.held ? queue->editing.info.id : 0;
   int i;
   if (queue->remote) {
@@ -596,20 +629,83 @@ static int sl_prompt_held_index(const sl_impl_t *impl, sl_prompt_id_t id) {
     return -1;
   for (i = 0; i < impl->prompt_queue.len; i++)
     if (impl->prompt_queue.items[i].info.id == head)
-      return i;
+      return sl_backend_withdrawing(impl, i) ? -1 : i;
   return -1;
 }
 
-/* Legacy approvals normally focus at an empty editing boundary. The explicit
- * review cycle can also focus its oldest item while a draft is present. */
-static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
-  if (!impl || !impl->active_readline ||
-      (impl->len && !(impl->prompt_queue.approval_review &&
-                      impl->prompt_queue.approval_focused)) ||
-      impl->prompt_queue.editing.info.id || impl->history_search_active ||
-      impl->bracketed_paste)
+static int sl_prompt_review_index(const sl_impl_t *impl, sl_prompt_id_t id) {
+  if (!impl || !impl->active_readline || impl->prompt_queue.editing.info.id ||
+      impl->history_search_active || impl->bracketed_paste)
     return -1;
   return sl_prompt_held_index(impl, id);
+}
+
+/* Alt-A visits the queue only after the last form. Zero means the next
+ * view is not a queue approval, even if a watch later supplies one. */
+static sl_prompt_id_t sl_next_review_approval(const sl_impl_t *impl) {
+  int index;
+  /* Alt-E owns queue input until its acquisition settles. Wrap among
+   * forms instead of reopening a dialog that cannot receive decisions. */
+  if (impl->approval_edit || (impl->forms && (!impl->form || impl->form->next)))
+    return 0;
+  index = sl_prompt_review_index(impl, 0);
+  return index < 0 ? 0 : impl->prompt_queue.items[index].info.id;
+}
+
+/* Zero asks the FIFO lookup for its next candidate. It can never identify
+ * the dialog that owns input, even if a watch just resolved its item. */
+static sl_prompt_id_t sl_modal_review_id(const sl_prompt_queue_t *queue) {
+  return queue->approval_review && queue->approval_focused ? queue->approval_id
+                                                           : 0;
+}
+
+/* Offer inline approvals at an empty editing boundary. Explicit review can
+ * keep a held item focused while the operator's draft is present. */
+static int sl_prompt_approval_index(const sl_impl_t *impl, sl_prompt_id_t id) {
+  if (impl && sl_backend_required_recovery(impl))
+    return -1;
+  if (impl && impl->len &&
+      (!id || id != sl_modal_review_id(&impl->prompt_queue)))
+    return -1;
+  return sl_prompt_review_index(impl, id);
+}
+
+static int sl_queue_reviewing(const sl_impl_t *impl) {
+  sl_prompt_id_t id = sl_modal_review_id(&impl->prompt_queue);
+  return id && sl_prompt_review_index(impl, id) >= 0;
+}
+
+static sl_prompt_id_t sl_review_input_owner(const sl_impl_t *impl,
+                                            int in_transcript) {
+  if (in_transcript || impl->approval_edit)
+    return 0;
+  return sl_modal_review_id(&impl->prompt_queue);
+}
+
+/* A host callback can replace or release the modal's item during a read
+ * or after polling. Buffered input still belongs to the original revision. */
+static void sl_check_review_owner(sl_impl_t *impl, sl_prompt_id_t owner,
+                                  unsigned long epoch) {
+  if (owner && (epoch != impl->prompt_queue.approval_epoch ||
+                owner != sl_modal_review_id(&impl->prompt_queue) ||
+                sl_prompt_review_index(impl, owner) < 0))
+    impl->draining_dialog = 1;
+}
+
+static int sl_review_target_changed(const sl_impl_t *impl, sl_prompt_id_t id,
+                                    unsigned long epoch) {
+  return id && (epoch != impl->prompt_queue.approval_epoch ||
+                sl_prompt_review_index(impl, id) < 0);
+}
+
+static void sl_focus_approval(sl_prompt_queue_t *queue, int index, int modal) {
+  /* Refocusing invalidates decisions, but Alt-E can edit the same revision
+   * before or after focus. */
+  ++queue->focus_epoch;
+  queue->approval_id = queue->items[index].info.id;
+  queue->approval_focused = 1;
+  queue->approval_review = modal;
+  queue->approval_reject = 0;
 }
 
 static char *sl_prompt_queue_deliver_raw(sl_prompt_queue_t *queue, int index) {
@@ -1187,9 +1283,32 @@ static tcflag_t sl_native_output_flags(tcflag_t flags) {
   return flags;
 }
 
+static int sl_paste_in_progress(const sl_impl_t *impl) {
+  return impl->paste_begin_prefix || impl->form_paste ||
+         impl->bracketed_paste || sl_backend_reading_paste(impl);
+}
+
+/* Keep eligible work scheduled while a paste finishes, including when
+ * the next prompt starts in the middle of a delimiter. */
+static int sl_prompt_queue_dispatch_index(const sl_impl_t *impl) {
+  if (impl->prompt_queue.editing.info.id || sl_paste_in_progress(impl))
+    return -1;
+  return sl_prompt_queue_first_queued(&impl->prompt_queue);
+}
+
+/* Ending a chat draft does not end a focused form's edit. An unfinished
+ * opener blocks focus changes, and closing the form drains its input. */
+static void sl_finish_chat_paste(sl_impl_t *impl) {
+  if (impl->bracketed_paste || (impl->paste_begin_prefix && !impl->form)) {
+    impl->bracketed_paste = 0;
+    impl->form_paste = SL_FORM_PASTE_DISCARD;
+  }
+}
+
 static int sl_enable_raw(sl_t *self) {
   sl_impl_t *impl;
   struct termios raw, output;
+  int preserve_input;
   impl = sl_impl(self);
   if (!impl)
     return -1;
@@ -1221,10 +1340,11 @@ static int sl_enable_raw(sl_t *self) {
     return -1;
   }
   impl->raw_active = 1;
-  if (sl_tty_setattr(impl->input_fd,
-                     impl->terminal_active || impl->terminal_recovery_pending
-                         ? TCSANOW
-                         : TCSAFLUSH,
+  /* A paste or focus request can outlive a read. The current view must
+   * finish its buffered input before focus changes. */
+  preserve_input = impl->terminal_active || impl->terminal_recovery_pending ||
+                   impl->form_focus_pending || sl_paste_in_progress(impl);
+  if (sl_tty_setattr(impl->input_fd, preserve_input ? TCSANOW : TCSAFLUSH,
                      &raw) != 0) {
     sl_disable_raw(self);
     sl_set_error(self, "failed to enable terminal raw mode");
@@ -1748,6 +1868,15 @@ static int sl_cancel_prompt_simulation_method(sl_t *self) {
   return SL_OK;
 }
 
+/* Check ownership both when scheduling and before each simulated key.
+ * A pending request alone does not take input away from chat. */
+static int sl_prompt_simulation_blocked(sl_t *self) {
+  sl_impl_t *impl = sl_impl(self);
+  return impl->history_search_active || impl->prompt_queue.editing.info.id ||
+         sl_image_pending(impl) || sl_paste_in_progress(impl) || impl->form ||
+         sl_queue_reviewing(impl) || sl_transcript_visible(self);
+}
+
 static int
 sl_simulate_prompt_method(sl_t *self, const char *text,
                           const sl_prompt_simulation_options_t *options) {
@@ -1770,11 +1899,8 @@ sl_simulate_prompt_method(sl_t *self, const char *text,
        (!sl_prompt_queue_enabled(impl) ||
         impl->prompt_queue.keys.submit_or_promote_newest == SL_KEY_NONE)))
     return SL_ERROR_UNSUPPORTED;
-  if (impl->len || impl->prompt_simulation.text ||
-      impl->history_search_active || impl->prompt_queue.editing.info.id ||
-      sl_image_pending(impl) || impl->terminal_active ||
-      impl->readline_suspended || impl->bracketed_paste ||
-      sl_transcript_visible(self))
+  if (impl->len || impl->prompt_simulation.text || impl->terminal_active ||
+      impl->readline_suspended || sl_prompt_simulation_blocked(self))
     return SL_ERROR_NOT_READY;
   now = sl_queue_display_now();
   if (now < 0)
@@ -1801,9 +1927,7 @@ static int sl_prompt_simulation_key(sl_t *self, int key) {
   if (!impl->prompt_simulation.text)
     return key;
   if (impl->prompt_simulation.revision != impl->draft_revision ||
-      impl->cursor != impl->len || impl->history_search_active ||
-      impl->prompt_queue.editing.info.id || sl_image_pending(impl) ||
-      impl->bracketed_paste || sl_transcript_visible(self)) {
+      impl->cursor != impl->len || sl_prompt_simulation_blocked(self)) {
     (void)sl_cancel_prompt_simulation_method(self);
     return key;
   }
@@ -2698,6 +2822,8 @@ static void sl_render_store_clear(sl_impl_t *impl) {
   impl->rendered_cols = NULL;
   impl->rendered_cap = 0;
   impl->rendered_rows = 0;
+  impl->rendered_dialog = 0;
+  impl->resize_deadline = 0;
   impl->prompt_queue.display_visible = 0;
   impl->rendered_editor_first = 0;
   impl->rendered_cursor_row = 0;
@@ -2766,6 +2892,7 @@ static int sl_render_store_update(sl_impl_t *impl, sl_render_t *render,
     impl->rendered_cols[i] = 0;
   }
   impl->rendered_rows = row_count;
+  impl->rendered_dialog = render->dialog;
   impl->rendered_editor_first = render->editor_first - first_row;
   if (impl->rendered_editor_first < 0)
     impl->rendered_editor_first = 0;
@@ -2786,13 +2913,13 @@ static size_t sl_ansi_sequence_len(const char *text, size_t len, size_t pos);
  * whole when it meets the new right margin. */
 static int sl_render_reflow_row(const char *text, size_t len, int width,
                                 int cursor_col, int *cursor_row,
-                                int *cursor_column) {
+                                int *cursor_column, int *carry) {
   size_t pos = 0;
-  int rows = 1, col = 0, cells_seen = 0;
+  int rows = 1, col = carry ? *carry : 0, cells_seen = 0;
   if (cursor_row)
-    *cursor_row = 0;
+    *cursor_row = col == width;
   if (cursor_column)
-    *cursor_column = 0;
+    *cursor_column = col == width ? 0 : col;
   while (pos < len) {
     size_t step = sl_ansi_sequence_len(text, len, pos);
     int cells;
@@ -2816,6 +2943,8 @@ static int sl_render_reflow_row(const char *text, size_t len, int width,
     }
     pos += step;
   }
+  if (carry)
+    *carry = col;
   /* Trailing style escapes and a cursor just beyond the text do not create
    * a physical row. The terminal clamps that cursor to the rightmost cell. */
   if (cursor_row && *cursor_row >= rows) {
@@ -2824,6 +2953,11 @@ static int sl_render_reflow_row(const char *text, size_t len, int width,
       *cursor_column = width - 1;
   }
   return rows;
+}
+
+static int sl_render_joined_dialog(const sl_impl_t *impl) {
+  /* The relative readline renderer uses explicit line breaks. */
+  return impl->rendered_dialog && impl->rendered_top_row >= 0;
 }
 
 static void sl_render_reflow_geometry(sl_impl_t *impl, int width, int *span,
@@ -2837,7 +2971,8 @@ static void sl_render_reflow_geometry(sl_impl_t *impl, int width, int *span,
       source->rows ? source->cursor_col : impl->rendered_cursor_col;
   int source_editor_first =
       source->rows ? source->editor_first : impl->rendered_editor_first;
-  int i;
+  int i, carry = 0;
+  int joined = sl_render_joined_dialog(impl);
   *span = *offset = 0;
   *column = *editor_offset = 0;
   for (i = 0; i < source_rows; i++) {
@@ -2845,21 +2980,25 @@ static void sl_render_reflow_geometry(sl_impl_t *impl, int width, int *span,
         source->rows ? source->lines[i] : impl->rendered_lines[i];
     size_t len = source->rows ? source->lens[i] : impl->rendered_lens[i];
     int cols = source->rows ? source->cols[i] : impl->rendered_cols[i];
-    int cursor_row = 0;
+    /* A soft-wrapped row starts in the last physical row of its
+     * predecessor, at the column left by its last cluster. */
+    int start = *span - (joined && i > 0);
+    int cursor_row = 0, start_col = carry;
     int rows =
         cols == INT_MAX
             ? 1
             : sl_render_reflow_row(line, len, width, source_cursor_col,
                                    i == source_cursor_row ? &cursor_row : NULL,
-                                   i == source_cursor_row ? column : NULL);
-    *span += rows;
-    if (i < source_cursor_row)
-      *offset += rows;
+                                   i == source_cursor_row ? column : NULL,
+                                   joined ? &carry : NULL);
+    *span = start + rows;
     if (i == source_cursor_row)
-      *offset += cursor_row;
-    if (i < source_editor_first)
-      *editor_offset += rows;
+      *offset = start + cursor_row;
+    if (i == source_editor_first)
+      *editor_offset = start + (start_col == width);
   }
+  if (source_editor_first >= source_rows)
+    *editor_offset = *span;
 }
 
 /* Retain unchanged physical prompt rows after native width reflow. Only
@@ -2873,7 +3012,7 @@ static int sl_render_store_reflow(sl_impl_t *impl, int width, int height,
   int *cols;
   int start = top < 0 ? -top : 0;
   int rows = span - start;
-  int offset = 0, i;
+  int offset = 0, i, reusable;
   sl_reflow_frame_t *source = &impl->reflow_frame;
   if (rows > height - (top > 0 ? top : 0))
     rows = height - (top > 0 ? top : 0);
@@ -2909,11 +3048,13 @@ static int sl_render_store_reflow(sl_impl_t *impl, int width, int height,
   impl->rendered_lens = lens;
   impl->rendered_cols = cols;
   impl->rendered_cap = impl->rendered_rows = rows;
-  for (i = 0; i < source->rows; i++) {
+  /* A rewrapped dialog has no independently reusable physical rows. */
+  reusable = sl_render_joined_dialog(impl) ? 0 : source->rows;
+  for (i = 0; i < reusable; i++) {
     int count = source->cols[i] == INT_MAX
                     ? 1
                     : sl_render_reflow_row(source->lines[i], source->lens[i],
-                                           width, 0, NULL, NULL);
+                                           width, 0, NULL, NULL, NULL);
     int target = offset - start;
     if (count < 1)
       count = 1;
@@ -2937,7 +3078,7 @@ static int sl_render_store_reflow(sl_impl_t *impl, int width, int height,
 
 static int sl_row_equal(sl_impl_t *impl, sl_render_t *render, int row,
                         int render_row) {
-  if (impl->render_reset)
+  if (render->reset || impl->rendered_dialog != render->dialog)
     return 0;
   if (row >= impl->rendered_rows || render_row >= render->count)
     return 0;
@@ -3252,14 +3393,17 @@ static int sl_render_queue_text(sl_render_t *render, const char *text,
 static const char sl_dialog_background[] = "\033[48;2;30;30;30m";
 static const char sl_dialog_selection[] = "\033[48;2;60;60;60m";
 
-static int sl_dialog_fill(sl_row_t *row, int width, int scrollback) {
+static int sl_dialog_fill(sl_row_t *row, int width) {
   static const char spaces[] =
       "                                                                ";
+  /* VTE reflows a colored erase-to-end while tmux can trim it. Paint
+   * the background as cells so the terminal and retained frame agree
+   * on the extent of every row, including blank separators. */
+  if (row->cols >= width)
+    return sl_row_append(row, "\033[0m", 4);
   if (sl_row_append(row, sl_dialog_background,
                     sizeof(sl_dialog_background) - 1) != 0)
     return -1;
-  if (!scrollback)
-    return sl_row_append(row, "\033[K\033[0m", 7);
   while (row->cols < width) {
     int cells = width - row->cols;
     if (cells > (int)sizeof(spaces) - 1)
@@ -3270,20 +3414,21 @@ static int sl_dialog_fill(sl_row_t *row, int width, int scrollback) {
   return sl_row_append(row, "\033[0m", 4);
 }
 
-static int sl_queue_reviewing(const sl_impl_t *impl) {
-  return impl->prompt_queue.approval_review &&
-         impl->prompt_queue.approval_focused &&
-         sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0;
-}
-
 static const sl_form_field_t *sl_dialog_field(const sl_form_live_t *form) {
   return form && form->focus && form->focus <= form->request->field_count
              ? &form->request->fields[form->field]
              : NULL;
 }
 
-static const char *sl_review_editor_prompt(sl_impl_t *impl,
-                                           const char *prompt) {
+static int sl_dialog_presets(const sl_form_live_t *form) {
+  const sl_form_field_t *field = sl_dialog_field(form);
+  return field && field->type == SL_FORM_TEXT && field->option_count;
+}
+
+static const char *sl_review_editor_prompt(sl_impl_t *impl, const char *prompt,
+                                           int width) {
+  if (sl_dialog_presets(impl->form) && width >= 10)
+    return sl_form_editing(impl->form) ? "? (●) " : "? ( ) ";
   return impl->form || sl_queue_reviewing(impl) ? "? " : prompt;
 }
 
@@ -3314,6 +3459,8 @@ typedef struct {
   const char *title, *text;
   size_t remaining;
   int question;
+  const sl_form_field_t *presets;
+  size_t option, offset, selected;
   char heading_style[48], text_style[48];
 } sl_dialog_text_t;
 
@@ -3323,8 +3470,14 @@ static int sl_dialog_text_init(sl_impl_t *impl, sl_dialog_text_t *body,
   memset(body, 0, sizeof(*body));
   if (form) {
     body->question = sl_form_answer_action(form->request) != NULL;
-    if (body->question)
+    if (body->question) {
       sl_form_prepare_question(form, width > 4 ? width - 4 : width);
+      if (form->request->fields[0].option_count) {
+        body->presets = form->request->fields;
+        body->selected =
+            form->focus == 1 ? form->option : body->presets->option_count;
+      }
+    }
     body->title = body->question ? NULL : form->request->source;
     body->text =
         form->question_text ? form->question_text : form->request->message;
@@ -3352,8 +3505,8 @@ static int sl_dialog_row_style(sl_row_t *row, const char *style, int indent) {
          sl_row_append_cells(row, "  ", (size_t)indent, indent);
 }
 
-static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row, int width,
-                              int scrollback) {
+static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row,
+                              int width) {
   int indent = width > 4 ? 2 : 0;
   if (body->title) {
     if (sl_dialog_row_style(row, body->heading_style, indent) != 0 ||
@@ -3375,7 +3528,66 @@ static int sl_dialog_body_row(sl_dialog_text_t *body, sl_row_t *row, int width,
     body->remaining -= used;
     body->question = 0;
   }
-  return sl_dialog_fill(row, width, scrollback);
+  return 0;
+}
+
+/* Wrap each answer independently, with continuation lines aligned to the
+ * first word. Scrollback carries the choices without a stale selection. */
+static int sl_dialog_preset_row(sl_dialog_text_t *body, sl_row_t *row,
+                                int width, int scrollback) {
+  const char *label = body->presets->options[body->option].label;
+  const char *text = label + body->offset;
+  int active = !scrollback && body->option == body->selected;
+  int indent = width >= 10 ? 6 : width > 2 ? 2 : 0;
+  size_t used = 0;
+  if (sl_dialog_row_style(row, active ? body->heading_style : body->text_style,
+                          0))
+    return -1;
+  if (indent) {
+    const char *prefix = body->offset  ? (indent == 6 ? "      " : "  ")
+                         : indent == 6 ? (active ? "  (●) " : "  ( ) ")
+                                       : (active ? "● " : "○ ");
+    if (sl_row_append_cells(row, prefix, strlen(prefix), indent))
+      return -1;
+  }
+  if ((active && sl_row_append(row, "\033[1m", 4)) ||
+      sl_queue_row_append_span(row, text, strlen(text),
+                               width - indent - (indent == 6 ? 2 : 0), "",
+                               &used, 1))
+    return -1;
+  if (text[used] == '\n')
+    ++used;
+  body->offset += used;
+  if (!text[used]) {
+    ++body->option;
+    body->offset = 0;
+  }
+  return 0;
+}
+
+/* Reserve room for the list before laying out a long question. On a short
+ * terminal keep the selected answer in view, starting at a whole option. */
+static int sl_dialog_preset_window(sl_dialog_text_t *body, int width,
+                                   int limit) {
+  sl_dialog_text_t probe = *body;
+  size_t count = body->presets->option_count;
+  size_t active = body->selected < count ? body->selected : count - 1;
+  int rows = 0;
+  if (limit <= 0)
+    return 0;
+  while (probe.option < count && rows < limit) {
+    sl_row_t row = {0};
+    int result = sl_dialog_preset_row(&probe, &row, width, 0);
+    free(row.text);
+    if (result)
+      return -1;
+    ++rows;
+    if (rows == limit && probe.option <= active && body->option != active) {
+      body->option = active;
+      break;
+    }
+  }
+  return rows;
 }
 
 static int sl_dialog_line(sl_render_t *render, const char *text,
@@ -3385,19 +3597,48 @@ static int sl_dialog_line(sl_render_t *render, const char *text,
     return -1;
   row = &render->rows[render->count - 1];
   return sl_dialog_row_style(row, style, indent) ||
-         sl_queue_row_append_preview(row, text, render->width - indent, "") ||
-         sl_dialog_fill(row, render->width, 0);
+         sl_queue_row_append_preview(row, text, render->width - indent, "");
 }
 
-static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *keys,
+static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *controls,
                           int width, int overflow) {
   static const char above[] = "  Full text above";
-  int key_width = sl_text_width(keys, strlen(keys));
+  const sl_form_live_t *form = impl->form;
+  int presets = sl_dialog_presets(form);
+  int cancel = form && form->cancel;
+  int decline = presets && form->button_count;
+  char keys[192];
+  const char *navigation = "Alt+A next · ";
+  const char *back = " · Esc chat";
+  const char *move = presets ? "↑/↓ or Ctrl+P/N move · " : "";
+  int key_width;
   int left;
   char style[48];
-  if (key_width > width - 2) {
-    keys = "Alt+A next · Esc chat";
+  /* Drop redundant navigation hints before hiding an available action. */
+  for (;;) {
+    (void)snprintf(keys, sizeof(keys), "%s%s%s%s%s%s", navigation, move,
+                   controls, decline ? " · Alt+D decline" : "",
+                   cancel ? " · Alt+C cancel" : "", back);
     key_width = sl_text_width(keys, strlen(keys));
+    if (key_width <= width - 2)
+      break;
+    if (presets && *move) {
+      move = "↑/↓ move · ";
+      presets = 0;
+    } else if (*navigation)
+      navigation = "";
+    else if (*back)
+      back = "";
+    else if (*move)
+      move = "";
+    else {
+      const char *compact = cancel    ? "Alt+C cancel"
+                            : decline ? "Alt+D decline"
+                                      : "Alt+A next · Esc chat";
+      (void)snprintf(keys, sizeof(keys), "%s", compact);
+      key_width = sl_text_width(keys, strlen(keys));
+      break;
+    }
   }
   left = width - key_width - 2;
   if (sl_dialog_accent(impl, SL_THEME_COLOR_ELEMENT_2, style, sizeof(style)) ||
@@ -3410,8 +3651,7 @@ static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *keys,
   while (row->cols < left)
     if (sl_row_append_cells(row, " ", 1, 1) != 0)
       return -1;
-  return sl_queue_row_append_preview(row, keys, width - row->cols, "") ||
-         sl_dialog_fill(row, width, 0);
+  return sl_queue_row_append_preview(row, keys, width - row->cols, "");
 }
 
 static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
@@ -3421,7 +3661,7 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
   const char *keys, *detail = form ? form->error : NULL;
   int width = render->width;
   int available = sl_terminal_height(impl) - 2;
-  int overflow, header = available > 1;
+  int overflow, header = available > 1, preset_rows = 0;
   char label[300];
   if (sl_dialog_text_init(impl, &body, width) != 0)
     return -1;
@@ -3432,21 +3672,36 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
                    field->required ? " *" : "");
     detail = label;
   }
-  if (field && sl_form_editing(form))
-    keys = body.question ? "Alt+A next · Enter send · Esc chat"
-                         : "Alt+A next · Enter/Tab next · Esc chat";
+  if (sl_dialog_presets(form))
+    keys = "Enter send";
+  else if (body.presets)
+    keys = "h/l move · x choose · Tab answers";
+  else if (field && sl_form_editing(form))
+    keys = body.question ? "Enter send" : "Enter/Tab next";
   else if (field)
-    keys = "Alt+A next · h/l move · Space select · Tab next · Esc chat";
+    keys = "h/l move · Space select · Tab next";
   else if (form && form->request->field_count)
-    keys = "Alt+A next · h/l move · x choose · Tab next · Esc chat";
+    keys = "h/l move · x choose · Tab next";
   else
-    keys = "Alt+A next · h/l move · x choose · Esc chat";
+    keys = "h/l move · x choose";
+  if (body.presets)
+    header = available > 2 + (detail != NULL);
   if (header && sl_render_new_row_at(render, 0, 0) != 0)
     return -1;
   available -= render->count + 1 + (detail != NULL);
+  if (body.presets) {
+    /* Even a single-row viewport needs the selected answer. The cursor
+     * pages it into view ahead of the inactive write-in editor. */
+    if (available < 1 && body.selected < body.presets->option_count)
+      available = 1;
+    preset_rows = sl_dialog_preset_window(&body, width, available);
+    if (preset_rows < 0)
+      return -1;
+    available -= preset_rows;
+  }
   if (available > 3 && body.title) {
     if (sl_render_new_row_at(render, 0, 0) != 0 ||
-        sl_dialog_body_row(&body, &render->rows[render->count - 1], width, 0) !=
+        sl_dialog_body_row(&body, &render->rows[render->count - 1], width) !=
             0 ||
         sl_dialog_line(render, "", "", 0) != 0)
       return -1;
@@ -3454,18 +3709,26 @@ static int sl_render_dialog(sl_impl_t *impl, sl_render_t *render) {
   }
   while (available > 0 && (body.title || body.remaining)) {
     if (sl_render_new_row_at(render, 0, 0) != 0 ||
-        sl_dialog_body_row(&body, &render->rows[render->count - 1], width, 0) !=
-            0)
+        sl_dialog_body_row(&body, &render->rows[render->count - 1], width) != 0)
       return -1;
     --available;
   }
-  overflow = body.title != NULL || body.remaining != 0;
+  overflow = body.title != NULL || body.remaining != 0 || body.option != 0;
+  if (available > 0 && sl_dialog_line(render, "", "", 0) != 0)
+    return -1;
+  while (preset_rows-- > 0 && body.option < body.presets->option_count) {
+    if (body.option == body.selected && !body.offset)
+      render->preset_cursor = render->count + 1;
+    if (sl_render_new_row_at(render, 0, 0) ||
+        sl_dialog_preset_row(&body, &render->rows[render->count - 1], width, 0))
+      return -1;
+  }
+  if (body.presets && body.option < body.presets->option_count)
+    overflow = 1;
   if (form)
     form->overflow = overflow;
   else
     impl->prompt_queue.approval_overflow = overflow;
-  if (available > 0 && sl_dialog_line(render, "", "", 0) != 0)
-    return -1;
   if (detail && render->count + 1 < sl_terminal_height(impl) - 2 &&
       sl_dialog_line(render, detail, body.heading_style, width > 2 ? 2 : 0) !=
           0)
@@ -3493,11 +3756,17 @@ static int sl_dialog_export_row(sl_t *self, void *context, const char **bytes,
   free(preview->row.text);
   memset(&preview->row, 0, sizeof(preview->row));
   *length = 0;
-  if (!preview->body.title && !preview->body.remaining)
+  if (preview->body.title || preview->body.remaining) {
+    if (sl_dialog_body_row(&preview->body, &preview->row, preview->width))
+      return SL_ERROR_NOMEM;
+  } else if (preview->body.presets &&
+             preview->body.option < preview->body.presets->option_count) {
+    if (sl_dialog_preset_row(&preview->body, &preview->row, preview->width, 1))
+      return SL_ERROR_NOMEM;
+  } else
     return SL_OK;
-  if (sl_dialog_body_row(&preview->body, &preview->row, preview->width, 1) !=
-          0 ||
-      sl_row_append(&preview->row, "\n", 1) != 0)
+  if (sl_dialog_fill(&preview->row, preview->width) ||
+      sl_row_append(&preview->row, "\n", 1))
     return SL_ERROR_NOMEM;
   *bytes = preview->row.text;
   *length = preview->row.len;
@@ -3585,7 +3854,6 @@ static int sl_render_dialog_buttons(sl_impl_t *impl, sl_row_t *row, int width) {
       {"reject", "Reject", SL_FORM_DECLINE}};
   sl_form_live_t *form = impl->form;
   const sl_form_field_t *field = sl_dialog_field(form);
-  const sl_form_action_t *actions = queue_actions;
   size_t count = 2, i, active = (size_t)impl->prompt_queue.approval_reject;
   int total = 0;
   char body_style[48], focus_style[48];
@@ -3597,20 +3865,23 @@ static int sl_render_dialog_buttons(sl_impl_t *impl, sl_row_t *row, int width) {
     count = field->type == SL_FORM_BOOLEAN ? 3 : field->option_count + 1;
     active = form->option;
   } else if (form) {
-    actions = sl_form_actions(form->request, &count);
+    count = form->button_count;
     active = form->focus - form->request->field_count - 1;
   }
   for (i = 0; i < count; ++i) {
     const char *value;
-    const char *label =
-        field ? sl_dialog_option(field, i, &value) : actions[i].label;
+    const char *label = field  ? sl_dialog_option(field, i, &value)
+                        : form ? form->buttons[i]->label
+                               : queue_actions[i].label;
     total += sl_text_width(label, strlen(label)) + (field ? 8 : 6);
   }
   for (i = total - 2 > width - row->cols ? active : 0;
        i < count && row->cols < width; ++i) {
     const char *value, *label, *opening = "[ ";
     int available, cells;
-    label = field ? sl_dialog_option(field, i, &value) : actions[i].label;
+    label = field  ? sl_dialog_option(field, i, &value)
+            : form ? form->buttons[i]->label
+                   : queue_actions[i].label;
     if (field &&
         (*value ? sl_form_contains_option(form->values[form->field], value)
                 : !*form->values[form->field]))
@@ -4122,6 +4393,7 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
   int focused;
   char summary[64];
   char backend_notice[192];
+  const char *approval_notice;
   int64_t now;
   impl = sl_impl(self);
   if (!impl || !render)
@@ -4145,15 +4417,20 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
                                     backend_notice, width, style) != 0)
       return -1;
   }
+  approval_notice = sl_backend_approval_notice(impl);
+  if (approval_notice &&
+      sl_render_queue_text(render, approval_notice, width, "  ", style, 0) != 0)
+    return -1;
   if (queue->len == 0 && !queue->editing.info.id)
     return 0;
   held = 0;
   for (i = 0; i < queue->len; i++)
-    held += queue->items[i].info.held != 0;
+    held += queue->items[i].info.held && !sl_backend_withdrawing(impl, i);
   (void)snprintf(summary, sizeof(summary), "%d %s", held,
                  held == 1 ? "approval" : "awaiting approval");
-  approval =
-      queue->approval_id ? sl_prompt_held_index(impl, queue->approval_id) : -1;
+  approval = queue->approval_id && !sl_backend_required_recovery(impl)
+                 ? sl_prompt_held_index(impl, queue->approval_id)
+                 : -1;
   focused = queue->approval_focused &&
             sl_prompt_approval_index(impl, queue->approval_id) >= 0;
   if (queue->editing.info.id) {
@@ -4185,7 +4462,7 @@ static int sl_render_append_queue_panel(sl_t *self, sl_render_t *render,
     const char *entry_prefix;
     int prefix_width;
     sl_row_t *row;
-    if (queue->items[i].info.held)
+    if (queue->items[i].info.held || sl_backend_withdrawing(impl, i))
       continue;
     if (!sl_queue_display_ready(impl, queue->items[i].display_started, now,
                                 &render->queue_deadline))
@@ -4257,7 +4534,7 @@ static int sl_render_project_input(sl_t *self, sl_render_t *render) {
   sl_completion_match_t match;
   const sl_completion_item_t *item;
   size_t prefix, overlap = 0, length, at;
-  if (sl_form_editing(impl->form)) {
+  if (sl_form_editing(impl->form) || sl_dialog_presets(impl->form)) {
     sl_form_live_t *form = impl->form;
     render->input = form->values[form->field];
     render->input_len = strlen(render->input);
@@ -4363,18 +4640,20 @@ static int sl_render_layout(sl_t *self, const char *prompt,
   impl = sl_impl(self);
   if (!impl)
     return -1;
-  width = sl_terminal_width(impl);
+  render->columns = sl_terminal_columns(impl);
+  width = sl_wrap_width(impl, render->columns);
   if (width < 1)
     width = 1;
   render->width = width;
-  if (impl->form || sl_queue_reviewing(impl)) {
+  render->dialog = impl->form || sl_queue_reviewing(impl);
+  if (render->dialog) {
     if (sl_render_dialog(impl, render) != 0)
       return -1;
   } else if (sl_render_append_queue_panel(self, render, width) != 0 ||
              sl_render_append_status_message(self, render, width) != 0 ||
              sl_render_append_statusline(self, render, width) != 0)
     return -1;
-  prompt = sl_review_editor_prompt(impl, prompt);
+  prompt = sl_review_editor_prompt(impl, prompt, render->width);
   /* A search query is persistent chrome, not part of the scrollable result.
    * Keeping it on one bounded row also handles a query as wide as the PTY. */
   if (!impl->form && impl->history_search_active && prompt) {
@@ -4637,12 +4916,17 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
   char input_style[32];
   char dialog_input[48], question_prompt[48];
   const char *prompt_style = sl_prompt_theme_style(impl->prompt_theme);
-  int modal = impl->form || sl_queue_reviewing(impl);
+  int modal = render->dialog;
   const char *background = modal ? sl_dialog_background : "";
-  int buttons =
-      (impl->form && !sl_form_editing(impl->form)) || sl_queue_reviewing(impl);
+  int presets = sl_dialog_presets(impl->form);
+  int buttons = (impl->form && !presets && !sl_form_editing(impl->form)) ||
+                sl_queue_reviewing(impl);
   int i;
-  prompt = sl_review_editor_prompt(impl, prompt);
+  prompt = sl_review_editor_prompt(impl, prompt, render->width);
+  if (render->preset_cursor) {
+    render->cursor_row = render->preset_cursor - 1;
+    render->cursor_col = render->width >= 10 ? 3 : 0;
+  }
   if (!impl->form && impl->history_search_active)
     prompt = "";
   if (sl_prompt_input_style(impl, input_style, sizeof(input_style)) != 0)
@@ -4650,7 +4934,7 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
   if (modal &&
       sl_dialog_body_style(impl, dialog_input, sizeof(dialog_input)) != 0)
     return -1;
-  if (modal && prompt && !strcmp(prompt, "? ")) {
+  if (modal && prompt && !strncmp(prompt, "? ", 2)) {
     if (sl_dialog_accent(impl, SL_THEME_COLOR_ELEMENT_0, question_prompt,
                          sizeof(question_prompt)) != 0)
       return -1;
@@ -4683,9 +4967,11 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
       return -1;
     if (modal && sl_row_append(row, dialog_input, strlen(dialog_input)) != 0)
       return -1;
+    if (presets && !render->input_len)
+      return sl_queue_row_append_preview(row, "Other…",
+                                         render->width - row->cols, "");
     if (buttons)
-      return sl_render_dialog_buttons(impl, row, render->width) ||
-             sl_dialog_fill(row, render->width, 0);
+      return sl_render_dialog_buttons(impl, row, render->width);
     if (sl_row_append(row, input_style, strlen(input_style)) != 0)
       return -1;
     while (pos < row->text_end) {
@@ -4722,8 +5008,6 @@ static int sl_render_paint_editor(sl_t *self, const char *prompt,
       return -1;
     if (row->cols != indent)
       return -1;
-    if (modal && sl_dialog_fill(row, render->width, 0))
-      return -1;
   }
   return 0;
 }
@@ -4749,15 +5033,21 @@ static int sl_native_reconcile_rendered_frame(sl_t *self, int width, int height,
   if (!height_only)
     sl_render_reflow_geometry(impl, width, &span, &offset, &column,
                               &editor_offset);
+  /* Reflow can move the painted tail of the last row below the caret.
+   * Use the live cursor as the anchor whenever rows follow it. */
   replace_frame = repaint && impl->active_prompt &&
                   impl->rendered_cursor_valid &&
-                  old_offset < impl->rendered_rows - 1;
+                  (old_offset < impl->rendered_rows - 1 ||
+                   (impl->rendered_dialog && offset < span - 1));
   {
     int line_rows = sl_surface_native_reflow_rows(impl->output_surface, width);
     int top = impl->rendered_top_row + line_rows;
     int space =
         height - impl->rendered_height - line_rows - (offset - old_offset);
-    int available = height - 1 - (top + offset);
+    /* A dialog kept on screen during resize can wrap past its caret.
+     * Reserve its entire painted tail before addressing producer output. */
+    int last_row = impl->resize_deadline ? span - 1 : offset;
+    int available = height - 1 - (top + last_row);
     /* Native reflow adds rows before the prompt. The terminal can restore
      * history into the space revealed by growth or row contraction. */
     if (height < impl->rendered_height) {
@@ -4793,8 +5083,8 @@ static int sl_native_reconcile_rendered_frame(sl_t *self, int width, int height,
           return -1;
       }
     }
-    if (top + offset >= height)
-      top -= top + offset - height + 1;
+    if (top + last_row >= height)
+      top = height - 1 - last_row;
     if (replace_frame) {
       int fd = impl->output_fd;
       int rows = sl_output_prompt_rows(impl);
@@ -4822,6 +5112,10 @@ static int sl_native_reconcile_rendered_frame(sl_t *self, int width, int height,
     return -1;
   impl->rendered_height = height;
   impl->rendered_cursor_valid = 0;
+  /* During a resize burst, reserve the cells the terminal has reflowed.
+   * The settled dialog layout will set its own height on the next paint. */
+  if (impl->resize_deadline)
+    impl->native_prompt_rows = height - impl->rendered_top_row;
   /* Retained rows can sit above the bottom after sparse viewport growth.
    * The producer's margins must still exclude their actual cells. */
   if (sl_output_surface_reconcile(
@@ -4897,7 +5191,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     return -1;
   if (sl_prompt_input_style(impl, input_style, sizeof(input_style)) != 0)
     return -1;
-  dialog = impl->form || sl_queue_reviewing(impl);
+  dialog = render->dialog;
   input_styled = input_style[0] != '\0' || dialog;
   if (ioctl(impl->output_fd, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 &&
       size.ws_row > 0) {
@@ -4907,7 +5201,9 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     height = sl_terminal_height(impl);
     width = sl_terminal_columns(impl);
   }
-  if (render->width != sl_wrap_width(impl, width))
+  /* Even at a fixed wrap width, dialog padding reaches the physical edge. */
+  if (render->width != sl_wrap_width(impl, width) ||
+      (dialog && render->columns != width))
     return 1;
   /* Stream creation must page the frame before its surface exists. */
   if (impl->output_stream_active ||
@@ -4923,7 +5219,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     if (result != 0)
       return result;
     if (dialog)
-      impl->render_reset = 1;
+      render->reset = 1;
   }
   if (impl->auto_scroll_pinned && !impl->output_stream_active &&
       !impl->output_surface && impl->rendered_rows > 0 &&
@@ -4978,7 +5274,7 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
       return -1;
     }
   }
-  if (impl->render_reset) {
+  if (render->reset) {
     if (sl_surface_is_native(impl->output_surface)) {
       if (sl_surface_native_restore_region(impl->output_surface) != 0)
         return -1;
@@ -5003,6 +5299,10 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
   }
   old_rows = impl->rendered_rows;
   old_top = impl->rendered_top_row;
+  /* Keep the dialog one soft-wrapped line. Hard breaks between full-width
+   * rows would double its height even on a one-column shrink. */
+  if (dialog && (old_rows != visible || old_top != top))
+    render->reset = 1;
   current_row = impl->rendered_cursor_valid && old_rows > 0 && old_top == top
                     ? impl->rendered_cursor_row
                     : -1;
@@ -5026,13 +5326,13 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
     old_row = top + i - old_top;
     if (old_row < 0 || old_row >= old_rows ||
         !sl_row_equal(impl, render, old_row, render_row)) {
+      int erase = render->reset || old_row < 0 || old_row >= old_rows ||
+                  (impl->rendered_dialog && !dialog) ||
+                  impl->rendered_cols[old_row] > render->rows[render_row].cols;
       patch_row = 0;
       prefix_len = 0;
       prefix_col = 0;
-      if (!impl->render_reset && !input_styled && old_row >= 0 &&
-          old_row < old_rows &&
-          impl->rendered_cols[old_row] <= render->rows[render_row].cols &&
-          render_row >= render->editor_first) {
+      if (!erase && !input_styled && render_row >= render->editor_first) {
         prefix_len = sl_row_shared_prefix(
             impl->rendered_lines[old_row], impl->rendered_lens[old_row],
             render->rows[render_row].text, render->rows[render_row].len);
@@ -5043,12 +5343,10 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
         }
       }
       if (!patch_row) {
-        if (sl_write_frame_cursor(impl, height, top + i, 0) != 0)
+        if (!(dialog && i && current_row == i - 1 && current_col == width) &&
+            sl_write_frame_cursor(impl, height, top + i, 0) != 0)
           rc = -1;
-        if (rc == 0 &&
-            (impl->render_reset || old_row < 0 || old_row >= old_rows ||
-             impl->rendered_cols[old_row] > render->rows[render_row].cols) &&
-            sl_clear_prompt_row(impl) != 0)
+        if (rc == 0 && !dialog && erase && sl_clear_prompt_row(impl) != 0)
           rc = -1;
         if (rc == 0 && render->rows[render_row].len > 0 &&
             sl_write_all(impl->output_fd, render->rows[render_row].text,
@@ -5069,9 +5367,8 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
         current_row = i;
         current_col = render->rows[render_row].cols;
       }
-      if (rc == 0 && !dialog &&
-          (impl->render_reset || old_row < 0 || old_row >= old_rows ||
-           impl->rendered_cols[old_row] > render->rows[render_row].cols) &&
+      /* At the right margin an erase would include the last printed cell. */
+      if (rc == 0 && !dialog && erase && current_col < width &&
           sl_clear_prompt_tail(impl) != 0)
         rc = -1;
     }
@@ -5108,7 +5405,16 @@ static int sl_render_apply_absolute(sl_t *self, sl_render_t *render) {
   return rc;
 }
 
-static int sl_render_apply(sl_t *self, const char *prompt) {
+static void sl_frame_rendered(sl_impl_t *impl, const sl_render_t *render) {
+  sl_prompt_queue_t *queue = &impl->prompt_queue;
+  impl->rendered_form_serial = impl->form ? impl->form->serial : 0;
+  queue->display_deadline = render->queue_deadline;
+  queue->display_visible = render->queue_visible;
+  queue->approval_rendered_epoch = queue->approval_epoch;
+  queue->rendered_focus_epoch = queue->focus_epoch;
+}
+
+static int sl_render_apply_frame(sl_t *self, const char *prompt, int reset) {
   sl_impl_t *impl;
   sl_render_t render;
   int old_rows;
@@ -5117,10 +5423,12 @@ static int sl_render_apply(sl_t *self, const char *prompt) {
   int fd;
   int rc;
   int resizing_width;
+  int columns;
   int width;
   impl = sl_impl(self);
   if (!impl)
     return -1;
+  impl->resize_deadline = 0;
   if (sl_transcript_visible(self)) {
     /* The alternate screen has no queue preview to repaint at this deadline. */
     impl->prompt_queue.display_deadline = 0;
@@ -5143,10 +5451,11 @@ retry:
     sl_set_error(self, "failed to render editor state");
     return -1;
   }
+  render.reset = reset;
   if (impl->preferred_column_valid &&
       impl->preferred_column_width != render.width)
     impl->preferred_column_valid = 0;
-  if (sl_form_editing(impl->form)) {
+  if (sl_form_editing(impl->form) || sl_dialog_presets(impl->form)) {
     int saved = impl->editor_view_first;
     impl->editor_view_first = impl->form->editor_view_first;
     sl_render_page_editor(impl, &render);
@@ -5158,6 +5467,16 @@ retry:
     sl_render_free(&render);
     sl_set_error(self, "failed to format prompt viewport");
     return -1;
+  }
+  /* Wrap content at the configured width, then paint every visible dialog
+   * row to the physical terminal margin, including the editor. */
+  if (render.dialog) {
+    for (i = 0; i < render.count; ++i)
+      if (sl_dialog_fill(&render.rows[i], render.columns)) {
+        sl_render_free(&render);
+        sl_set_error(self, "failed to finish dialog row");
+        return -1;
+      }
   }
   if (impl->live_scroll_region && !sl_prompt_uses_absolute_rows(impl) &&
       impl->rendered_rows == 0 && isatty(impl->input_fd) &&
@@ -5174,10 +5493,8 @@ retry:
   }
   if (sl_prompt_uses_absolute_rows(impl)) {
     rc = sl_render_apply_absolute(self, &render);
-    if (rc == 0) {
-      impl->prompt_queue.display_deadline = render.queue_deadline;
-      impl->prompt_queue.display_visible = render.queue_visible;
-    }
+    if (rc == 0)
+      sl_frame_rendered(impl, &render);
     sl_render_free(&render);
     if (rc == 1)
       goto retry;
@@ -5186,11 +5503,17 @@ retry:
     return rc;
   }
   impl->native_cursor_valid = 0;
-  width = sl_terminal_width(impl);
-  resizing_width = impl->rendered_rows > 0 && impl->rendered_width != width;
+  /* The configured wrap width can stay fixed while the terminal reflows
+   * the full-width cells of a relative dialog. Track the painted margin. */
+  columns = render.columns;
+  if (render.dialog && columns != sl_terminal_columns(impl)) {
+    sl_render_free(&render);
+    goto retry;
+  }
+  width = render.width;
+  resizing_width = impl->rendered_rows > 0 && impl->rendered_width != columns;
   if (impl->rendered_rows > 0 &&
       (resizing_width || impl->rendered_height != sl_terminal_height(impl))) {
-    int columns = sl_terminal_columns(impl);
     int height = sl_terminal_height(impl);
     int span, offset, column, editor_offset;
     /* Locate the old frame after terminal reflow. The new layout's row count
@@ -5207,10 +5530,9 @@ retry:
   }
   if (sl_render_visible_equal(impl, &render, 0, render.count, render.cursor_row,
                               render.cursor_col, -1)) {
-    impl->rendered_width = width;
+    impl->rendered_width = columns;
     impl->rendered_height = sl_terminal_height(impl);
-    impl->prompt_queue.display_deadline = render.queue_deadline;
-    impl->prompt_queue.display_visible = render.queue_visible;
+    sl_frame_rendered(impl, &render);
     sl_render_free(&render);
     return 0;
   }
@@ -5227,16 +5549,22 @@ retry:
     if (i >= render.count || !sl_row_equal(impl, &render, i, i)) {
       if (sl_wchar(fd, '\r') != 0)
         rc = -1;
+      /* Break old soft wraps before painting independent full-width rows.
+       * Otherwise the terminal can join them again on the next growth. */
+      if (rc == 0 && resizing_width && impl->rendered_dialog && i < old_rows &&
+          i < render.count && sl_clear_prompt_row(impl) != 0)
+        rc = -1;
       if (rc == 0 && i < render.count && render.rows[i].len > 0 &&
           sl_write_all(fd, render.rows[i].text, render.rows[i].len) != 0)
         rc = -1;
       if (rc == 0 &&
-          (!(impl->form || sl_queue_reviewing(impl)) || i >= render.count) &&
-          (impl->render_reset || i >= render.count ||
-           (resizing_width && i < render.count &&
-            render.rows[i].cols < width) ||
-           (i < old_rows && impl->rendered_cols[i] > render.rows[i].cols)) &&
-          sl_wstr(fd, "\033[0K") != 0)
+          (i >= render.count ||
+           (!render.dialog && render.rows[i].cols < columns &&
+            (render.reset || (resizing_width && render.rows[i].cols < width) ||
+             (i < old_rows &&
+              (impl->rendered_dialog ||
+               impl->rendered_cols[i] > render.rows[i].cols))))) &&
+          sl_clear_prompt_tail(impl) != 0)
         rc = -1;
     }
     if (rc == 0 && i + 1 < max_rows) {
@@ -5257,15 +5585,56 @@ retry:
     rc = -1;
   }
   if (rc == 0) {
-    impl->rendered_width = width;
+    impl->rendered_width = columns;
     impl->rendered_height = sl_terminal_height(impl);
-    impl->prompt_queue.display_deadline = render.queue_deadline;
-    impl->prompt_queue.display_visible = render.queue_visible;
+    sl_frame_rendered(impl, &render);
   }
   sl_render_free(&render);
   if (rc != 0)
     sl_set_error(self, "failed to write terminal output");
   return rc;
+}
+
+static int sl_render_apply(sl_t *self, const char *prompt) {
+  return sl_render_apply_frame(self, prompt, 0);
+}
+
+static int sl_same_dialog(const sl_impl_t *impl) {
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  if (!impl->rendered_dialog)
+    return 0;
+  if (impl->form)
+    return impl->rendered_form_serial == impl->form->serial;
+  return !impl->rendered_form_serial && sl_queue_reviewing(impl) &&
+         queue->approval_rendered_epoch == queue->approval_epoch &&
+         queue->rendered_focus_epoch == queue->focus_epoch;
+}
+
+/* Coalesce passive resizes before wrapping the dialog or rendering Markdown.
+ * A live write can update the physical frame before the layout settles.
+ * Only a completed paint ends the wait, even if the dimensions now match. */
+static int sl_render_refresh(sl_t *self, const char *prompt) {
+  enum { quiet_ms = 100 };
+  sl_impl_t *impl = sl_impl(self);
+  struct winsize size;
+  int64_t now;
+  if (!sl_same_dialog(impl) || sl_transcript_visible(self) ||
+      ioctl(impl->output_fd, TIOCGWINSZ, &size) != 0 || !size.ws_col ||
+      !size.ws_row ||
+      (!impl->resize_deadline && size.ws_col == impl->rendered_width &&
+       size.ws_row == impl->rendered_height))
+    return sl_render_apply(self, prompt);
+
+  now = sl_queue_display_now();
+  if (now < 0)
+    return sl_render_apply(self, prompt);
+  if (!impl->resize_deadline || size.ws_col != impl->resize_width ||
+      size.ws_row != impl->resize_height) {
+    impl->resize_width = size.ws_col;
+    impl->resize_height = size.ws_row;
+    impl->resize_deadline = now + quiet_ms;
+  }
+  return now < impl->resize_deadline ? 0 : sl_render_apply(self, prompt);
 }
 
 static void sl_save_handoff_frame(sl_impl_t *impl) {
@@ -5635,7 +6004,7 @@ static int sl_prepare_native_output(sl_t *self) {
   sl_impl_t *impl = sl_impl(self);
   if (!impl)
     return SL_ERROR_INVALID;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   if (!impl->output_surface) {
     if (sl_output_surface_reconcile(
@@ -5643,7 +6012,7 @@ static int sl_prepare_native_output(sl_t *self) {
       sl_set_error(self, "failed to resize native output surface");
       return SL_ERROR_IO;
     }
-  } else if (!impl->active_prompt) {
+  } else if (!impl->active_prompt || impl->resize_deadline) {
     int old_width;
     int old_terminal_rows;
     sl_surface_geometry(impl->output_surface, &old_width, NULL,
@@ -5660,6 +6029,11 @@ static int sl_prepare_native_output(sl_t *self) {
                        "failed to reconcile retained prompt after resize");
           return SL_ERROR_IO;
         }
+        /* A clipped dialog cannot share either of the two minimum output
+         * rows. Page it immediately before letting the producer write. */
+        if (impl->active_prompt && impl->rendered_top_row < 2 &&
+            sl_render_apply(self, impl->active_prompt) != 0)
+          return SL_ERROR_IO;
       } else {
         /* No editor cells exist to reserve below the output cursor. */
         if (sl_output_surface_reconcile(self, sl_terminal_rows(impl)) != 0) {
@@ -5672,8 +6046,7 @@ static int sl_prepare_native_output(sl_t *self) {
   /* Margin changes home the cursor. A partial or rejected fragment may emit
    * no producer bytes, so restore the retained input cursor here rather than
    * depending on the suffix of a later native write. */
-  if (!impl->active_prompt && impl->rendered_rows > 0 &&
-      !impl->rendered_cursor_valid) {
+  if (impl->rendered_rows > 0 && !impl->rendered_cursor_valid) {
     if (sl_write_frame_cursor(impl, impl->rendered_height,
                               impl->rendered_top_row +
                                   impl->rendered_cursor_row,
@@ -5915,7 +6288,7 @@ static void sl_output_discard_backlog(sl_impl_t *impl) {
   impl->output_backlog = NULL;
 }
 
-static int sl_output_stream_begin_method(sl_t *self) {
+static int sl_output_stream_begin_impl(sl_t *self) {
   sl_impl_t *impl;
   sl_surface_t *previous_surface;
   impl = sl_impl(self);
@@ -6687,13 +7060,48 @@ static int sl_output_stream_end_for_handoff_method(sl_t *self) {
   return result;
 }
 
+static int sl_output_stream_begin_method(sl_t *self) {
+  sl_impl_t *impl = sl_impl(self);
+  const char *banner;
+  int result = sl_output_stream_begin_impl(self);
+
+  if (result != SL_OK || !impl->startup_banner || !isatty(impl->input_fd) ||
+      !isatty(impl->output_fd))
+    return result;
+  banner = impl->startup_banner;
+  impl->startup_banner = NULL;
+  if (!*banner)
+    return SL_OK;
+
+  result = sl_output_stream_write_method(self, banner, strlen(banner));
+  if (result == SL_OK && impl->output_pending_len) {
+    sl_set_error(self, "startup banner ends in an incomplete output sequence");
+    result = SL_ERROR_INVALID;
+  }
+  if (result == SL_OK && !impl->output_trailing_newlines) {
+    const char *line_break = sl_output_line_break(impl->output_fd);
+    result =
+        sl_output_stream_write_method(self, line_break, strlen(line_break));
+  }
+  if (result != SL_OK) {
+    char error[SL_ERROR_LEN];
+    memcpy(error, impl->error, sizeof(error));
+    impl->output_pending_len = 0;
+    sl_surface_reset_native_validation(sl_output_validator(impl));
+    if (sl_output_stream_end_method(self) != SL_OK)
+      sl_terminal_abandon(self);
+    sl_set_error(self, error);
+  }
+  return result;
+}
+
 static int sl_print_above_backlog(sl_t *self, sl_stream_callback_t callback,
                                   void *userdata) {
   sl_impl_t *impl = sl_impl(self);
   int result, ended;
   if (!callback)
     return SL_ERROR_INVALID;
-  result = sl_output_stream_begin_method(self);
+  result = sl_output_stream_begin_impl(self);
   if (result != SL_OK)
     return result;
   for (;;) {
@@ -6739,7 +7147,7 @@ int sl_output_replay_transcript(sl_t *self) {
   sl_surface_reset_native_validation(impl->output_surface);
   if (!sl_surface_is_native(impl->output_surface) && (display || active)) {
     impl->output_stream_active = 0;
-    result = sl_output_stream_begin_method(self);
+    result = sl_output_stream_begin_impl(self);
   }
   if (result == SL_OK && display)
     result = sl_prepare_native_output(self);
@@ -6848,6 +7256,11 @@ static int sl_pending_input_take(sl_impl_t *impl, char *ch) {
 
 /* Wait for input and application-owned descriptors together. Watch callbacks
  * are always dispatched on this readline owner's thread. */
+static int sl_form_focus_ready(const sl_impl_t *impl) {
+  return impl->form_focus_pending && !sl_paste_in_progress(impl) &&
+         !sl_backend_has_keys(impl);
+}
+
 static ssize_t sl_read_input_byte(sl_t *self, char *ch, int timeout_ms) {
   enum { SL_WATCH_DISPATCH_BUDGET = 8, SL_UI_TICK_CADENCE_MS = 100 };
   struct pollfd fds[SL_MAX_WATCHES + SL_IMAGE_PASTE_MAX_FDS + 1];
@@ -6861,6 +7274,7 @@ static ssize_t sl_read_input_byte(sl_t *self, char *ch, int timeout_ms) {
   int ready;
   int dispatched;
   int poll_timeout_ms;
+  int64_t ui_deadline;
   int deadline_valid;
   int image_was_pending;
   struct timespec deadline_started;
@@ -6933,26 +7347,28 @@ retry:
   if ((timeout_ms <= 0 || deadline_valid) && image_wait.timeout_ms >= 0 &&
       (poll_timeout_ms < 0 || image_wait.timeout_ms < poll_timeout_ms))
     poll_timeout_ms = image_wait.timeout_ms;
-  if (poll_timeout_ms < 0 &&
-      ((impl->request_queue_dispatch && !impl->len &&
-        !impl->prompt_queue.editing.info.id && !impl->history_search_active &&
-        !impl->bracketed_paste &&
-        sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) ||
-       (!impl->prompt_queue.approval_id &&
-        sl_prompt_approval_index(impl, 0) >= 0)))
+  if (poll_timeout_ms < 0 && ((impl->request_queue_dispatch && !impl->len &&
+                               !impl->history_search_active &&
+                               sl_prompt_queue_dispatch_index(impl) >= 0) ||
+                              (!impl->prompt_queue.approval_id &&
+                               sl_prompt_approval_index(impl, 0) >= 0)))
     poll_timeout_ms = 0;
   if ((poll_timeout_ms < 0 || poll_timeout_ms > SL_UI_TICK_CADENCE_MS) &&
       (impl->terminal_children || impl->idle_callback ||
-       sl_transcript_visible(self) ||
+       impl->rendered_dialog || sl_transcript_visible(self) ||
        sl_surface_is_native(impl->output_surface) ||
        (impl->statusline.enabled && impl->statusline.spinner &&
         impl->statusline.busy)))
     poll_timeout_ms = SL_UI_TICK_CADENCE_MS;
   /* UI deadlines may wake the main read, but must not shorten an escape/UTF-8
    * sequence's own bounded read. */
-  if (timeout_ms < 0 && impl->prompt_queue.display_deadline) {
+  ui_deadline = impl->prompt_queue.display_deadline;
+  if (impl->resize_deadline &&
+      (!ui_deadline || impl->resize_deadline < ui_deadline))
+    ui_deadline = impl->resize_deadline;
+  if (timeout_ms < 0 && ui_deadline) {
     int64_t now = sl_queue_display_now();
-    int64_t remaining = impl->prompt_queue.display_deadline - now;
+    int64_t remaining = ui_deadline - now;
     int delay = now < 0 || remaining <= 0 ? 0
                 : remaining > INT_MAX     ? INT_MAX
                                           : (int)remaining;
@@ -6969,6 +7385,8 @@ retry:
     if (poll_timeout_ms < 0 || delay < poll_timeout_ms)
       poll_timeout_ms = delay;
   }
+  if (timeout_ms < 0 && sl_form_focus_ready(impl))
+    poll_timeout_ms = 0;
   if (count == 1) {
     ssize_t input_ready;
     input_ready = sl_read_terminal_byte(impl, ch, poll_timeout_ms);
@@ -6981,11 +7399,11 @@ retry:
     goto retry;
   if (ready <= 0)
     return ready;
-  /* Reconcile an input-owned resize before handing ready data to producers.
-   * The feed call then uses that cursor ledger without its own round trip. */
+  /* A watch may have no output. An actual feed always reconciles any
+   * outstanding resize before writing to the terminal. */
   if (impl->active_prompt && impl->rendered_rows > 0 &&
       sl_native_resize_pending(impl) &&
-      sl_render_apply(self, impl->active_prompt) != 0) {
+      sl_render_refresh(self, impl->active_prompt) != 0) {
     errno = EIO;
     return -1;
   }
@@ -7132,22 +7550,73 @@ static int sl_read_utf8_input(sl_t *self, char first, char *buf, size_t *len) {
   return 0;
 }
 
-static int sl_read_key(sl_t *self) {
-  sl_impl_t *impl;
-  char ch;
+/* Both keys and paste bytes can straddle the deferred queue and the TTY.
+ * A quiet terminal ends the drain, but only the paste delimiter ends paste. */
+static ssize_t sl_read_key_start(sl_t *self, char *ch, int *idle_read) {
+  sl_impl_t *impl = sl_impl(self);
+  int draining = impl->draining_dialog || impl->prompt_queue.draining_inline;
+  ssize_t n = sl_read_input_byte(self, ch, draining ? 0 : -1);
+  /* A watch can end this read before checking the terminal for input. */
+  *idle_read = n == 0 && !impl->request_submit && !impl->request_cancel &&
+               !impl->request_suspend;
+  if (*idle_read)
+    impl->prompt_queue.draining_inline = 0;
+  return n;
+}
+
+/* Replay an interrupted paste opener through the ordinary key decoder.
+ * Its length identifies every consumed byte. A different suffix (for
+ * example F9 after ESC[20) still follows the normal escape rules. */
+static ssize_t sl_read_key_part(sl_t *self, char *ch, size_t *prefix) {
+  static const char opener[] = "\033[200";
+  sl_impl_t *impl = sl_impl(self);
+  int resumed = impl->paste_begin_prefix > 1;
   ssize_t n;
-  impl = sl_impl(self);
-  if (!impl)
-    return SL_KEY_NONE;
-  errno = 0;
-  n = sl_read_input_byte(self, &ch, -1);
-  if (n <= 0)
-    return SL_KEY_NONE;
-  if (ch != '\033')
-    return (int)(unsigned char)ch;
-  n = sl_read_escape_byte(self, &ch);
-  if (n <= 0)
-    return SL_KEY_ESCAPE;
+  if (*prefix < impl->paste_begin_prefix) {
+    *ch = opener[(*prefix)++];
+    return 1;
+  }
+  /* A watch can enqueue the draft inside either read. Publish the bytes
+   * already consumed, even when the sequence has never timed out. */
+  impl->paste_begin_prefix = *prefix;
+  n = resumed ? sl_read_input_byte(self, ch, -1)
+              : sl_read_escape_byte(self, ch);
+  /* These bytes invalidate the current sequence even after just Escape.
+   * Decode them again as a new key, possibly the start of a paste. */
+  if (n == 1 && (*ch == '\033' || *ch == SL_KEY_CTRL_C))
+    impl->input_lookahead = (unsigned char)*ch + 1;
+  if (n == 1)
+    *prefix = *prefix && *prefix < sizeof(opener) - 1 && *ch == opener[*prefix]
+                  ? *prefix + 1
+                  : 0;
+  /* Only a real timeout can resolve a lone Escape. A watch ending the
+   * read leaves even that first byte for the decoder to finish. */
+  impl->paste_begin_prefix =
+      n != 1 && (*prefix > 1 || impl->request_suspend || impl->request_cancel ||
+                 impl->request_submit)
+          ? *prefix
+          : 0;
+  return n;
+}
+
+static int sl_read_key(sl_t *self, int *idle_read) {
+  sl_impl_t *impl = sl_impl(self);
+  size_t prefix = 1;
+  int resumed = impl->paste_begin_prefix != 0;
+  char ch;
+  if (!resumed) {
+    if (sl_read_key_start(self, &ch, idle_read) <= 0)
+      return SL_KEY_NONE;
+    if (ch != '\033')
+      return (int)(unsigned char)ch;
+  }
+  if (sl_read_key_part(self, &ch, &prefix) <= 0)
+    return impl->paste_begin_prefix ? SL_KEY_NONE : SL_KEY_ESCAPE;
+  if (ch == '\033') {
+    /* A fresh sequence supersedes an Escape left over from suspension.
+     * Within one read, deliver Escape and leave the next key in lookahead. */
+    return resumed ? SL_KEY_UNKNOWN : SL_KEY_ESCAPE;
+  }
   if (ch == 'b')
     return SL_KEY_ALT_B;
   if (ch == 'f')
@@ -7163,9 +7632,8 @@ static int sl_read_key(sl_t *self) {
       return SL_KEY_ALT_BASE + (unsigned char)ch;
     return SL_KEY_UNKNOWN;
   }
-  n = sl_read_escape_byte(self, &ch);
-  if (n <= 0)
-    return SL_KEY_UNKNOWN;
+  if (sl_read_key_part(self, &ch, &prefix) <= 0)
+    return impl->paste_begin_prefix ? SL_KEY_NONE : SL_KEY_UNKNOWN;
   switch (ch) {
   case 'Z':
     return SL_KEY_BACKTAB;
@@ -7197,11 +7665,11 @@ static int sl_read_key(sl_t *self) {
     code = ch - '0';
     modifier = 0;
     overflow = 0;
-    while (sl_read_escape_byte(self, &ch) == 1) {
+    while (sl_read_key_part(self, &ch, &prefix) == 1) {
       if (ch == '~')
         break;
       if (ch == ';') {
-        while (sl_read_escape_byte(self, &ch) == 1) {
+        while (sl_read_key_part(self, &ch, &prefix) == 1) {
           if (ch < '0' || ch > '9')
             break;
           if (!overflow && sl_decimal_append_int(&modifier, ch) != 0)
@@ -7214,6 +7682,8 @@ static int sl_read_key(sl_t *self) {
       if (!overflow && sl_decimal_append_int(&code, ch) != 0)
         overflow = 1;
     }
+    if (impl->paste_begin_prefix)
+      return SL_KEY_NONE;
     if (overflow)
       return SL_KEY_UNKNOWN;
     if (ch == 'u') {
@@ -7261,39 +7731,48 @@ static int sl_read_key(sl_t *self) {
   return SL_KEY_UNKNOWN;
 }
 
-static int sl_read_paste_input(sl_t *self, char *buf, size_t *len) {
-  sl_impl_t *impl;
+static int sl_read_paste_input(sl_t *self, char *buf, size_t *len,
+                               int *idle_read) {
   static const char paste_end[] = "\033[201~";
+  sl_impl_t *impl = sl_impl(self);
   char ch;
   ssize_t n;
   size_t i;
-  impl = sl_impl(self);
-  if (!impl || !buf || !len)
-    return SL_KEY_NONE;
   *len = 0;
-  errno = 0;
-  n = sl_read_input_byte(self, &ch, -1);
+  n = sl_read_key_start(self, &ch, idle_read);
   if (n <= 0)
     return SL_KEY_NONE;
-  if (!ch)
-    return SL_KEY_UNKNOWN;
-  if (ch == '\r')
-    ch = '\n';
-  buf[0] = ch;
-  *len = 1;
-  if (ch != '\033') {
-    if (((unsigned char)ch & 0x80) != 0)
-      (void)sl_read_utf8_input(self, ch, buf, len);
+  i = impl->paste_end_prefix;
+  if (i) {
+    /* A watch or timeout interrupted a delimiter. Only bytes matching
+     * paste_end were consumed, so the length identifies them exactly. */
+    impl->paste_end_prefix = 0;
+    memcpy(buf, paste_end, i);
+    *len = i;
+  } else if (ch != '\033') {
+    if (ch)
+      (void)sl_read_utf8_input(self, ch == '\r' ? '\n' : ch, buf, len);
     return SL_KEY_UNKNOWN;
   }
-  for (i = 1; i < sizeof(paste_end) - 1; i++) {
-    n = sl_read_escape_byte(self, &ch);
-    if (n != 1 || !ch)
+  for (;;) {
+    if (!ch)
       return SL_KEY_UNKNOWN;
+    if (ch != paste_end[i]) {
+      /* Return the literal prefix first. The next byte may start a
+       * character or another delimiter. */
+      impl->input_lookahead = (unsigned char)ch + 1;
+      return SL_KEY_UNKNOWN;
+    }
     buf[i] = ch;
     *len = i + 1;
-    if (ch != paste_end[i])
-      return SL_KEY_UNKNOWN;
+    if (++i == sizeof(paste_end) - 1)
+      break;
+    n = sl_read_escape_byte(self, &ch);
+    if (n != 1) {
+      impl->paste_end_prefix = i;
+      *len = 0;
+      return SL_KEY_NONE;
+    }
   }
   *len = 0;
   return SL_KEY_PASTE_END;
@@ -7444,6 +7923,21 @@ static int sl_history_search_append(sl_history_search_t *search,
   search->query_len += len;
   search->query[search->query_len] = '\0';
   return 0;
+}
+
+/* A search prompt occupies one line. Keep printable text from the decoded
+ * paste chunk and ignore control bytes, including literal escape prefixes. */
+static int sl_history_search_paste(sl_history_search_t *search, char *bytes,
+                                   size_t len, size_t limit) {
+  size_t i, length = 0;
+  for (i = 0; i < len; ++i)
+    if ((unsigned char)bytes[i] >= 32 && bytes[i] != 127)
+      bytes[length++] = bytes[i];
+  if (!length || length > limit - search->query_len)
+    return 0;
+  if (sl_history_search_append(search, bytes, length) != 0)
+    return -1;
+  return (int)length;
 }
 
 static void sl_history_search_backspace(sl_history_search_t *search) {
@@ -7645,6 +8139,7 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
   sl_prompt_queue_policy_t policy = {0, 0, 1};
   int rc, editing = queue->editing.info.id != 0;
   int promote = mode == SL_PROMPT_QUEUE_MODE_STEER;
+  int approve = editing && promote && queue->editing.info.held;
   int busy_turn = queue->profile == SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS &&
                   impl->statusline.busy &&
                   (promote || (key == SL_KEY_ENTER &&
@@ -7655,6 +8150,9 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
     return SL_ERROR_NOT_READY;
   if (!queue->enabled || sl_prompt_is_empty(impl))
     return SL_OK;
+  if (approve &&
+      sl_prompt_queue_require_fifo(self, impl, &queue->editing.info) != SL_OK)
+    return SL_ERROR_INVALID;
   if (editing) {
     policy = queue->editing.info.policy;
     if (mode == SL_PROMPT_QUEUE_MODE_QUEUED)
@@ -7690,6 +8188,8 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
     pending.mode = mode;
     pending.policy = policy;
     pending.stopped = 0;
+    if (approve)
+      pending.held = 0;
     if (sl_prompt_queue_entry_eligible(queue, &pending, index)) {
       char *text = sl_prepare_prompt_method(self, impl->buf);
       if (!text) {
@@ -7713,6 +8213,11 @@ static int sl_prompt_queue_admit(sl_t *self, sl_prompt_queue_mode_t mode,
   /* The committed entry occupies its original reserved position after edit. */
   queue->items[index].info.policy = policy;
   queue->items[index].info.mode = mode;
+  if (approve) {
+    queue->items[index].info.held = 0;
+    if (queue->approval_id == queue->items[index].info.id)
+      queue->approval_id = 0;
+  }
   if (!editing || promote)
     queue->items[index].info.stopped = 0;
   sl_prompt_queue_schedule(impl);
@@ -7766,8 +8271,11 @@ int sl_queue_cached_edit_begin(sl_t *self, int index) {
 }
 
 static int sl_prompt_queue_edit_at(sl_t *self, int index) {
-  return sl_impl(self)->backend ? sl_backend_edit(self, index)
-                                : sl_queue_cached_edit_begin(self, index);
+  sl_impl_t *impl = sl_impl(self);
+  if (impl->backend)
+    return sl_backend_action(self, impl->prompt_queue.items[index].info.id,
+                             SL_QUEUE_BEGIN_EDIT);
+  return sl_queue_cached_edit_begin(self, index);
 }
 
 static int sl_handle_prompt_queue_key(sl_t *self, int key, int queue_dispatch,
@@ -7821,7 +8329,7 @@ static int sl_handle_prompt_queue_key(sl_t *self, int key, int queue_dispatch,
     } else if (keys->edit_newest != SL_KEY_NONE &&
                key == (int)keys->edit_newest) {
       *handled = 1;
-      if (sl_backend_edit(self, impl->prompt_queue.len - 1) != SL_OK)
+      if (sl_backend_edit_newest(self) != SL_OK)
         sl_prompt_queue_bell(impl);
     }
     return SL_OK;
@@ -8232,54 +8740,147 @@ static void sl_commit_completion(sl_t *self) {
   }
 }
 
+static int sl_approval_answer_key(int key) {
+  return key == SL_KEY_ALT_Y || key == SL_KEY_ALT_BASE + 'Y' ||
+         key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N';
+}
+
+/* The editor owns shortcut precedence. The backend only reports whether
+ * the preceding item operation has finished. */
+static int sl_wait_for_queue_key(const sl_impl_t *impl, int key,
+                                 int approval_edit) {
+  const sl_prompt_queue_keys_t *keys = &impl->prompt_queue.keys;
+  return sl_backend_item_pending(impl) &&
+         (approval_edit || key == SL_KEY_ALT_A || sl_approval_answer_key(key) ||
+          key == (int)keys->edit_newest ||
+          (key == (int)keys->submit_or_promote_newest &&
+           sl_prompt_is_empty(impl)));
+}
+
+/* Alt-E can edit the FIFO head before the idle callback assigns its inline
+ * ID. Resolve it at key start so zero always means there was no offer. */
+static sl_prompt_id_t sl_approval_edit_target(const sl_impl_t *impl) {
+  int index = sl_prompt_approval_index(impl, impl->prompt_queue.approval_id);
+  return index < 0 ? 0 : impl->prompt_queue.items[index].info.id;
+}
+
+static int sl_approval_edit_changed(const sl_impl_t *impl,
+                                    sl_review_target_t review) {
+  return review.id != sl_approval_edit_target(impl) ||
+         (review.id && review.epoch != impl->prompt_queue.approval_epoch);
+}
+
+static sl_review_input_t sl_capture_review_input(sl_t *self, int enabled,
+                                                 sl_prompt_id_t owner) {
+  sl_impl_t *impl = sl_impl(self);
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  sl_review_input_t input = {0};
+  input.target.epoch = queue->approval_rendered_epoch;
+  input.target.focus_epoch = queue->rendered_focus_epoch;
+  if (!enabled)
+    return input;
+  if (!impl->form) {
+    if (queue->approval_focused)
+      input.target.id = queue->approval_id;
+    if (!impl->len && !impl->history_search_active && !queue->editing.info.id) {
+      input.target.recovery = sl_backend_required_recovery(impl);
+      if (input.target.recovery && sl_prompt_held_index(impl, 0) < 0)
+        input.target.recovery = 0;
+      if (!input.target.recovery)
+        input.offered = sl_approval_edit_target(impl);
+    }
+  }
+  input.cycle_epoch = queue->approval_epoch;
+  input.target.next_form = sl_form_cycle_id(self);
+  if (!owner) {
+    if (impl->form || impl->len)
+      input.modal = sl_next_review_approval(impl);
+    else if (!impl->forms)
+      input.target.inline_id =
+          input.target.recovery ? sl_next_review_approval(impl) : input.offered;
+  }
+  return input;
+}
+
+static int sl_same_approval(const sl_impl_t *impl, sl_review_target_t review) {
+  const sl_prompt_queue_t *queue = &impl->prompt_queue;
+  return review.id && review.id == queue->approval_id &&
+         review.epoch == queue->approval_epoch &&
+         sl_prompt_approval_index(impl, review.id) >= 0;
+}
+
+/* A change of review target invalidates all input reserved for the old
+ * dialog. A paste may still have bytes in the terminal after replay. */
+void sl_discard_review_input(sl_impl_t *impl) {
+  if (sl_backend_reading_paste(impl))
+    impl->form_paste = SL_FORM_PASTE_DISCARD;
+  if (impl->backend)
+    sl_backend_discard_keys(impl);
+  impl->draining_dialog = 1;
+}
+
 static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
-                               int replayed) {
+                               int replayed, sl_review_target_t review) {
   sl_impl_t *impl = sl_impl(self);
   int result = SL_OK;
-  if (*key == SL_KEY_NONE || replayed)
+  if (*key == SL_KEY_NONE ||
+      (replayed && !sl_queue_reviewing(impl) && !impl->form_paste))
     return SL_OK;
+  /* Finish a withdrawn form's paste before deferring edit typeahead.
+   * Replay itself waits for this terminator, so it cannot be deferred. */
   if (impl->form_paste) {
-    if (impl->form)
+    if (impl->form && impl->form_paste == SL_FORM_PASTE_EDIT)
       result = sl_form_key(self, *key, bytes, length);
     else if (*key == SL_KEY_PASTE_END)
-      impl->form_paste = 0;
-  } else if (impl->bracketed_paste || sl_backend_reading_paste(impl) ||
+      impl->form_paste = SL_FORM_PASTE_NONE;
+  } else if ((impl->approval_edit && !impl->form) || impl->bracketed_paste ||
+             (!replayed && sl_backend_reading_paste(impl)) ||
              sl_transcript_visible(self))
     return SL_OK;
   else if (*key == SL_KEY_ALT_A && (impl->forms || sl_queue_reviewing(impl))) {
-    int after_last = impl->form && !impl->form->next;
-    int queue_index = after_last && !impl->prompt_queue.editing.info.id &&
-                              !impl->history_search_active
-                          ? sl_prompt_held_index(impl, 0)
-                          : -1;
-    impl->prompt_queue.approval_focused = 0;
-    impl->prompt_queue.approval_review = 0;
-    impl->form_preview_deadline = 0;
-    sl_form_cycle(self);
-    if (!impl->form && queue_index >= 0) {
-      impl->prompt_queue.approval_id =
-          impl->prompt_queue.items[queue_index].info.id;
-      impl->prompt_queue.approval_focused = 1;
-      impl->prompt_queue.approval_review = 1;
-      impl->prompt_queue.approval_reject = 0;
-    } else if (!impl->form)
-      sl_form_cycle(self);
+    int queue_index =
+        impl->form && review.id ? sl_prompt_review_index(impl, review.id) : -1;
+    /* A form announced during the read cannot intercept a shortcut that
+     * targeted the queue from chat. Keep its normal deferral and bindings. */
+    if (!replayed && ((!impl->form && (review.id || review.inline_id)) ||
+                      sl_backend_review_pending(impl)))
+      return SL_OK;
+    if (replayed)
+      sl_discard_review_input(impl);
+    if ((replayed && !review.next_form && impl->forms) ||
+        !sl_form_cycle(self, queue_index >= 0 ? 0 : review.next_form))
+      impl->draining_dialog = 1;
+    else {
+      impl->prompt_queue.approval_focused = 0;
+      impl->prompt_queue.approval_review = 0;
+      if (queue_index >= 0)
+        sl_focus_approval(&impl->prompt_queue, queue_index, 1);
+    }
   } else if (sl_queue_reviewing(impl)) {
-    if (*key == 'x' || *key == SL_KEY_ALT_Y || *key == SL_KEY_ALT_BASE + 'Y' ||
-        *key == SL_KEY_ALT_BASE + 'n' || *key == SL_KEY_ALT_BASE + 'N') {
+    if (*key == 'x' || sl_approval_answer_key(*key)) {
       sl_prompt_id_t id = impl->prompt_queue.approval_id;
       int reject = *key == 'x' ? impl->prompt_queue.approval_reject
                                : *key == SL_KEY_ALT_BASE + 'n' ||
                                      *key == SL_KEY_ALT_BASE + 'N';
       if (!impl->prompt_queue.approval_overflow ||
           impl->prompt_queue.approval_preview_id == id) {
-        impl->prompt_queue.approval_id = 0;
-        impl->prompt_queue.approval_focused = 0;
-        result = reject ? sl_prompt_queue_reject(self, id)
-                        : sl_prompt_queue_approve(self, id);
-        if (impl->backend && result != SL_OK) {
-          sl_prompt_queue_bell(impl);
-          result = SL_OK;
+        /* Freeze the selected button while the preceding mutation completes.
+         * Replay validates the original target before routing this answer. */
+        int answer = reject ? SL_KEY_ALT_BASE + 'n' : SL_KEY_ALT_Y;
+        /* A watch can acknowledge the operation during this read. A live
+         * decision still belongs behind any keys awaiting replay. */
+        if ((!replayed && sl_backend_has_keys(impl)) ||
+            sl_backend_item_pending(impl))
+          result = sl_backend_push_key(self, answer, NULL, 0, 0, review);
+        else {
+          impl->prompt_queue.approval_id = 0;
+          impl->prompt_queue.approval_focused = 0;
+          result = reject ? sl_prompt_queue_reject(self, id)
+                          : sl_prompt_queue_approve(self, id);
+          if (impl->backend && result != SL_OK) {
+            sl_prompt_queue_bell(impl);
+            result = SL_OK;
+          }
         }
       }
     } else if (*key == 'h' || *key == 'l' || *key == SL_KEY_LEFT ||
@@ -8288,16 +8889,16 @@ static int sl_route_review_key(sl_t *self, int *key, char *bytes, size_t length,
     else if (*key == SL_KEY_ESCAPE)
       impl->prompt_queue.approval_focused = 0;
     else if (*key == SL_KEY_PASTE_BEGIN)
-      impl->form_paste = 1;
+      impl->form_paste = SL_FORM_PASTE_DISCARD;
     else if (*key == SL_KEY_CTRL_C || *key == SL_KEY_CTRL_T ||
-             *key == SL_KEY_ALT_E)
+             (*key == SL_KEY_ALT_E && !impl->len))
       return SL_OK;
-  } else if (impl->form && *key != SL_KEY_CTRL_C && *key != SL_KEY_CTRL_T) {
-    unsigned long epoch = impl->form_epoch;
-    if (*key >= 128 && *key < 256)
-      (void)sl_read_utf8_input(self, (char)*key, bytes, &length);
-    if (impl->form_epoch == epoch)
-      result = sl_form_key(self, *key, bytes, length);
+  } else if (impl->form && *key != SL_KEY_CTRL_C && *key != SL_KEY_CTRL_T)
+    result = sl_form_key(self, *key, bytes, length);
+  else if (*key == SL_KEY_ESCAPE && sl_backend_dismiss_review(impl)) {
+    /* The queued Alt-A may have been leaving inline focus. Removing it
+     * must not make a later deferred answer valid again. */
+    impl->prompt_queue.approval_focused = 0;
   } else
     return SL_OK;
   *key = SL_KEY_NONE;
@@ -8321,12 +8922,18 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   char *queued;
   size_t pasted_since_render = 0;
   unsigned int deferred_since_render = 0;
+  int replaying_review_paste = 0;
   impl = sl_impl(self);
   if (!impl || (impl->form && impl->form->callback_active))
     return NULL;
   impl->prompt_queue.last_id = 0;
-  if (!impl->readline_suspended)
+  if (!impl->readline_suspended) {
     impl->prompt_queue.approval_id = 0;
+    impl->bracketed_paste = 0;
+    if (!impl->form_paste)
+      impl->paste_end_prefix = 0;
+    impl->approval_edit = SL_APPROVAL_EDIT_NONE;
+  }
   if (source)
     *source = SL_PROMPT_SOURCE_NONE;
   sl_set_readline_status(self, SL_READLINE_NONE);
@@ -8371,13 +8978,17 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     free(impl->history_edit);
     impl->history_edit = NULL;
   }
-  impl->bracketed_paste = 0;
   impl->request_submit = 0;
   impl->request_cancel = 0;
   impl->request_suspend = 0;
   impl->request_queue_dispatch = 0;
   impl->control_x_pending = 0;
   impl->active_readline = 1;
+  /* Resume can repaint the new revision before reading a single byte.
+   * Validate the previous dialog first, just as after a watch callback. */
+  if (impl->readline_suspended)
+    sl_check_review_owner(impl, impl->suspended_review_id,
+                          impl->suspended_review_epoch);
   sl_prompt_queue_schedule(impl);
   if (!sl_surface_is_native(impl->output_surface))
     sl_render_store_clear(impl);
@@ -8409,41 +9020,188 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     char paste_bytes[8];
     size_t paste_len;
     int key;
-    int queue_key_checked = 0;
+    int queue_key_checked = 0, dispatch_index;
     int replayed = 0, waiting_edit;
     int deferred_input = 0;
     int binding_done = 0;
     int completion_committed = 0;
-    int review_key;
+    int idle_read = 0;
+    int review_key, approval_edit;
+    sl_review_target_t review = {0};
+    sl_prompt_id_t review_owner;
+    int was_in_form, in_transcript, review_enabled;
     sl_completion_match_t completion;
     sl_key_action_t action;
-    sl_backend_pump(self);
+    int redraw_backend = sl_backend_pump(self);
     sl_edit_end(&impl->edit);
     if (!queue_dispatch)
       impl->request_queue_dispatch = 0;
     if (impl->prompt_queue.approval_id &&
         sl_prompt_held_index(impl, impl->prompt_queue.approval_id) < 0)
       impl->prompt_queue.approval_id = 0;
+    /* Alt-E transfers input to the edit. A refused or lost hold must
+     * never turn a following discard into rejection of the old approval. */
+    if (impl->approval_edit == SL_APPROVAL_EDIT_ACQUIRING &&
+        !sl_backend_wait_edit(impl)) {
+      impl->approval_edit = SL_APPROVAL_EDIT_NONE;
+      if (impl->prompt_queue.approval_focused && impl->prompt_queue.approval_id)
+        redraw_backend = 1;
+      impl->prompt_queue.approval_focused = 0;
+    }
     if (!impl->prompt_queue.approval_id ||
         sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) < 0)
       impl->prompt_queue.approval_focused = 0;
     render_prompt =
         impl->history_search_active && search.prompt ? search.prompt : prompt;
     impl->active_prompt = render_prompt;
+    if (redraw_backend && sl_render_refresh(self, render_prompt) != 0) {
+      failed = 1;
+      break;
+    }
     sl_refresh_scroll_region(self);
     paste_len = 0;
     waiting_edit = sl_backend_wait_keys(impl);
-    if (!impl->form_paste && !waiting_edit &&
-        sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done))
+    /* Replay the original shortcuts in order, including Alt-E's revision
+     * check, before the edit can advance to an actual hold request. */
+    if (impl->approval_edit == SL_APPROVAL_EDIT_QUEUED && !waiting_edit)
+      impl->approval_edit = SL_APPROVAL_EDIT_NONE;
+    in_transcript = sl_transcript_visible(self);
+    /* While acquiring a hold the old row is still painted, but typeahead
+     * belongs to the edit, not to the formerly focused approval. */
+    review.epoch = impl->prompt_queue.approval_rendered_epoch;
+    review.focus_epoch = impl->prompt_queue.rendered_focus_epoch;
+    review_owner = sl_review_input_owner(impl, in_transcript);
+    was_in_form = !in_transcript && impl->form;
+    /* A pending hold reserves chat typeahead, but a focused form still
+     * owns its navigation. Capture and validate the same destination. */
+    review_enabled = !in_transcript && (was_in_form || !impl->approval_edit);
+    if (!impl->draining_dialog &&
+        (!impl->form_paste || replaying_review_paste) && !waiting_edit &&
+        sl_backend_pop_key(impl, &key, paste_bytes, &paste_len, &binding_done,
+                           &review))
       replayed = 1;
-    else if (impl->form_paste || impl->bracketed_paste ||
-             (waiting_edit && sl_backend_reading_paste(impl)))
-      key = sl_read_paste_input(self, paste_bytes, &paste_len);
-    else
-      key = sl_read_key(self);
+    else if (!impl->paste_begin_prefix &&
+             (impl->form_paste || impl->bracketed_paste ||
+              (waiting_edit && sl_backend_reading_paste(impl))))
+      key = sl_read_paste_input(self, paste_bytes, &paste_len, &idle_read);
+    else {
+      /* A watch can suspend the decoder between Escape and the letter.
+       * Resuming the same key must not adopt a newly painted approval. */
+      const sl_review_input_t *input = &impl->review_input;
+      if (!impl->paste_begin_prefix)
+        impl->review_input =
+            sl_capture_review_input(self, review_enabled, review_owner);
+      review = input->target;
+      key = sl_read_key(self, &idle_read);
+      /* Enqueue can retire a draft while this key is being decoded.
+       * Only a confirmed paste owns subsequent input. F9 shares ESC[20. */
+      if (!impl->paste_begin_prefix && key != SL_KEY_PASTE_BEGIN)
+        impl->form_paste = SL_FORM_PASTE_NONE;
+      if (key == SL_KEY_ALT_E && input->offered)
+        review.id = input->offered;
+      /* Neither an inline offer nor a form cycle may redirect typeahead
+       * to a new approval, even if it has the same item ID. */
+      if (key == SL_KEY_ALT_A && review_enabled) {
+        sl_prompt_id_t target = input->modal ? input->modal : review.inline_id;
+        review.id = input->modal;
+        if (target) {
+          if (sl_review_target_changed(impl, target, input->cycle_epoch))
+            impl->draining_dialog = 1;
+        } else if (!!review.next_form != !!impl->forms ||
+                   (was_in_form && sl_next_review_approval(impl)))
+          impl->draining_dialog = 1;
+      }
+      /* Continuation-byte reads can dispatch watches too. */
+      if ((was_in_form || review_owner || impl->draining_dialog) &&
+          key >= 128 && key < 256)
+        (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
+    }
+    /* A host may withdraw a dialog in the middle of a burst of input.
+     * Poll without waiting until its typeahead is exhausted. Decode whole
+     * keys and pastes, keeping Ctrl-C available outside pasted text. */
+    if (!replayed)
+      sl_check_review_owner(impl, review_owner, review.epoch);
+    if (!replayed && impl->prompt_queue.draining_inline && !in_transcript &&
+        !was_in_form && !impl->approval_edit && !impl->bracketed_paste) {
+      /* Keep ordinary typing with chat. Only shortcuts that would transfer
+       * the following input to a different editor need a full drain. */
+      if (key == SL_KEY_ALT_A || key == SL_KEY_ALT_E)
+        impl->draining_dialog = 1;
+      else if (sl_approval_answer_key(key))
+        continue;
+    }
+    if (impl->draining_dialog) {
+      /* Only an exhausted input poll ends the drain. A live stream can
+       * keep dialog typeahead buffered across separate readline calls. */
+      if (idle_read)
+        impl->draining_dialog = 0;
+      else if (impl->form_paste || key != SL_KEY_CTRL_C) {
+        if (key == SL_KEY_PASTE_END)
+          impl->form_paste = SL_FORM_PASTE_NONE;
+        else if (key == SL_KEY_PASTE_BEGIN)
+          impl->form_paste = SL_FORM_PASTE_DISCARD;
+        /* A timeout inside an opener must service idle work without
+         * ending the drain. A consumed NUL also reads as SL_KEY_NONE. */
+        if (key != SL_KEY_NONE ||
+            (!impl->paste_begin_prefix && !errno && !impl->request_submit &&
+             !impl->request_cancel && !impl->request_suspend))
+          continue;
+      }
+    }
+    /* A host can request focus while reading a key. Finish processing the
+     * available input, including a bracketed paste, in the old view. */
+    if (idle_read && errno == 0 && sl_form_focus_ready(impl)) {
+      if (sl_transcript_visible(self) && sl_transcript_leave(self)) {
+        sl_set_error(self, "failed to leave terminal transcript");
+        failed = 1;
+        break;
+      }
+      sl_form_apply_pending_focus(self);
+    }
     review_key = key != SL_KEY_NONE;
-    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed) !=
-        SL_OK) {
+    /* Modal and inline Alt-A both reserve the original FIFO revision.
+     * The head can keep its ID across a replacement. */
+    if (replayed && key == SL_KEY_ALT_A) {
+      sl_prompt_id_t target = review.id ? review.id : review.inline_id;
+      if (sl_review_target_changed(impl, target, review.epoch)) {
+        sl_discard_review_input(impl);
+        key = SL_KEY_NONE;
+        errno = 0;
+      }
+    }
+    /* The inline Alt-E hint is actionable even without Alt-A. Never let a
+     * stale edit or its typeahead fall through to a different prompt. */
+    if (key == SL_KEY_ALT_E && !review.recovery && !in_transcript &&
+        !impl->form && !impl->approval_edit &&
+        sl_approval_edit_changed(impl, review)) {
+      if (replayed)
+        sl_discard_review_input(impl);
+      else
+        impl->draining_dialog = 1;
+      key = SL_KEY_NONE;
+      errno = 0;
+    }
+    /* A deferred Alt-A cannot accept an answer before it establishes
+     * focus. Consume that answer now so dismissing the opener cannot
+     * replay it as a chat binding. Alt-E transfers input to the edit. */
+    if ((sl_approval_answer_key(key) || (key == 'x' && review_owner)) &&
+        (review.id || (replayed && impl->prompt_queue.approval_focused) ||
+         (!replayed && !impl->approval_edit &&
+          sl_backend_review_pending(impl))) &&
+        (!sl_same_approval(impl, review) ||
+         review.focus_epoch != impl->prompt_queue.focus_epoch ||
+         !impl->prompt_queue.approval_focused)) {
+      key = SL_KEY_NONE;
+      errno = 0;
+    }
+    /* A deferred paste has its own queued terminator. Keep consuming it
+     * from the same source when review discards the paste. */
+    if (key == SL_KEY_PASTE_BEGIN)
+      replaying_review_paste = replayed && review_owner;
+    else if (key == SL_KEY_PASTE_END)
+      replaying_review_paste = 0;
+    if (sl_route_review_key(self, &key, paste_bytes, paste_len, replayed,
+                            review) != SL_OK) {
       sl_set_error(self, "failed to handle interactive form");
       failed = 1;
       break;
@@ -8480,6 +9238,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (view_key)
         continue;
     }
+    if (key == SL_KEY_CTRL_T && (impl->form || sl_queue_reviewing(impl)) &&
+        !sl_find_key_binding(impl, SL_KEY_CTRL_T))
+      continue;
     if (!impl->bracketed_paste && sl_image_pending(impl)) {
       if (key == SL_KEY_CTRL_C) {
         sl_image_invalidate(self, "image upload cancelled");
@@ -8490,23 +9251,34 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         key = SL_KEY_UNKNOWN;
       }
     }
-    /* Tab may complete held text and earlier typing not yet available in the
-     * draft. Classify it only after the edit outcome and deferred input. */
-    if ((waiting_edit || sl_backend_wait_key(impl, key)) &&
+    /* Both inline and modal approval edits take precedence over bindings. */
+    approval_edit = key == SL_KEY_ALT_E && review.id && !review.recovery;
+    /* A pending modal owns dialog keys even when chat binds them. Preserve
+     * global controls and defer Tab until the draft is available. */
+    if ((waiting_edit || sl_wait_for_queue_key(impl, key, approval_edit)) &&
         key != SL_KEY_NONE && key != SL_KEY_CTRL_C && key != SL_KEY_CTRL_L &&
         key != SL_KEY_ESCAPE &&
         (impl->bracketed_paste || sl_backend_reading_paste(impl) ||
          !sl_find_key_binding(impl, (sl_key_t)key) || key == SL_KEY_ENTER ||
+         approval_edit ||
+         (key != SL_KEY_CTRL_T && sl_backend_review_pending(impl)) ||
          (key == SL_KEY_TAB && impl->completion.provider_count) ||
          key == (int)impl->prompt_queue.keys.enqueue_draft ||
          key == (int)impl->prompt_queue.keys.submit_or_promote_newest)) {
       if (!paste_len && key >= 128 && key < 256)
         (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
-      if (sl_backend_push_key(self, key, paste_bytes, paste_len,
-                              binding_done) != SL_OK) {
+      /* Continuation reads can dispatch a watch that withdraws this edit. */
+      if (impl->draining_dialog)
+        continue;
+      if (sl_backend_push_key(self, key, paste_bytes, paste_len, binding_done,
+                              review) != SL_OK) {
         failed = done = 1;
         break;
       }
+      /* While Alt-E waits behind another mutation, the visible dialog
+       * no longer owns live input. Keep typeahead with the queued edit. */
+      if (approval_edit)
+        impl->approval_edit = SL_APPROVAL_EDIT_QUEUED;
       key = SL_KEY_NONE;
       deferred_input = 1;
       ++deferred_since_render;
@@ -8517,8 +9289,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       int approval_key =
           key == SL_KEY_ALT_A || key == SL_KEY_ALT_E ||
           (impl->prompt_queue.approval_focused &&
-           (key == SL_KEY_ALT_Y || key == SL_KEY_ALT_BASE + 'Y' ||
-            key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N')) ||
+           sl_approval_answer_key(key)) ||
           (impl->prompt_queue.editing.info.id &&
            (key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N'));
       impl->control_x_pending = 0;
@@ -8568,17 +9339,14 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         command = SL_EDIT_INSERT;
       sl_edit_begin(&impl->edit, command);
     }
-    /* A watch completion may become ready while a key sequence is being
-     * decoded. Preserve a real key; release FIFO work only on an otherwise
-     * idle iteration. */
-    if (key == SL_KEY_NONE && queue_dispatch && impl->request_queue_dispatch &&
-        !sl_image_pending(impl) && impl->len == 0 &&
-        !impl->prompt_queue.editing.info.id && !impl->history_search_active &&
-        !impl->bracketed_paste && !impl->control_x_pending &&
-        sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) {
-      queued = sl_prompt_queue_deliver_raw(
-          &impl->prompt_queue,
-          sl_prompt_queue_first_queued(&impl->prompt_queue));
+    /* A consumed key can read as NONE, including a discarded paste closer.
+     * Deliver only after the terminal poll has exhausted buffered input. */
+    if (idle_read && key == SL_KEY_NONE && queue_dispatch &&
+        impl->request_queue_dispatch && !sl_image_pending(impl) &&
+        impl->len == 0 && !impl->history_search_active &&
+        !impl->control_x_pending &&
+        (dispatch_index = sl_prompt_queue_dispatch_index(impl)) >= 0) {
+      queued = sl_prompt_queue_deliver_raw(&impl->prompt_queue, dispatch_index);
       if (!queued) {
         sl_set_error(self, "failed to dispatch queued prompt");
         failed = 1;
@@ -8586,6 +9354,30 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       impl->request_queue_dispatch = 0;
       done = 1;
       continue;
+    }
+    if (impl->bracketed_paste && impl->history_search_active) {
+      if (key != SL_KEY_NONE && key != SL_KEY_PASTE_END) {
+        int added = sl_history_search_paste(&search, paste_bytes, paste_len,
+                                            impl->line_max_len);
+        if (added < 0) {
+          sl_set_error(self, "failed to extend reverse history search");
+          failed = done = 1;
+          break;
+        }
+        pasted_since_render += (size_t)added;
+        continue;
+      }
+      /* Refresh once per burst, before an idle callback can suspend or
+       * submit the match. The paste still owns input until its terminator. */
+      if (pasted_since_render) {
+        if (sl_history_search_refresh(self, &search, 0) != 0) {
+          sl_set_error(self, "failed to update reverse history search");
+          failed = done = 1;
+          break;
+        }
+        impl->active_prompt = render_prompt = search.prompt;
+        pasted_since_render = 0;
+      }
     }
     if (impl->bracketed_paste && key != SL_KEY_NONE) {
       if (key == SL_KEY_PASTE_END) {
@@ -8619,16 +9411,17 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     case SL_KEY_NONE:
       if (errno == EINTR) {
         errno = 0;
-        if (sl_render_apply(self, render_prompt) != 0) {
-          failed = 1;
-          done = 1;
-        }
       } else if (errno != 0) {
         failed = 1;
         done = 1;
       } else {
-        if (!review_key && impl->idle_callback)
+        if (!review_key && impl->idle_callback) {
+          sl_prompt_id_t owner =
+              sl_review_input_owner(impl, sl_transcript_visible(self));
+          unsigned long epoch = impl->prompt_queue.approval_epoch;
           impl->idle_callback(self, impl->idle_userdata);
+          sl_check_review_owner(impl, owner, epoch);
+        }
         if (impl->request_submit) {
           sl_history_search_accept(self, &search);
           done = 1;
@@ -8659,37 +9452,51 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       }
       break;
     default:
+      /* Pin recovery to the rejection seen before the read, even if a
+       * watch frees another slot or a deferred key changes focus. */
+      if (key == SL_KEY_ALT_E && review.recovery) {
+        if (impl->prompt_queue.approval_focused ||
+            sl_queue_backend_recover_impl(self, review.recovery) != SL_OK)
+          sl_prompt_queue_bell(impl);
+        break;
+      }
       /* Alt-Y/N answers require explicit focus. Alt-E edits an offered approval
        * in either focus state; all other keys retain ordinary editing. */
-      if ((impl->prompt_queue.approval_id || key == SL_KEY_ALT_E) &&
-          sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0) {
+      if (approval_edit || impl->prompt_queue.approval_id) {
         sl_prompt_queue_t *queue = &impl->prompt_queue;
-        if (queue->approval_focused &&
+        sl_prompt_id_t id = approval_edit ? review.id : queue->approval_id;
+        int index = sl_prompt_approval_index(impl, id);
+        if (index >= 0 && queue->approval_focused &&
             (key == SL_KEY_ESCAPE || key == SL_KEY_ALT_A)) {
           queue->approval_focused = 0;
           break;
         }
-        if ((key == SL_KEY_ALT_E && !impl->len) ||
-            (queue->approval_focused &&
-             (key == SL_KEY_ALT_BASE + 'y' || key == SL_KEY_ALT_BASE + 'Y' ||
-              key == SL_KEY_ALT_BASE + 'n' || key == SL_KEY_ALT_BASE + 'N'))) {
-          int index = sl_prompt_approval_index(impl, queue->approval_id);
-          sl_prompt_id_t id = queue->items[index].info.id;
+        if (index >= 0 &&
+            ((approval_edit && !impl->len) ||
+             (queue->approval_focused && sl_approval_answer_key(key)))) {
           int rc;
-          if (key == SL_KEY_ALT_E && sl_completion_finish(self) != SL_OK) {
+          if (approval_edit && sl_completion_finish(self) != SL_OK) {
             failed = done = 1;
             break;
           }
-          queue->approval_id = 0;
-          queue->approval_focused = 0;
-          rc = key == SL_KEY_ALT_E ? sl_prompt_queue_edit_at(self, index)
+          /* Alt-E reserves input for the edit with or without prior focus.
+           * Keep the offered row painted until the remote hold opens. */
+          if (approval_edit && impl->backend)
+            impl->approval_edit = SL_APPROVAL_EDIT_ACQUIRING;
+          else {
+            queue->approval_id = 0;
+            queue->approval_focused = 0;
+          }
+          rc = approval_edit ? sl_prompt_queue_edit_at(self, index)
                : key == SL_KEY_ALT_BASE + 'y' || key == SL_KEY_ALT_BASE + 'Y'
                    ? sl_prompt_queue_approve(self, id)
                    : sl_prompt_queue_reject(self, id);
           if (rc != SL_OK) {
-            if (impl->backend)
+            if (impl->backend) {
+              if (approval_edit)
+                sl_discard_review_input(impl);
               sl_prompt_queue_bell(impl);
-            else {
+            } else {
               failed = 1;
               done = 1;
             }
@@ -8707,6 +9514,22 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         failed = 1;
         done = 1;
         break;
+      }
+      /* A passing Alt-E binding can create the first offer. Recheck even
+       * a zero target before edit-newest can consume the rest of the burst. */
+      if (review_owner || key == SL_KEY_ALT_A ||
+          (key == SL_KEY_ALT_E && action == SL_KEY_ACTION_PASS)) {
+        sl_prompt_id_t target = review.id ? review.id : review.inline_id;
+        sl_check_review_owner(impl, review_owner, review.epoch);
+        if (impl->draining_dialog ||
+            (key == SL_KEY_ALT_A &&
+             sl_review_target_changed(impl, target, review.epoch)) ||
+            (key == SL_KEY_ALT_E && sl_approval_edit_changed(impl, review))) {
+          sl_discard_review_input(impl);
+          if (action == SL_KEY_ACTION_PASS &&
+              (key == SL_KEY_ALT_A || key == SL_KEY_ALT_E))
+            action = SL_KEY_ACTION_HANDLED;
+        }
       }
       if (impl->request_submit)
         action = SL_KEY_ACTION_SUBMIT;
@@ -8749,15 +9572,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         break;
       }
       if (action == SL_KEY_ACTION_RESET || key == SL_KEY_CTRL_L) {
-        int reset_status;
         render_prompt = impl->history_search_active && search.prompt
                             ? search.prompt
                             : prompt;
         impl->active_prompt = render_prompt;
-        impl->render_reset = 1;
-        reset_status = sl_render_apply(self, render_prompt);
-        impl->render_reset = 0;
-        if (reset_status != 0) {
+        if (sl_render_apply_frame(self, render_prompt, 1) != 0) {
           sl_set_error(self, "failed to reset prompt layout");
           failed = 1;
           done = 1;
@@ -8769,10 +9588,13 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
        * the callback twice. Submission keys retain their draft context above.
        */
       if (!replayed && key != SL_KEY_CTRL_C && key != SL_KEY_ESCAPE &&
-          (sl_backend_wait_keys(impl) || sl_backend_wait_key(impl, key))) {
+          (sl_backend_wait_keys(impl) ||
+           sl_wait_for_queue_key(impl, key, approval_edit))) {
         if (!paste_len && key >= 128 && key < 256)
           (void)sl_read_utf8_input(self, (char)key, paste_bytes, &paste_len);
-        if (sl_backend_push_key(self, key, paste_bytes, paste_len, 1) !=
+        if (impl->draining_dialog)
+          continue;
+        if (sl_backend_push_key(self, key, paste_bytes, paste_len, 1, review) !=
             SL_OK) {
           failed = done = 1;
           break;
@@ -8839,18 +9661,23 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
           sl_prompt_queue_bell(impl);
         break;
       }
+      /* Zero is an absent target, never permission to pick a later arrival.
+       * An inline opener cannot take over a draft created during replay. */
       if (key == SL_KEY_ALT_A &&
-          sl_prompt_approval_index(impl, impl->prompt_queue.approval_id) >= 0) {
-        int index =
-            sl_prompt_approval_index(impl, impl->prompt_queue.approval_id);
-        impl->prompt_queue.approval_id =
-            impl->prompt_queue.items[index].info.id;
-        impl->prompt_queue.approval_focused = 1;
-        impl->prompt_queue.approval_review = 0;
-        break;
+          (review.id || (review.inline_id && (!replayed || !impl->len)))) {
+        int index = sl_prompt_review_index(impl, review.id ? review.id
+                                                           : review.inline_id);
+        if (index >= 0) {
+          /* A deferred opener reserves its dialog even if earlier queued
+           * editing keys have since emptied the draft. */
+          sl_focus_approval(&impl->prompt_queue, index,
+                            impl->len != 0 || (replayed && review.id));
+          break;
+        }
       }
       impl->prompt_queue.approval_focused = 0;
-      if (impl->history_search_active) {
+      /* Let the common paste opener claim input even during Ctrl-R. */
+      if (impl->history_search_active && key != SL_KEY_PASTE_BEGIN) {
         switch (key) {
         case SL_KEY_CTRL_C:
           interrupted = 1;
@@ -8911,7 +9738,7 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
         }
         break;
       }
-      {
+      if (!impl->history_search_active) {
         int queue_handled;
         int queue_submit;
         queue_handled = 0;
@@ -9181,6 +10008,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       if (sl_backend_submit(self, steer ? SL_PROMPT_QUEUE_MODE_STEER
                                         : SL_PROMPT_QUEUE_MODE_QUEUED) != SL_OK)
         sl_prompt_queue_bell(impl);
+      else
+        sl_finish_chat_paste(impl);
       impl->request_submit = 0;
       done = 0;
     }
@@ -9203,15 +10032,9 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
     if (done && !failed && !cancelled && !interrupted && !suspended && !eof &&
         !promoted && !queued && impl->prompt_queue.editing.info.id &&
         (impl->prompt_queue.editing.info.held || sl_prompt_is_empty(impl))) {
-      int status = SL_OK;
       impl->request_submit = 0;
       done = 0;
-      if (!sl_prompt_is_empty(impl))
-        status = sl_prompt_queue_enqueue_draft_method(self);
-      else
-        status =
-            sl_prompt_queue_reject(self, impl->prompt_queue.editing.info.id);
-      if (status != SL_OK) {
+      if (sl_prompt_queue_enqueue_draft_method(self) != SL_OK) {
         failed = 1;
         done = 1;
       }
@@ -9224,8 +10047,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
      * idle tick still redraws even below this bounded batch. */
     if (!done && (!deferred_input || deferred_since_render >= 4096)) {
       sl_completion_prepare(self);
-      if (sl_render_apply(self, render_prompt) != 0 ||
-          sl_show_review_overflow(self) != SL_OK) {
+      if ((review_key || key != SL_KEY_NONE
+               ? sl_render_apply(self, render_prompt)
+               : sl_render_refresh(self, render_prompt)) != 0 ||
+          (!impl->resize_deadline && sl_show_review_overflow(self) != SL_OK)) {
         failed = 1;
         done = 1;
       }
@@ -9254,6 +10079,8 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
       failed = 1;
     } else {
       impl->suspended_search = search;
+      impl->suspended_review_id = sl_review_input_owner(impl, 0);
+      impl->suspended_review_epoch = impl->prompt_queue.approval_epoch;
       impl->readline_suspended = 1;
       /* Public host edits remain part of this draft while the owner has
        * terminal control. Unjournaled mutations would invalidate undo ranges.
@@ -9338,7 +10165,10 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
   if (!failed && (sl_render_apply(self, prompt) != 0 ||
                   sl_render_finish(self, queue_dispatch) != 0))
     failed = 1;
-  impl->bracketed_paste = 0;
+  sl_finish_chat_paste(impl);
+  /* Cancellation also drops deferred keys, including the paste opener. */
+  if (cancelled && sl_backend_reading_paste(impl))
+    impl->form_paste = SL_FORM_PASTE_DISCARD;
   sl_disable_bracketed_paste(impl);
   /* The native session keeps terminal input ownership between prompts. */
   if ((!queue_dispatch && !sl_surface_is_native(impl->output_surface)) || eof ||
@@ -9440,6 +10270,7 @@ static char *sl_next_prompt_method(sl_t *self, const char *prompt,
                                    sl_prompt_source_t *source) {
   sl_impl_t *impl;
   char *result;
+  int index;
   if (source)
     *source = SL_PROMPT_SOURCE_NONE;
   impl = sl_impl(self);
@@ -9447,10 +10278,8 @@ static char *sl_next_prompt_method(sl_t *self, const char *prompt,
     return NULL;
   impl->prompt_queue.last_id = 0;
   if (sl_prompt_queue_enabled(impl) && !impl->readline_suspended &&
-      !impl->prompt_queue.editing.info.id &&
-      sl_prompt_queue_first_queued(&impl->prompt_queue) >= 0) {
-    result = sl_prompt_queue_deliver_raw(
-        &impl->prompt_queue, sl_prompt_queue_first_queued(&impl->prompt_queue));
+      (index = sl_prompt_queue_dispatch_index(impl)) >= 0) {
+    result = sl_prompt_queue_deliver_raw(&impl->prompt_queue, index);
     if (!result) {
       sl_set_error(self, "failed to dequeue prompt");
       sl_set_readline_status(self, SL_READLINE_ERROR);
@@ -9908,10 +10737,11 @@ static int sl_set_auto_approval_method(sl_t *self, int enabled) {
   }
   impl->prompt_queue.auto_approval = enabled;
   if (enabled) {
+    sl_prompt_queue_release_approval(&impl->prompt_queue,
+                                     impl->prompt_queue.approval_id);
     for (i = 0; i < impl->prompt_queue.len; i++)
       impl->prompt_queue.items[i].info.held = 0;
     impl->prompt_queue.editing.info.held = 0;
-    impl->prompt_queue.approval_id = 0;
     sl_prompt_queue_schedule(impl);
   }
   return SL_OK;
@@ -9962,8 +10792,8 @@ static int sl_prompt_queue_replace_method(sl_t *self, size_t index,
     sl_set_error(self, "failed to replace prompt queue entry");
     return SL_ERROR_NOMEM;
   }
-  if (queue->approval_preview_id == entry->info.id && strcmp(entry->text, text))
-    queue->approval_preview_id = 0;
+  if (strcmp(entry->text, text))
+    sl_invalidate_approval(queue, entry->info.id);
   free(entry->text);
   entry->text = copy;
   entry->info.policy = policy;
@@ -10054,6 +10884,8 @@ static int sl_prompt_queue_update_mode(sl_t *self, size_t index,
                                        sl_prompt_queue_mode_t mode,
                                        int promote) {
   sl_impl_t *impl = sl_impl(self);
+  sl_prompt_queue_t *queue;
+  sl_prompt_queue_entry_t *entry;
   if (impl && impl->backend)
     return sl_backend_unsupported(self);
   if (!impl || !sl_prompt_queue_enabled(impl) ||
@@ -10063,13 +10895,13 @@ static int sl_prompt_queue_update_mode(sl_t *self, size_t index,
     sl_set_error(self, "invalid prompt queue mode update");
     return SL_ERROR_INVALID;
   }
-  if (impl->prompt_queue.items[index].info.mode != mode &&
-      impl->prompt_queue.approval_preview_id ==
-          impl->prompt_queue.items[index].info.id)
-    impl->prompt_queue.approval_preview_id = 0;
-  impl->prompt_queue.items[index].info.mode = mode;
+  queue = &impl->prompt_queue;
+  entry = &queue->items[index];
+  if (entry->info.mode != mode)
+    sl_invalidate_approval(queue, entry->info.id);
+  entry->info.mode = mode;
   if (promote)
-    impl->prompt_queue.items[index].info.stopped = 0;
+    entry->info.stopped = 0;
   sl_prompt_queue_schedule(impl);
   return SL_OK;
 }
@@ -10123,8 +10955,7 @@ static int sl_prompt_queue_approve_method(sl_t *self, sl_prompt_id_t id) {
     if (sl_prompt_queue_require_fifo(self, impl,
                                      &impl->prompt_queue.editing.info) != SL_OK)
       return SL_ERROR_INVALID;
-    if (impl->prompt_queue.approval_id == id)
-      impl->prompt_queue.approval_id = 0;
+    sl_prompt_queue_release_approval(&impl->prompt_queue, id);
     impl->prompt_queue.editing.info.held = 0;
     return SL_OK;
   }
@@ -10134,8 +10965,7 @@ static int sl_prompt_queue_approve_method(sl_t *self, sl_prompt_id_t id) {
       continue;
     if (sl_prompt_queue_require_fifo(self, impl, info) != SL_OK)
       return SL_ERROR_INVALID;
-    if (impl->prompt_queue.approval_id == id)
-      impl->prompt_queue.approval_id = 0;
+    sl_prompt_queue_release_approval(&impl->prompt_queue, id);
     info->held = 0;
     sl_prompt_queue_schedule(impl);
     return SL_OK;
@@ -10168,8 +10998,7 @@ static int sl_prompt_queue_reject_method(sl_t *self, sl_prompt_id_t id) {
     impl->history_search_active = 0;
     if (sl_buf_set(self, "") != 0)
       return SL_ERROR_NOMEM;
-    if (impl->prompt_queue.approval_id == id)
-      impl->prompt_queue.approval_id = 0;
+    sl_prompt_queue_release_approval(&impl->prompt_queue, id);
     sl_prompt_queue_finish_edit(&impl->prompt_queue);
     impl->request_submit = 0;
     /* The read loop owns the retired search allocation and frees it on
@@ -10183,8 +11012,7 @@ static int sl_prompt_queue_reject_method(sl_t *self, sl_prompt_id_t id) {
       if (sl_prompt_queue_require_fifo(
               self, impl, &impl->prompt_queue.items[i].info) != SL_OK)
         return SL_ERROR_INVALID;
-      if (impl->prompt_queue.approval_id == id)
-        impl->prompt_queue.approval_id = 0;
+      sl_prompt_queue_release_approval(&impl->prompt_queue, id);
       free(sl_prompt_queue_take_raw(&impl->prompt_queue, i));
       sl_prompt_queue_schedule(impl);
       return SL_OK;
@@ -10212,29 +11040,9 @@ static int sl_prompt_queue_clear_method(sl_t *self) {
   return SL_OK;
 }
 
-static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
-  sl_impl_t *impl;
+static int sl_prompt_queue_enqueue_local(sl_t *self, sl_impl_t *impl) {
   int rc, managed_edit;
   char *text;
-  impl = sl_impl(self);
-  if (sl_image_pending(impl)) {
-    sl_set_error(self, "image upload is pending");
-    return SL_ERROR_NOT_READY;
-  }
-  if (impl && sl_completion_finish(self) != SL_OK)
-    return SL_ERROR;
-  if (impl && impl->backend)
-    return sl_backend_submit(self, SL_PROMPT_QUEUE_MODE_QUEUED);
-  if (sl_prompt_queue_require_enabled(self, impl) != SL_OK)
-    return SL_ERROR_INVALID;
-  if (impl->active_readline && sl_prompt_is_empty(impl) &&
-      impl->prompt_queue.editing.info.id)
-    return sl_prompt_queue_reject(self, impl->prompt_queue.editing.info.id);
-  if (!impl->active_readline || sl_prompt_is_empty(impl)) {
-    sl_set_error(
-        self, "prompt queue draft enqueue requires an active nonempty editor");
-    return SL_ERROR_INVALID;
-  }
   text = sl_prepare_prompt_method(self, impl->buf);
   if (!text) {
     sl_set_error(self, "failed to prepare queued draft");
@@ -10274,6 +11082,38 @@ static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
   if (managed_edit)
     sl_prompt_queue_schedule(impl);
   return SL_OK;
+}
+
+static int sl_prompt_queue_enqueue_draft_method(sl_t *self) {
+  sl_impl_t *impl = sl_impl(self);
+  int rc, empty;
+  if (sl_image_pending(impl)) {
+    sl_set_error(self, "image upload is pending");
+    return SL_ERROR_NOT_READY;
+  }
+  if (impl && sl_completion_finish(self) != SL_OK)
+    return SL_ERROR;
+  if (sl_prompt_queue_require_enabled(self, impl) != SL_OK)
+    return SL_ERROR_INVALID;
+  /* Empty Enter may be a no-op, but explicit enqueue must commit a draft
+   * or delete an existing edit before retiring its paste. */
+  empty = sl_prompt_is_empty(impl);
+  if (!impl->active_readline ||
+      (empty && !impl->prompt_queue.editing.info.id)) {
+    sl_set_error(
+        self, "prompt queue draft enqueue requires an active nonempty editor");
+    return SL_ERROR_INVALID;
+  }
+  if (impl->backend)
+    rc = sl_backend_submit(self, SL_PROMPT_QUEUE_MODE_QUEUED);
+  else if (empty)
+    rc = sl_prompt_queue_reject(self, impl->prompt_queue.editing.info.id);
+  else
+    rc = sl_prompt_queue_enqueue_local(self, impl);
+  /* A failed enqueue leaves both the draft and its paste in progress. */
+  if (rc == SL_OK)
+    sl_finish_chat_paste(impl);
+  return rc;
 }
 
 static int sl_set_prompt_queue_policy_method(
@@ -10544,7 +11384,7 @@ static int sl_set_status_message_method(sl_t *self, const char *message) {
   }
   free(impl->status_message);
   impl->status_message = copy;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   return SL_OK;
 }
@@ -10565,7 +11405,7 @@ static int sl_set_status_message_prefix_method(sl_t *self, const char *prefix) {
   }
   free(impl->status_message_prefix);
   impl->status_message_prefix = copy;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   return SL_OK;
 }
@@ -10584,7 +11424,7 @@ static int sl_set_status_message_colors_method(sl_t *self,
   }
   impl->status_message_prefix_color = prefix_color;
   impl->status_message_text_color = text_color;
-  if (impl->active_prompt && sl_render_apply(self, impl->active_prompt) != 0)
+  if (impl->active_prompt && sl_render_refresh(self, impl->active_prompt) != 0)
     return SL_ERROR_IO;
   return SL_OK;
 }
@@ -10856,6 +11696,7 @@ void sl_config_init(sl_config_t *config) {
   config->queue_backend_context = NULL;
   config->osc8_mode = SL_OSC8_OFF;
   config->disable_prompt_trim = 0;
+  config->startup_banner = NULL;
 }
 
 static sl_t *sl_create_with_config_impl(const sl_config_t *config) {
@@ -11016,6 +11857,7 @@ static sl_t *sl_create_with_config_impl(const sl_config_t *config) {
   self->queue_backend_recover = sl_queue_backend_recover_impl;
   impl->input_fd = config->input_fd >= 0 ? config->input_fd : STDIN_FILENO;
   impl->output_fd = config->output_fd >= 0 ? config->output_fd : STDOUT_FILENO;
+  impl->startup_banner = config->startup_banner;
   (void)sl_set_osc8_mode_method(self, config->osc8_mode);
   impl->screen_width = config->screen_width;
   impl->line_max_len = config->line_max_len;

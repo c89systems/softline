@@ -112,7 +112,8 @@ static int preserve_draft(const char *shell, const char *history_path) {
   const char *exits[] = {"exit\n", "fail\n", "partial\n"};
   int failed = 0, index;
   size_t mark;
-  REQUIRE(setenv("SHELL", shell, 1) == 0);
+  if (setenv("SHELL", shell, 1))
+    return 1;
   REQUIRE(start(&e, "examples/chat.lua", NULL, NULL) == 0);
   REQUIRE(prompt(&e, 0) == 0);
   REQUIRE(send_bytes(&e, "\033[200~draft first\nsecond tail\033[201~"
@@ -166,7 +167,8 @@ static int escape_hung_shell(const char *shell) {
   const char *process;
   pid_t shell_pid;
   double escaped;
-  REQUIRE(setenv("SHELL", shell, 1) == 0);
+  if (setenv("SHELL", shell, 1))
+    return 1;
   REQUIRE(start(&e, "examples/chat.lua", NULL, NULL) == 0);
   REQUIRE(prompt(&e, 0) == 0);
   REQUIRE(
@@ -179,7 +181,7 @@ static int escape_hung_shell(const char *shell) {
            (long)(remote_owner ? remote_owner_pid : tcgetpgrp(e.master)));
   REQUIRE(wait_for(&e, parent, 0) == 0);
   REQUIRE(wait_for(&e, "SHELL_PROCESS ", 0) == 0);
-  process = strstr(e.bytes, "SHELL_PROCESS ");
+  process = strstr(e.capture->bytes, "SHELL_PROCESS ");
   escaped = now();
   while (!strchr(process, '\n') && now() - escaped < 1.0)
     REQUIRE(pump(&e, 10) == 0);
@@ -268,7 +270,7 @@ cleanup:
   test_no_flow = 0;
   if (failed)
     fprintf(stderr, "Chat blocked after terminal saturation\n%.2000s\n",
-            probe->bytes);
+            probe->capture ? probe->capture->bytes : "");
   close_editor(probe);
   free(probe);
   return failed;
@@ -331,12 +333,12 @@ static int exercise(const char *shell) {
   printed = e.printed_length;
   REQUIRE(send_bytes(&e, "!sh\r") == 0);
   REQUIRE(wait_for(&e, "SHELL_READY", mark) == 0);
-  position = e.printed + printed;
+  position = e.capture->printed + printed;
   quotes = 0;
   while ((position = strstr(position, "> !sh")) != NULL) {
-    size_t at = (size_t)(position - e.printed);
-    if (e.print_rows[at] < e.rows - 1) {
-      REQUIRE(e.print_columns[at] == 0);
+    size_t at = (size_t)(position - e.capture->printed);
+    if (e.capture->print_rows[at] < e.rows - 1) {
+      REQUIRE(e.capture->print_columns[at] == 0);
       ++quotes;
     }
     ++position;
@@ -635,7 +637,8 @@ cleanup:
   if (failed)
     fprintf(stderr,
             "Chat connection control failed: state=%d key=%lu\n%.2000s\n",
-            state < 6 ? states[state] : -1, (unsigned long)key, probe->bytes);
+            state < 6 ? states[state] : -1, (unsigned long)key,
+            probe->capture ? probe->capture->bytes : "");
   close_editor(probe);
   remote_owner = owner;
   unsetenv("SOFTLINE_CHAT_TEST_STALL_HELLO");
@@ -723,15 +726,16 @@ int main(int argc, char **argv) {
     close_editor(&e);
     goto cleanup;
   }
-  position = e.bytes;
+  position = e.capture->bytes;
   while ((position = strstr(
               position, "Shell requires an interactive terminal.")) != NULL) {
     ++count;
     ++position;
   }
-  failed = count != 2 || !strstr(e.bytes, "!sh arg") ||
-           !strstr(e.bytes, "/shell arg") || strstr(e.bytes, "SHELL_READY") ||
-           strstr(e.bytes, "\033[");
+  failed = count != 2 || !strstr(e.capture->bytes, "!sh arg") ||
+           !strstr(e.capture->bytes, "/shell arg") ||
+           strstr(e.capture->bytes, "SHELL_READY") ||
+           strstr(e.capture->bytes, "\033[");
   close_editor(&e);
 cleanup:
   remove_files(history_dir);

@@ -5,8 +5,12 @@
 
 typedef struct sl_form_live {
   struct sl_form_live *next;
+  unsigned long serial;
   sl_t *editor;
   const sl_form_request_t *request;
+  const sl_form_action_t *cancel;
+  const sl_form_action_t *buttons[SL_FORM_ACTIONS_MAX];
+  size_t button_count;
   sl_form_callback_t callback;
   sl_form_question_renderer_t render_question;
   void *context;
@@ -32,7 +36,9 @@ int sl_form_collect(const sl_form_request_t *request,
 void sl_form_detach(sl_form_live_t *form);
 int sl_form_editing(const sl_form_live_t *form);
 const sl_form_action_t *sl_form_answer_action(const sl_form_request_t *request);
-void sl_form_cycle(sl_t *editor);
+unsigned long sl_form_cycle_id(sl_t *editor);
+int sl_form_cycle(sl_t *editor, unsigned long serial);
+void sl_form_apply_pending_focus(sl_t *editor);
 void sl_form_prepare_question(sl_form_live_t *form, int width);
 int sl_form_key(sl_t *editor, int key, char *bytes, size_t length);
 

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 
 #include "softline/softline.h"
@@ -7,8 +8,54 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#include <stdint.h>
+#include <sys/uio.h>
+#endif
+
+#define DEFAULT_STACK (128u * 1024u)
+#define EXPLICIT_STACK (256u * 1024u)
+
+static int check_worker_stack(size_t expected) {
+#if defined(__linux__) && defined(__GLIBC__)
+  pthread_attr_t attributes;
+  size_t size, guard;
+  void *base;
+  int status;
+  char byte;
+  struct iovec local, remote;
+  if (!getenv("SOFTLINE_TEST_WORKER_STACK"))
+    return 0;
+  if (pthread_getattr_np(pthread_self(), &attributes) != 0)
+    return -1;
+  status = pthread_attr_getstack(&attributes, &base, &size);
+  if (!status)
+    status = pthread_attr_getguardsize(&attributes, &guard);
+  if (pthread_attr_destroy(&attributes) != 0 || status || size != expected ||
+      !guard) {
+    fprintf(stderr, "Unexpected worker stack or missing guard\n");
+    return -1;
+  }
+  /* Verify that accessing the glibc guard faults. The kernel reports
+   * EFAULT to this self-read without crashing the streaming consumer. */
+  local.iov_base = &byte;
+  local.iov_len = 1;
+  remote.iov_base = (void *)((uintptr_t)base - 1);
+  remote.iov_len = 1;
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != -1 ||
+      errno != EFAULT) {
+    fprintf(stderr, "Worker stack guard did not fault\n");
+    return -1;
+  }
+#else
+  (void)expected;
+#endif
+  return 0;
+}
 
 /* The test composer never accumulates rendered output: libmdf pushes through
  * a bounded pipe and the owner thread forwards each read to Softline's live
@@ -113,6 +160,11 @@ static void *render_markdown(void *userdata) {
   int error;
 
   stream = (struct renderer_stream *)userdata;
+  if (check_worker_stack(DEFAULT_STACK) != 0) {
+    stream->status = MDF_ERROR_IO;
+    (void)close(stream->write_fd);
+    return NULL;
+  }
   renderer = NULL;
   mdf_options_init(&options);
   options.ansi_mode = MDF_ANSI_ON;
@@ -184,6 +236,7 @@ static void *check_output(void *userdata) {
   ssize_t read_count;
 
   check = (struct output_check *)userdata;
+  check->failed = check_worker_stack(EXPLICIT_STACK) != 0;
   for (;;) {
     do {
       read_count = read(check->read_fd, buffer, sizeof(buffer));
@@ -295,14 +348,28 @@ failed:
   return 1;
 }
 
-int main(int argc, char **argv) {
-  const char *markdown = argc > 1
-                             ? "before [label](https://example.org/) after\n"
-                             : "# hello\n\nworld\n";
+static int start_output(pthread_t *thread, struct output_check *output) {
+  pthread_attr_t attributes;
+  int status;
+  if (!getenv("SOFTLINE_TEST_WORKER_STACK"))
+    return pthread_create(thread, NULL, check_output, output);
+  status = pthread_attr_init(&attributes);
+  if (status)
+    return status;
+  status = pthread_attr_setstacksize(&attributes, EXPLICIT_STACK);
+  if (!status)
+    status = pthread_create(thread, &attributes, check_output, output);
+  (void)pthread_attr_destroy(&attributes);
+  return status;
+}
+
+static int stream_test(int osc8) {
+  const char *markdown = osc8 ? "before [label](https://example.org/) after\n"
+                              : "# hello\n\nworld\n";
   const char *expected =
-      argc > 1 ? "before \033]8;;https://example.org/\033\\label\033]8;;\033\\ "
-                 "after\n"
-               : "# hello\n\nworld\n";
+      osc8 ? "before \033]8;;https://example.org/\033\\label\033]8;;\033\\ "
+             "after\n"
+           : "# hello\n\nworld\n";
   int rendered_pipe[2];
   int output_pipe[2];
   pthread_t renderer_thread;
@@ -345,7 +412,7 @@ int main(int argc, char **argv) {
   output.expected_length = strlen(expected);
   sl_config_init(&config);
   config.output_fd = output_pipe[1];
-  config.osc8_mode = argc > 1 ? SL_OSC8_ON : SL_OSC8_OFF;
+  config.osc8_mode = osc8 ? SL_OSC8_ON : SL_OSC8_OFF;
   softline = sl_create_with_config(&config);
   if (softline == NULL) {
     (void)close(rendered_pipe[0]);
@@ -358,7 +425,7 @@ int main(int argc, char **argv) {
   if (sl_get_osc8_info(softline, &info) != SL_OK)
     return 1;
   renderer.osc8 = info.enabled;
-  if (pthread_create(&output_thread, NULL, check_output, &output) != 0) {
+  if (start_output(&output_thread, &output) != 0) {
     softline->destroy(softline);
     (void)close(rendered_pipe[0]);
     (void)close(rendered_pipe[1]);
@@ -416,4 +483,29 @@ int main(int argc, char **argv) {
     return 1;
   }
   return 0;
+}
+
+struct stream_case {
+  int osc8, status;
+};
+
+static void *own_stream(void *userdata) {
+  struct stream_case *test = userdata;
+  test->status =
+      check_worker_stack(DEFAULT_STACK) != 0 ? 1 : stream_test(test->osc8);
+  return NULL;
+}
+
+int main(int argc, char **argv) {
+  struct stream_case test;
+  pthread_t owner;
+  (void)argv;
+  test.osc8 = argc > 1;
+  test.status = 1;
+  if (!getenv("SOFTLINE_TEST_WORKER_STACK"))
+    return stream_test(test.osc8);
+  if (pthread_create(&owner, NULL, own_stream, &test) != 0 ||
+      pthread_join(owner, NULL) != 0)
+    return 1;
+  return test.status;
 }

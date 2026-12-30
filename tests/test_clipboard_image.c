@@ -6,6 +6,7 @@ struct file_set {
   char *paths[512];
   size_t used, count;
 };
+static struct file_set *inventories;
 static int path_order(const void *a, const void *b) {
   return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
@@ -72,12 +73,12 @@ static void remove_owned(const char *path) {
   closedir(directory);
 }
 static int unchanged(const char *base, const struct file_set *before) {
-  struct file_set after;
+  struct file_set *after = &inventories[1];
   size_t index;
-  if (inventory(base, &after) || before->count != after.count)
+  if (inventory(base, after) || before->count != after->count)
     return 0;
   for (index = 0; index < before->count; ++index)
-    if (strcmp(before->paths[index], after.paths[index]))
+    if (strcmp(before->paths[index], after->paths[index]))
       return 0;
   return 1;
 }
@@ -102,7 +103,7 @@ static int local_cases(const char *fixture, const char *build,
   const char *original_display = getenv("DISPLAY");
   char display[256];
   int failed = 0, index;
-  struct file_set before;
+  struct file_set *before = &inventories[0];
   memset(&small, 0, sizeof(small));
   memset(&large, 0, sizeof(large));
   memset(&oversized, 0, sizeof(oversized));
@@ -134,7 +135,7 @@ static int local_cases(const char *fixture, const char *build,
     images[1] = &jpeg;
     images[2] = &large;
     setenv("SOFTLINE_TEST_IMAGE_TEMPLATE", "/proc/softline-no-staging/*", 1);
-    CHECK(inventory(base, &before) == 0);
+    CHECK(inventory(base, before) == 0);
     for (item = 0; item < 3; ++item) {
       CHECK(offer((struct image *)images[item]) == 0);
       hash = 2166136261UL;
@@ -146,23 +147,23 @@ static int local_cases(const char *fixture, const char *build,
             0);
       CHECK(!strcmp(result.line, "a/backend/imageb") &&
             !strcmp(result.error, expected));
-      CHECK(unchanged(base, &before));
+      CHECK(unchanged(base, before));
       if (getenv("SOFTLINE_TEST_LUA")) {
         CHECK(run_case(fixture, base, "ab\002\026", "lua-adapter", &result) ==
               0);
         CHECK(!strcmp(result.line, "a/backend/imageb") &&
               !strcmp(result.error, expected));
-        CHECK(unchanged(base, &before));
+        CHECK(unchanged(base, before));
       }
     }
     CHECK(offer(&large) == 0);
     CHECK(run_case(fixture, base, "draft\026", "adapter", &result) == 0);
     CHECK(!strcmp(result.line, "draft/backend/image") &&
-          !strcmp(result.error, expected) && unchanged(base, &before));
+          !strcmp(result.error, expected) && unchanged(base, before));
     CHECK(offer(&oversized) == 0);
     CHECK(run_case(fixture, base, "draft\026", "adapter", &result) == 0);
     CHECK(!strcmp(result.line, "draft") && strstr(result.error, "byte limit") &&
-          unchanged(base, &before));
+          unchanged(base, before));
     hash = 2166136261UL;
     for (byte = 0; byte < oversized.length; ++byte)
       hash = ((hash ^ oversized.bytes[byte]) * 16777619UL) & 0xffffffffUL;
@@ -170,7 +171,7 @@ static int local_cases(const char *fixture, const char *build,
              (unsigned long)oversized.length, hash);
     CHECK(run_case(fixture, base, "draft\026", "adapter-wide", &result) == 0);
     CHECK(!strcmp(result.line, "draft/backend/image") &&
-          !strcmp(result.error, expected) && unchanged(base, &before));
+          !strcmp(result.error, expected) && unchanged(base, before));
     unsetenv("SOFTLINE_TEST_IMAGE_TEMPLATE");
     CHECK(offer(&small) == 0);
   }
@@ -207,10 +208,10 @@ static int local_cases(const char *fixture, const char *build,
   *strrchr(path, '/') = 0;
   CHECK(secure_mode(path, 0700));
   setenv("SOFTLINE_TEST_IMAGE_TEMPLATE", "{{XDG_CACHE_HOME}}/deep/*/image", 1);
-  CHECK(inventory(base, &before) == 0);
+  CHECK(inventory(base, before) == 0);
   CHECK(run_case(fixture, base, "draft\026\r", "limit", &result) == 0);
   CHECK(!strcmp(result.line, "draft") && strstr(result.error, "line limit") &&
-        unchanged(base, &before));
+        unchanged(base, before));
   setenv("SOFTLINE_TEST_IMAGE_TEMPLATE", "{{XDG_CACHE_HOME}}/extensions/*/.png",
          1);
   CHECK(run_case(fixture, base, "\026\r", NULL, &result) == 0);
@@ -229,10 +230,10 @@ static int local_cases(const char *fixture, const char *build,
         !*result.error);
   unsetenv("SOFTLINE_TEST_IMAGE_TEMPLATE");
   setenv("SOFTLINE_TEST_DISABLE_IMAGE_PASTE", "1", 1);
-  CHECK(inventory(base, &before) == 0);
+  CHECK(inventory(base, before) == 0);
   CHECK(run_case(fixture, base, "draft\026\r", NULL, &result) == 0);
   CHECK(!strcmp(result.line, "draft") && strstr(result.error, "disabled") &&
-        unchanged(base, &before));
+        unchanged(base, before));
   unsetenv("SOFTLINE_TEST_DISABLE_IMAGE_PASTE");
   CHECK(run_case(fixture, base, "\026 \026\r", NULL, &result) == 0);
   end = strchr(result.line, ' ');
@@ -241,11 +242,11 @@ static int local_cases(const char *fixture, const char *build,
   strcpy(other, end + 1);
   CHECK(strcmp(result.line, other) && bytes_equal(result.line, &small) &&
         bytes_equal(other, &small) && !*result.error);
-  CHECK(inventory(base, &before) == 0);
+  CHECK(inventory(base, before) == 0);
   CHECK(run_case(fixture, base, "pre\033[200~\026\033[201~\r", NULL, &result) ==
         0);
   CHECK(!strcmp(result.line, "pre\026") && !*result.error &&
-        unchanged(base, &before));
+        unchanged(base, before));
   CHECK(offer(&jpeg) == 0);
   CHECK(run_case(fixture, base, "\026\r", NULL, &result) == 0);
   snprintf(directory, sizeof(directory), "%s/softline", base);
@@ -257,23 +258,23 @@ static int local_cases(const char *fixture, const char *build,
   CHECK(image_path(&result, "", "", &large, directory, path) == 0 &&
         !*result.error);
   CHECK(offer(&oversized) == 0);
-  CHECK(inventory(base, &before) == 0);
+  CHECK(inventory(base, before) == 0);
   CHECK(run_case(fixture, base, "draft\026\r", NULL, &result) == 0);
   CHECK(!strcmp(result.line, "draft") &&
-        strstr(result.error, "exceeded 32 MiB") && unchanged(base, &before));
+        strstr(result.error, "exceeded 32 MiB") && unchanged(base, before));
   invalid.bytes = (unsigned char *)"not actually a PNG";
   invalid.length = strlen((char *)invalid.bytes);
   invalid.mime = "image/png";
   CHECK(offer(&invalid) == 0);
-  CHECK(inventory(base, &before) == 0);
+  CHECK(inventory(base, before) == 0);
   CHECK(run_case(fixture, base, "draft\026\r", NULL, &result) == 0);
   CHECK(!strcmp(result.line, "draft") &&
-        strstr(result.error, "transfer failed") && unchanged(base, &before));
+        strstr(result.error, "transfer failed") && unchanged(base, before));
   CHECK(offer(&small) == 0);
-  CHECK(inventory(base, &before) == 0);
+  CHECK(inventory(base, before) == 0);
   CHECK(run_case(fixture, base, "draft\026\r", "limit", &result) == 0);
   CHECK(!strcmp(result.line, "draft") && strstr(result.error, "line limit") &&
-        unchanged(base, &before));
+        unchanged(base, before));
   gtk.text(clipboard, "plain clipboard text", -1);
   pump();
   CHECK(run_case(fixture, base, "draft\026\r", NULL, &result) == 0);
@@ -712,9 +713,9 @@ static int chat_case(const char *chat, const char *owner, const char *build,
                strstr(output + cancel_start,
                       mode == 2 ? "Thinking..." : "image upload cancelled") &&
                strstr(output, "kept")) {
-      struct file_set entries;
-      CHECK(inventory(backend, &entries) == 0);
-      if (!entries.count) {
+      struct file_set *entries = &inventories[2];
+      CHECK(inventory(backend, entries) == 0);
+      if (!entries->count) {
         retry_start = used;
         CHECK(write(master, "\025image \026", 8) == 8);
         phase = 4;
@@ -788,7 +789,7 @@ cleanup:
   }
   return failed;
 }
-int main(int argc, char **argv) {
+static int run_cases(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--auth-owner"))
     return auth_owner(argv[2]);
   if ((argc != 4 && argc != 5 && argc != 6) || load())
@@ -803,4 +804,16 @@ int main(int argc, char **argv) {
   if (argc != 4)
     return 2;
   return local_cases(argv[1], argv[2], argv[3]);
+}
+
+int main(int argc, char **argv) {
+  int result;
+  inventories = calloc(3, sizeof(*inventories));
+  if (!inventories) {
+    perror("test capture allocation");
+    return 1;
+  }
+  result = run_cases(argc, argv);
+  free(inventories);
+  return result;
 }

@@ -26,6 +26,8 @@ static const char *const observed[] = {
     "A short answer", "Next step",           "A longer answer", "> draft",
     "> queued",       "Operation cancelled", "Q 1. queued"};
 
+/* Cases run serially and each starts with an empty recording. */
+static char *recording_buffer;
 struct terminal {
   int fd, rows, cols, row, col, escape;
   int saved_row, saved_col, scroll_top, scroll_bottom;
@@ -39,7 +41,7 @@ struct terminal {
   size_t read_chunk;
   unsigned int seen;
   char cells[MAX_ROWS][MAX_COLS + 1];
-  char raw[RAW_CAP];
+  char *raw;
   unsigned int scrolls, region_scrolls;
   char history[128][MAX_COLS + 1];
 };
@@ -77,6 +79,8 @@ static void term_clear(struct terminal *t) {
 
 static void term_init(struct terminal *t, int fd, int cols, int rows) {
   memset(t, 0, sizeof(*t));
+  t->raw = recording_buffer;
+  t->raw[0] = 0;
   t->fd = fd;
   t->cols = cols;
   t->rows = rows;
@@ -1979,7 +1983,7 @@ static int isolate_example_history(void) {
   return result;
 }
 
-int main(int argc, char **argv) {
+static int run_cases(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc == 2 && strcmp(argv[1], "frames") == 0) {
     test_queue_after_output_fills_prompt_region(SL_PROMPT_THEME_PLAIN);
@@ -2037,4 +2041,16 @@ int main(int argc, char **argv) {
   test_chat_piped_input_terminal_output(argv[2]);
   printf("%d/%d tests passed\n", tests_passed, tests_run);
   return tests_passed == tests_run ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+  int result;
+  recording_buffer = malloc(RAW_CAP);
+  if (!recording_buffer) {
+    perror("test capture allocation");
+    return 1;
+  }
+  result = run_cases(argc, argv);
+  free(recording_buffer);
+  return result;
 }

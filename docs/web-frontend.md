@@ -12,6 +12,7 @@ thread. Initialize with `sl_www_config_init()`; `enabled` defaults to zero.
 | --- | --- | --- |
 | `make run-chat-web` | Local ANSI and browser | 8080 |
 | `make run-chat-web-only` | Local browser only | 8080 |
+| `make run-chat-remote-demo` | Remote ANSI client and queue owner together | 8080 and 8081 |
 | `make run-chat-queue-server` | Shared remote conversation owner and browser | 8081 |
 | `make run-chat-remote` | Remote ANSI client and browser | 8080 |
 
@@ -333,10 +334,31 @@ current pending requests only after authenticating the connection again.
 
 The browser labels pending approvals, questions, and forms above the prompt
 queue. Open a review with its button or use Alt+A to cycle and Escape to
-return to chat. Each question keeps its draft and selection while cycling.
+return to chat without responding. With focus inside the panel, Alt+C
+(Option+C on macOS, including layouts that produce `ç`)
+sends the action whose kind is `cancel`, using its host-defined ID and
+omitting all field values. Without that action, Alt+C has no effect on
+the request. Each question keeps its draft and selection while cycling.
 The conversation and editor continue while forms are pending. Confirmation
 previews are literal. A request with an `answer` action renders the question
-as Markdown and shows a themed answer editor. Enter sends from that editor.
+as Markdown and shows a themed answer editor. With `form_option` events on
+its single text field, the editor lists the answers vertically. Each label
+wraps independently. The final row is a text area with an **Other…**
+placeholder. Use ↑/↓ to move. Selecting the last row focuses it immediately.
+Opening or returning to a choice question scrolls its selected answer into
+view within the panel. A validation error appears immediately above the
+selected answer and stays with it when the question reopens.
+If the host rejects the whole request, the panel reveals the message
+without moving the surrounding conversation. On a choice question the
+message appears beside the selected answer, including when the operator
+reopens the question after a rejection. If keyboard focus is still in the
+panel, it returns to the answer so the operator can revise and resubmit it.
+Focus outside the panel stays where the operator moved it. Selecting
+another answer or editing the write-in clears the previous rejection.
+Cycling to another request preserves the write-in
+text and caret even when a preset is selected.
+Enter sends the selected label or typed answer as the field text.
+Shift+Enter inserts a newline in the text area.
 Click an approval action, or use h/l or the arrow keys to reach it and `x`
 to choose. The browser sends one `form_result` action
 with `id` and `choice`. Collecting actions

@@ -31,6 +31,8 @@ fields are:
 - `output_fd`
 - `screen_width`
 - `live_scroll_region`
+- `startup_banner` (optional string emitted on the first TUI output stream
+  open, with a final line break added when needed)
 - `disable_image_paste` (default `false`; disables built-in Ctrl-V image capture)
 - `disable_prompt_trim` (default `false`; preserves whitespace at either end of a submitted prompt when `true`)
 - `image_paste_path_template` (default `nil`; XDG cache path)
@@ -81,9 +83,9 @@ live scroll regions, status lines, and spinners are off; the theme is
   preserved; original flags are restored on release.
 - `sl:next_prompt([prompt])` returns `line, source, id`. The ID is zero for a
   direct draft without queued origin. With the native local queue, automatic
-  delivery
-  dispatches FIFO entries before opening an editor; manual delivery retains
-  them for explicit take or Alt-Enter promotion. `source` is
+  delivery waits for any unfinished paste before dispatching FIFO entries.
+  Manual delivery retains them for explicit take or Alt-Enter promotion.
+  `source` is
   `PROMPT_SOURCE_QUEUED`, `PROMPT_SOURCE_DIRECT`, or
   `PROMPT_SOURCE_PROMOTED`. On interactive handles it retains terminal input
   ownership between results; `close()` restores the terminal. On no result it
@@ -184,13 +186,19 @@ live scroll regions, status lines, and spinners are off; the theme is
   visible alongside it. Approval decisions follow FIFO arrival order through
   editing, requeueing and cancellation. Later held messages appear only in
   the count until the first is decided. Out-of-order `queue_approve` and
-  `queue_reject` calls fail without changing the queue. Alt-A focuses
-  approval with inverted foreground/background on the compact heading.
+  `queue_reject` calls fail without changing the queue.
+  With a draft, Alt-A opens a review dialog for the oldest held entry.
+  Use h/l or Left/Right to select Approve or Reject and `x` to choose.
+  Alt-Y approves and Alt-N rejects the displayed revision. Enter leaves the
+  draft unsent. Escape restores the draft and cursor.
+  With an empty draft, Alt-A focuses the inline approval and inverts the
+  compact heading.
   The cursor stays at its draft editing position; only key routing changes.
-  Only focused Alt-Y/Alt-N approve/reject (case-insensitive); Enter never approves.
-  Escape returns to typing. Alt-E edits the full
-  offered entry in either focus state; submission/requeue
-  keeps its identity, hold, destination and approval priority. Ordinary typing
+  Focused Alt-Y/Alt-N approve/reject (case-insensitive). Enter never approves.
+  Escape returns to typing. Alt-E edits the full offered entry when the chat
+  draft is empty. Enter saves the edit with its identity, hold, destination
+  and approval priority. In the queued-turns profile, Alt+Return saves and
+  approves the held edit for steering. Ordinary typing
   returns keyboard focus to input and remains unheld; plain Y/N remain
   ordinary text in either focus state.
   The approval prompt uses `A `; normal text starts with two spaces.
@@ -242,7 +250,8 @@ live scroll regions, status lines, and spinners are off; the theme is
   that edit is requeued, delivered, cancelled or explicitly rejected.
 - `sl:queue_clear()` clears queued entries without changing the active draft;
   `sl:queue_draft()` atomically queues an active nonempty draft, or deletes the
-  edited queue entry if its draft is empty.
+  edited queue entry if its draft is empty. Success discards the rest of
+  a paste into that draft. On failure the paste continues in the same draft.
 - `sl:queue_mode(index)` returns `softline.QUEUE_MODE_QUEUED` or
   `softline.QUEUE_MODE_STEER`; `sl:queue_set_mode(index, mode)` changes an
   entry's delivery intent. The host chooses which steer to take at a safe seam.
@@ -262,8 +271,9 @@ live scroll regions, status lines, and spinners are off; the theme is
   While idle, a fresh draft that submits directly reports
   `PROMPT_SOURCE_DIRECT`. An immediately delivered queued edit or promoted
   entry reports `PROMPT_SOURCE_PROMOTED`. Enter on a queued edit saves in
-  place. Alt-Enter saves it as a steer and releases that entry's stop, subject
-  to its remaining delivery gates. A new direct turn resumes the backlog.
+  place. Alt-Enter saves it as a steer, approves the edited entry if held,
+  and releases its stop. Execution readiness still applies. A new direct
+  turn resumes the backlog.
 - `sl:queue_keys()` returns a table with `enqueue_draft`, `edit_newest`, and
   `submit_or_promote_newest`; pass a table with those fields to
   `sl:set_queue_keys(keys)` to override built-in actions. Use `nil` for a
@@ -350,9 +360,13 @@ live scroll regions, status lines, and spinners are off; the theme is
   `softline.QUEUE_MODE_STEER`). All delays default to zero and the mode
   defaults to queued. With zero character delay, the full prompt is inserted
   together. Real input takes over the draft and cancels auto-submit.
+  A focused dialog blocks new simulations and cancels any current one,
+  preserving text already typed.
 - `sl:cancel_prompt_simulation()` cancels automation and leaves visible text
   editable.
-- `sl:cancel()` cancels the active `readline()`.
+- `sl:cancel()` cancels the active `readline()`. If a callback cancels or
+  submits during a chat paste, Softline discards the remaining paste
+  before accepting fresh input or focusing a pending form.
 - `sl:bind_key(key, callback)` binds a decoded key to a callback. The callback
   receives the key code and returns a `softline.KEY_ACTION_*` value, or `nil`
   to mark the key handled. Passing `nil` as the callback removes the binding.
@@ -639,7 +653,7 @@ renderer:close()
 ```
 
 `lua_libmdf_stream` tests this composition using the checksum-pinned libmdf
-0.23.1 Lua facade against the existing SDK. It feeds one-byte Markdown and chart
+0.24.0 Lua facade against the matching SDK. It feeds one-byte Markdown and chart
 fragments, verifies output before EOF and concurrent typing, and constructs both
 handles on a coroutine collected before later callbacks. The facade is built
 only under the local Lua test runtime; libsoftline and its installed Lua module
@@ -835,6 +849,10 @@ callbacks and a borrowed context.
   request callback synchronously. The next native dispatch requests resync.
 - `sl:queue_backend_info()` returns backend enablement, synchronization,
   queue revision, visible/total counts and retained request count.
+  After a failed synchronization, `pending_count` includes saved edits waiting
+  for automatic approval outside the ordinary request limit. Removing the
+  item or lifting its hold clears that wait, even without a request ID.
+  Rejected automatic releases awaiting a new revision also count here.
 - `sl:queue_backend_entry(index)` returns a Lua table copied from the native
   view, including opaque backend identity and revision.
 - `sl:queue_backend_pending(index)` returns the retained request fields plus
@@ -856,8 +874,15 @@ Response statuses are `softline.QUEUE_ACCEPTED`, `softline.QUEUE_REJECTED` and
 `softline.ERROR_NOT_READY`.
 
 Enter/queue keys hand off offers and keep the native editor/watch loop active.
-Alt-E opens a queued edit only after its hold is acknowledged. Enter requeues
-under that same identity; empty submission/Alt-N requests withdrawal. Approval
+Native Alt-E requires both `QUEUE_BEGIN_EDIT` and `QUEUE_ABORT_EDIT` so
+Softline can release a cancelled or superseded hold. It opens a queued
+edit only after its hold is acknowledged. Enter requeues
+under that same identity; empty submission/Alt-N requests withdrawal.
+A duplicate withdrawal returns `nil, softline.ERROR_NOT_READY` while the
+request is outstanding or the row still records that withdrawn revision.
+Eviction drops the row's record. If the row returns, the backend must check
+the item ID and revision again before removing it. A rejected withdrawal can
+be retried, including after submitting an empty edit. Approval
 markers change only with backend observations. Backend entries cannot be taken
 as local model input. Legacy synchronous mutation methods report unsupported in
 backend mode; use typed requests for clear, auto-approval, policy and intent.
@@ -872,7 +897,12 @@ remains editable/submittable; the recovered edit opens when the editor is empty.
 reserve one synchronization, resolution and STOP request each. Native
 cancellation/interrupt sends STOP before ABORT_EDIT, even at an ordinary
 one-request limit. A pending STOP is not duplicated; on disconnect it remains
-unknown and must be resolved by its original ID. Callbacks run on the
+unknown and must be resolved by its original ID. If an automatic release
+is rejected, Softline retries only for the same edit token on a different
+revision of that item. Waiting releases and deferred approvals share up to
+`prompt_queue_max_entries` extra slots. A native edit or save-and-approve
+needs space for its follow-up. At that limit, Enter can still save an
+open edit for manual approval. Callbacks run on the
 calling coroutine, including when the constructor's coroutine has been
 collected. Callback/context references are owned by the receiver and ordinary
 reference cycles remain collectible. Accepted offers enter auto-add history

@@ -74,12 +74,11 @@ exact_lightweight_version_tag() {
   fi
 }
 
-if [ -n "${SL_VERSION_OVERRIDE:-}" ]; then
-  normalize_version "${SL_VERSION_OVERRIDE}"
-  exit 0
-fi
-
 if is_git_worktree; then
+  if [ -n "${SL_VERSION_OVERRIDE:-}" ]; then
+    normalize_version "${SL_VERSION_OVERRIDE}"
+    exit 0
+  fi
   tag="$(exact_lightweight_version_tag)"
   if [ -n "${tag}" ]; then
     echo "${tag}"

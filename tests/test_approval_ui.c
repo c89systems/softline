@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <softline/softline.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -64,6 +65,8 @@ enum scenario {
   UPPER_APPROVE,
   UPPER_REJECT,
   ALT_A_BACK,
+  HOST_APPROVE_FIRST,
+  HOST_REJECT_FIRST,
   ALT_UNFOCUSED
 };
 struct ui {
@@ -116,6 +119,9 @@ static int is_steer(enum scenario kind) {
 static int is_preview(enum scenario kind) {
   return kind >= MESSAGE_TRUNCATE && kind <= MESSAGE_WORDS_TABS;
 }
+static int host_resolves_first(enum scenario kind) {
+  return kind == HOST_APPROVE_FIRST || kind == HOST_REJECT_FIRST;
+}
 static int binding(sl_t *sl, sl_key_t key, void *data,
                    sl_key_action_t *action) {
   struct ui *state = data;
@@ -160,6 +166,28 @@ static int ready(sl_t *sl, const sl_watch_event_t *event, void *data) {
     }
   }
   state->text[state->used] = 0;
+  if (host_resolves_first(state->kind) && state->phase == 1) {
+    if (strstr(state->text + state->mark, "[ Approve ]")) {
+      REQUIRE(!strcmp(sl_buffer(sl), "draft"));
+      REQUIRE((state->kind == HOST_APPROVE_FIRST
+                   ? sl_prompt_queue_approve(sl, state->id)
+                   : sl_prompt_queue_reject(sl, state->id)) == SL_OK);
+      /* Alt-E arrives in the same read as the host decision. It belongs
+       * to the retired modal, not the chat binding or the next approval. */
+      REQUIRE(send_keys(state, "\033ex\r"));
+      state->mark = state->used;
+      state->phase = 2;
+    }
+    return SL_OK;
+  }
+  if (host_resolves_first(state->kind) && state->phase == 2) {
+    if (strstr(state->text + state->mark, "draft")) {
+      REQUIRE(!strcmp(sl_buffer(sl), "draft"));
+      REQUIRE(send_keys(state, "!\r"));
+      state->phase = 3;
+    }
+    return SL_OK;
+  }
   question = strstr(state->text + state->mark, "Alt-A");
   if (!strstr(state->text + state->mark, "Alt-E") ||
       (!strstr(state->text + state->mark, "Queued:") &&
@@ -275,7 +303,10 @@ static int ready(sl_t *sl, const sl_watch_event_t *event, void *data) {
         REQUIRE(strstr(state->text, "edited café") &&
                 strstr(state->text, "second line"));
     }
-    if (is_preview(state->kind)) {
+    if (host_resolves_first(state->kind)) {
+      REQUIRE(send_keys(state, "draft\033a"));
+      state->phase = 1;
+    } else if (is_preview(state->kind)) {
       REQUIRE(strstr(state->text, "message-line-00"));
       if (state->kind >= MESSAGE_WORDS) {
         const char *expected =
@@ -404,8 +435,7 @@ static int ready(sl_t *sl, const sl_watch_event_t *event, void *data) {
   }
   return SL_OK;
 }
-static int run(enum scenario kind, int native, int width) {
-  struct ui state;
+static int run_ui(enum scenario kind, int native, int width, struct ui *state) {
   sl_config_t config;
   sl_prompt_source_t source;
   sl_prompt_queue_entry_info_t info;
@@ -417,9 +447,8 @@ static int run(enum scenario kind, int native, int width) {
   char message[1024] = "approval message";
   int i;
   int slave, deferred = kind >= CLEAR_DRAFT && kind <= SEARCH;
-  memset(&state, 0, sizeof(state));
   memset(&size, 0, sizeof(size));
-  state.kind = kind;
+  state->kind = kind;
   if (kind == MESSAGE_TRUNCATE) {
     for (i = 0; i < 40; i++)
       (void)snprintf(message + (size_t)i * 16u,
@@ -443,9 +472,9 @@ static int run(enum scenario kind, int native, int width) {
   }
   size.ws_col = (unsigned short)width;
   size.ws_row = 24;
-  CHECK(openpty(&state.master, &slave, NULL, NULL, &size) == 0);
+  CHECK(openpty(&state->master, &slave, NULL, NULL, &size) == 0);
   CHECK(tcgetattr(slave, &before) == 0);
-  CHECK(fcntl(state.master, F_SETFL, O_NONBLOCK) == 0);
+  CHECK(fcntl(state->master, F_SETFL, O_NONBLOCK) == 0);
   sl_config_init(&config);
   config.input_fd = config.output_fd = slave;
   config.prompt_queue = 1;
@@ -460,12 +489,16 @@ static int run(enum scenario kind, int native, int width) {
     CHECK(sl_set_status_busy(sl, 1) == SL_OK);
   }
   if (!deferred) {
-    CHECK(sl_prompt_queue_append(sl, message, 1, &state.id) == SL_OK);
+    CHECK(sl_prompt_queue_append(sl, message, 1, &state->id) == SL_OK);
+    if (host_resolves_first(kind)) {
+      CHECK(sl_prompt_queue_append(sl, "second", 1, &state->other) == SL_OK);
+      CHECK(sl_bind_key(sl, SL_KEY_ALT_E, binding, state) == SL_OK);
+    }
     if (is_steer(kind))
       CHECK(sl_prompt_queue_set_mode(sl, 0, SL_PROMPT_QUEUE_MODE_STEER) ==
             SL_OK);
     if (is_edit(kind)) {
-      CHECK(sl_prompt_queue_append(sl, "newer ordinary", 0, &state.other) ==
+      CHECK(sl_prompt_queue_append(sl, "newer ordinary", 0, &state->other) ==
             SL_OK);
       CHECK(sl_prompt_queue_set_mode(sl, 1, SL_PROMPT_QUEUE_MODE_STEER) ==
             SL_OK);
@@ -475,52 +508,60 @@ static int run(enum scenario kind, int native, int width) {
     CHECK(sl_output_stream_begin(sl) == SL_OK);
   }
   if (kind == BINDING)
-    CHECK(sl_bind_key(sl, (sl_key_t)'y', binding, &state) == SL_OK);
+    CHECK(sl_bind_key(sl, (sl_key_t)'y', binding, state) == SL_OK);
   if (kind == FOCUSED_BINDING || kind == EDIT_OVERRIDE || kind == ESC_BACK)
     CHECK(sl_bind_key(sl,
                       kind == ESC_BACK ? SL_KEY_ESCAPE
                       : kind == EDIT_OVERRIDE
                           ? SL_KEY_ALT_E
                           : (sl_key_t)(SL_KEY_ALT_BASE + 'y'),
-                      binding, &state) == SL_OK);
+                      binding, state) == SL_OK);
   if (kind == SEARCH) {
     CHECK(sl_history_add(sl, "history draft") == SL_OK);
   } else if (kind == ARROW_INPUT) {
     CHECK(sl_history_add(sl, "history-draft") == SL_OK);
   }
-  CHECK(sl_watch_add(sl, state.master, SL_WATCH_READ, ready, &state, &watch) ==
+  CHECK(sl_watch_add(sl, state->master, SL_WATCH_READ, ready, state, &watch) ==
         SL_OK);
-  timeout_master = state.master;
+  timeout_master = state->master;
   alarm(3);
   line = sl_next_prompt(sl, "> ", &source);
   if (kind == SEND_DRAFT) {
     CHECK(line && !strcmp(line, "draftyn") &&
           source == SL_PROMPT_SOURCE_DIRECT);
-    CHECK(sl_last_prompt_id(sl) == 0 && !state.questions);
+    CHECK(sl_last_prompt_id(sl) == 0 && !state->questions);
     sl_free_string(sl, line);
     line = sl_next_prompt(sl, "> ", &source);
   } else if (kind == CANCEL) {
     CHECK(!line && sl_last_readline_status(sl) == SL_READLINE_CANCELLED);
     CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
-          info.id == state.id);
+          info.id == state->id);
     line = sl_next_prompt(sl, "> ", &source);
   }
   alarm(0);
   timeout_master = -1;
-  if (state.failed ||
-      state.questions != (is_edit(kind) || kind == CANCEL || kind == ESC_BACK ||
-                                  kind == ALT_A_BACK
-                              ? 2
-                              : 1))
+  if (state->failed ||
+      state->questions != (is_edit(kind) || kind == CANCEL ||
+                                   kind == ESC_BACK || kind == ALT_A_BACK
+                               ? 2
+                               : 1))
     fprintf(stderr, "UI %d native %d phase %d questions %d: %s\n", kind, native,
-            state.phase, state.questions, state.text);
-  CHECK(!state.failed &&
-        state.questions == (is_edit(kind) || kind == CANCEL ||
-                                    kind == ESC_BACK || kind == ALT_A_BACK
-                                ? 2
-                                : 1));
-  if ((kind >= TYPE_NORMAL && kind <= ENTER_NORMAL) || kind == ENTER_FOCUSED ||
-      kind == ARROW_INPUT || kind == ALT_A_BACK || kind == ALT_UNFOCUSED) {
+            state->phase, state->questions, state->text);
+  CHECK(!state->failed &&
+        state->questions == (is_edit(kind) || kind == CANCEL ||
+                                     kind == ESC_BACK || kind == ALT_A_BACK
+                                 ? 2
+                                 : 1));
+  if (host_resolves_first(kind)) {
+    CHECK(state->phase == 3 && line && !strcmp(line, "draft!") &&
+          source == SL_PROMPT_SOURCE_DIRECT);
+    CHECK(sl_prompt_queue_info(sl, index_of(sl, state->other), &info) ==
+              SL_OK &&
+          info.held);
+    sl_free_string(sl, line);
+  } else if ((kind >= TYPE_NORMAL && kind <= ENTER_NORMAL) ||
+             kind == ENTER_FOCUSED || kind == ARROW_INPUT ||
+             kind == ALT_A_BACK || kind == ALT_UNFOCUSED) {
     CHECK(line &&
           !strcmp(line, kind == ENTER_NORMAL || kind == ENTER_FOCUSED ? ""
                         : kind == ARROW_INPUT   ? "history-draft"
@@ -529,7 +570,7 @@ static int run(enum scenario kind, int native, int width) {
                                                 : "yn"));
     CHECK(source == SL_PROMPT_SOURCE_DIRECT && sl_last_prompt_id(sl) == 0);
     CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
-          info.id == state.id);
+          info.id == state->id);
     sl_free_string(sl, line);
   } else if (kind == STEER || is_edit(kind) || kind == BINDING ||
              kind == INTERRUPT || kind == END_INPUT || kind == CALLBACK_ERROR ||
@@ -540,11 +581,11 @@ static int run(enum scenario kind, int native, int width) {
                         : kind == CALLBACK_ERROR ? SL_READLINE_ERROR
                                                  : SL_READLINE_CANCELLED));
     if (kind == BINDING)
-      CHECK(state.phase == 9 && sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+      CHECK(state->phase == 9 && sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
             info.held);
     if (kind == INTERRUPT || kind == END_INPUT || kind == CALLBACK_ERROR)
       CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
-            info.id == state.id);
+            info.id == state->id);
   } else {
     CHECK(line &&
           !strcmp(line, kind == REJECT || kind == UPPER_REJECT ? "ordinary"
@@ -557,10 +598,10 @@ static int run(enum scenario kind, int native, int width) {
     CHECK(sl_last_prompt_id(sl) ==
           (kind == REJECT || kind == UPPER_REJECT || kind == AUTO_RETYPE
                ? 0
-               : state.id));
+               : state->id));
     if (kind == AUTO_RETYPE)
       CHECK(sl_prompt_queue_info(sl, 0, &info) == SL_OK && !info.held &&
-            info.id == state.id);
+            info.id == state->id);
     sl_free_string(sl, line);
   }
   if (native)
@@ -569,8 +610,17 @@ static int run(enum scenario kind, int native, int width) {
   CHECK(tcgetattr(slave, &after) == 0 && before.c_lflag == after.c_lflag &&
         before.c_iflag == after.c_iflag && before.c_oflag == after.c_oflag);
   close(slave);
-  close(state.master);
+  close(state->master);
   return 0;
+}
+
+static int run(enum scenario kind, int native, int width) {
+  struct ui *state = calloc(1, sizeof(*state));
+  int result;
+  CHECK(state != NULL);
+  result = run_ui(kind, native, width, state);
+  free(state);
+  return result;
 }
 
 /* A real external terminal driver: the library handle has no idle callback,
@@ -647,6 +697,337 @@ static int without_watch(int queued, sl_prompt_theme_t theme,
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   return 0;
 }
+enum release_time {
+  BEFORE_ALT_A,
+  IDLE_APPROVE,
+  IDLE_REJECT,
+  BOUND_OPEN,
+  BOUND_REVIEW,
+  REVIEW_NO_TRANSCRIPT,
+  INLINE_APPROVE,
+  INLINE_REJECT,
+  INLINE_CLEAR,
+  INLINE_DISABLE,
+  INLINE_AUTO
+};
+
+struct local_review {
+  struct ui ui;
+  enum release_time when;
+  int wake;
+  int replaced;
+  int answers;
+};
+
+static int inline_answer(sl_t *sl, sl_key_t key, void *data,
+                         sl_key_action_t *action) {
+  struct local_review *review = data;
+  (void)sl;
+  (void)key;
+  ++review->answers;
+  *action = SL_KEY_ACTION_HANDLED;
+  return SL_OK;
+}
+
+static int inline_release_step(sl_t *sl, struct local_review *review) {
+  struct ui *state = &review->ui;
+  switch (state->phase++) {
+  case 0:
+    REQUIRE(send_keys(state, "\033a"));
+    break;
+  case 1:
+    /* A forced redraw separates removal from the stale decisions. Neither
+     * shortcut may reach a chat binding, but ordinary typing must survive. */
+    REQUIRE(send_keys(state, "\014\033n\033yz"));
+    if (review->when == INLINE_APPROVE)
+      REQUIRE(sl_prompt_queue_approve(sl, state->id) == SL_OK);
+    else if (review->when == INLINE_REJECT)
+      REQUIRE(sl_prompt_queue_reject(sl, state->id) == SL_OK);
+    else if (review->when == INLINE_CLEAR)
+      REQUIRE(sl_prompt_queue_clear(sl) == SL_OK);
+    else if (review->when == INLINE_DISABLE)
+      REQUIRE(sl_set_prompt_queue(sl, 0, 4, 2) == SL_OK);
+    else
+      REQUIRE(sl_set_auto_approval(sl, 1) == SL_OK);
+    break;
+  case 2:
+    REQUIRE(!review->answers && !strcmp(sl_buffer(sl), "z"));
+    REQUIRE(send_keys(state, "\033n!\r"));
+    break;
+  default:
+    REQUIRE(0);
+  }
+  return SL_OK;
+}
+
+static int replace_from_binding(sl_t *sl, sl_key_t key, void *data,
+                                sl_key_action_t *action) {
+  struct local_review *review = data;
+  *action = key == SL_KEY_ALT_A ? SL_KEY_ACTION_PASS : SL_KEY_ACTION_HANDLED;
+  if (review->replaced)
+    return SL_OK;
+  review->replaced = 1;
+  return sl_prompt_queue_replace(sl, 0, "replacement");
+}
+
+static int release_before_focus(sl_t *sl, const sl_watch_event_t *event,
+                                void *context) {
+  struct ui *state = context;
+  char ch;
+  REQUIRE(read(event->fd, &ch, 1) == 1);
+  REQUIRE(sl_prompt_queue_reject(sl, state->id) == SL_OK);
+  REQUIRE(send_keys(state, "\033ax\r"));
+  return SL_OK;
+}
+
+static int local_review_step(sl_t *sl, struct local_review *review) {
+  struct ui *state = &review->ui;
+  sl_prompt_queue_entry_info_t info;
+  if (review->when >= INLINE_APPROVE)
+    return inline_release_step(sl, review);
+  switch (state->phase++) {
+  case 0:
+    REQUIRE(sl_set_buffer(sl, "draft") == SL_OK);
+    REQUIRE(sl_set_cursor(sl, 3) == SL_OK);
+    if (review->when == BEFORE_ALT_A) {
+      REQUIRE(write(review->wake, "a", 1) == 1);
+      ++state->phase;
+    } else if (review->when == BOUND_OPEN || review->when == BOUND_REVIEW) {
+      /* Replace during Alt-A itself, or during a control binding in
+       * the open dialog. The rest of the same burst is stale. */
+      REQUIRE(send_keys(state,
+                        review->when == BOUND_OPEN ? "\033ax" : "\033a\024x"));
+    } else if (review->when == REVIEW_NO_TRANSCRIPT) {
+      REQUIRE(send_keys(state, "\033a\024x"));
+    } else
+      REQUIRE(send_keys(state, "\033a"));
+    break;
+  case 1:
+    if (review->when == REVIEW_NO_TRANSCRIPT) {
+      REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+              info.id == state->id && !info.held);
+      REQUIRE(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+      REQUIRE(send_keys(state, "!\r"));
+      break;
+    }
+    if (review->when == BOUND_OPEN || review->when == BOUND_REVIEW) {
+      REQUIRE(review->replaced);
+      REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+              info.id == state->id && info.held);
+      REQUIRE(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+      REQUIRE(send_keys(state, review->when == BOUND_OPEN ? "\033ax" : "x"));
+      break;
+    }
+    REQUIRE(send_keys(state, "x\r"));
+    REQUIRE((review->when == IDLE_APPROVE
+                 ? sl_prompt_queue_approve(sl, state->id)
+                 : sl_prompt_queue_reject(sl, state->id)) == SL_OK);
+    break;
+  case 2:
+    if (review->replaced)
+      REQUIRE(sl_prompt_queue_info(sl, 0, &info) == SL_OK &&
+              info.id == state->id && !info.held);
+    REQUIRE(!strcmp(sl_buffer(sl), "draft") && sl_cursor(sl) == 3);
+    REQUIRE(send_keys(state, "!\r"));
+    break;
+  default:
+    REQUIRE(0);
+  }
+  return SL_OK;
+}
+
+static void local_review_idle(sl_t *sl, void *context) {
+  (void)local_review_step(sl, context);
+}
+
+static int split_edit_watch(sl_t *sl, const sl_watch_event_t *event,
+                            void *context) {
+  struct ui *state = context;
+  char ch;
+  REQUIRE(read(event->fd, &ch, 1) == 1);
+  if (ch == 's')
+    return sl_suspend(sl);
+  REQUIRE(send_keys(state, "\033eZ"));
+  return SL_OK;
+}
+
+static void split_edit_idle(sl_t *sl, void *context) {
+  struct local_review *review = context;
+  /* Let the inline offer appear, then suspend while reading the 'e'. */
+  if (!review->ui.phase++ && write(review->wake, ".s", 2) == 2)
+    return;
+  (void)sl_suspend(sl);
+}
+
+enum split_offer { SAME_OFFER, REPLACED_OFFER, LATE_OFFER, LATE_OFFER_NO_KEYS };
+
+static int inject_on_edit(sl_t *sl, sl_key_t key, void *data,
+                          sl_key_action_t *action) {
+  sl_prompt_id_t *id = data;
+  (void)key;
+  *action = SL_KEY_ACTION_PASS;
+  return sl_prompt_queue_append(sl, "late", 1, id);
+}
+
+static void suspend_after_burst(sl_t *sl, void *context) {
+  (void)context;
+  (void)sl_suspend(sl);
+}
+
+static int bound_edit_offer(int inject) {
+  struct winsize size = {24, 80, 0, 0};
+  sl_prompt_queue_entry_info_t info;
+  sl_prompt_id_t id = 0;
+  sl_prompt_source_t source;
+  sl_config_t config;
+  int master, slave;
+  sl_t *sl;
+  char *line;
+  CHECK(!openpty(&master, &slave, NULL, NULL, &size));
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  config.prompt_queue = 1;
+  sl = sl_create_with_config(&config);
+  CHECK(sl && sl_set_prompt_queue_profile(
+                  sl, SL_PROMPT_QUEUE_PROFILE_QUEUED_TURNS) == SL_OK);
+  CHECK(sl_output_stream_begin(sl) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, suspend_after_burst, NULL) == SL_OK);
+  CHECK(sl_bind_key(sl, SL_KEY_ALT_E, inject_on_edit, &id) == SL_OK);
+  if (!inject)
+    CHECK(sl_prompt_queue_append(sl, "original", 1, &id) == SL_OK);
+  if (inject) {
+    /* A passing binding publishes the first approval during Alt-E. Neither
+     * the edit nor the buffered promotion may act on the new offer. */
+    CHECK(write(master, "\033e\033\r", 4) == 4);
+    CHECK(!sl_next_prompt(sl, "> ", &source) &&
+          sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+    CHECK(!*sl_buffer(sl) && sl_prompt_queue_count(sl) == 1 &&
+          sl_prompt_queue_info(sl, 0, &info) == SL_OK && info.held &&
+          info.id == id);
+  }
+  /* A fresh Alt-E takes precedence over the binding for a visible offer. */
+  CHECK(write(master, "\033e!\033\r", 5) == 5);
+  line = sl_next_prompt(sl, "> ", &source);
+  CHECK(line && !strcmp(line, inject ? "late!" : "original!") &&
+        source == SL_PROMPT_SOURCE_PROMOTED && !sl_prompt_queue_count(sl));
+  sl_free_string(sl, line);
+  CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(master);
+  close(slave);
+  return 0;
+}
+
+static int suspended_inline_edit(enum split_offer offer) {
+  struct local_review review = {0};
+  struct ui *state = &review.ui;
+  struct winsize size = {24, 80, 0, 0};
+  sl_prompt_queue_entry_info_t draft;
+  sl_config_t config;
+  sl_watch_id_t watch;
+  sl_t *sl;
+  int slave, signal[2];
+  CHECK(!openpty(&state->master, &slave, NULL, NULL, &size));
+  CHECK(!pipe(signal));
+  review.wake = signal[1];
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  config.prompt_queue = 1;
+  sl = sl_create_with_config(&config);
+  CHECK(sl && sl_output_stream_begin(sl) == SL_OK);
+  if (offer == LATE_OFFER_NO_KEYS) {
+    sl_prompt_queue_keys_t keys = {0};
+    CHECK(sl_set_prompt_queue_keys(sl, &keys) == SL_OK);
+  }
+  if (offer == SAME_OFFER || offer == REPLACED_OFFER)
+    CHECK(sl_prompt_queue_append(sl, "first", 1, &state->id) == SL_OK);
+  CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, split_edit_watch, state,
+                     &watch) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, split_edit_idle, &review) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  if (offer == REPLACED_OFFER)
+    CHECK(sl_prompt_queue_replace(sl, 0, "replacement") == SL_OK);
+  else if (offer != SAME_OFFER)
+    CHECK(sl_prompt_queue_append(sl, "replacement", 1, &state->id) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(!state->failed && sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
+  if (offer != SAME_OFFER) {
+    CHECK(!draft.id && !*sl_buffer(sl));
+    CHECK(send_keys(state, "\033e!"));
+    CHECK(!sl_readline(sl, "> ") &&
+          sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+    CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
+  }
+  CHECK(draft.id == state->id && draft.held);
+  CHECK(
+      !strcmp(sl_buffer(sl), offer == SAME_OFFER ? "firstZ" : "replacement!"));
+  CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(state->master);
+  close(slave);
+  close(signal[0]);
+  close(signal[1]);
+  return 0;
+}
+
+static int local_review_release(enum release_time when, int native) {
+  struct local_review review = {0};
+  struct ui *state = &review.ui;
+  struct winsize size = {24, 80, 0, 0};
+  sl_prompt_queue_entry_info_t info;
+  sl_config_t config;
+  sl_watch_id_t watch;
+  sl_t *sl;
+  char *line;
+  int slave, signal[2], ok;
+  CHECK(!openpty(&state->master, &slave, NULL, NULL, &size));
+  CHECK(!pipe(signal));
+  review.when = when;
+  review.wake = signal[1];
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  config.prompt_queue = 1;
+  sl = sl_create_with_config(&config);
+  CHECK(sl);
+  CHECK(sl_prompt_queue_append(sl, "first", 1, &state->id) == SL_OK);
+  CHECK(sl_prompt_queue_append(sl, "second", 1, &state->other) == SL_OK);
+  CHECK(sl_watch_add(sl, signal[0], SL_WATCH_READ, release_before_focus, state,
+                     &watch) == SL_OK);
+  CHECK(sl_set_idle_callback(sl, local_review_idle, &review) == SL_OK);
+  if (when >= INLINE_APPROVE) {
+    CHECK(sl_bind_key(sl, SL_KEY_ALT_BASE + 'n', inline_answer, &review) ==
+          SL_OK);
+    CHECK(sl_bind_key(sl, SL_KEY_ALT_Y, inline_answer, &review) == SL_OK);
+  }
+  if (when == BOUND_OPEN || when == BOUND_REVIEW)
+    CHECK(sl_bind_key(sl, when == BOUND_OPEN ? SL_KEY_ALT_A : SL_KEY_CTRL_T,
+                      replace_from_binding, &review) == SL_OK);
+  if (native)
+    CHECK(sl_output_stream_begin(sl) == SL_OK);
+  line = sl_readline(sl, "> ");
+  ok = !state->failed && line;
+  if (when >= INLINE_APPROVE)
+    ok = ok && !strcmp(line, "z!") && review.answers == 1;
+  else
+    ok = ok && !strcmp(line, "dra!ft");
+  if (when < INLINE_CLEAR)
+    ok = ok &&
+         sl_prompt_queue_info(sl, index_of(sl, state->other), &info) == SL_OK &&
+         info.held;
+  sl_free_string(sl, line);
+  if (native)
+    CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(state->master);
+  close(slave);
+  close(signal[0]);
+  close(signal[1]);
+  CHECK(ok);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   static const char *const queue_styles[] = {"",
                                              "\033[38;2;244;114;182m",
@@ -670,6 +1051,18 @@ int main(int argc, char **argv) {
   }
   if (argc > 1)
     return run(!strcmp(argv[1], "clear") ? AUTO_CLEAR : APPROVE, 0, 80);
+  CHECK(!bound_edit_offer(0) && !bound_edit_offer(1));
+  CHECK(!suspended_inline_edit(SAME_OFFER) &&
+        !suspended_inline_edit(REPLACED_OFFER));
+  CHECK(!suspended_inline_edit(LATE_OFFER_NO_KEYS) &&
+        !suspended_inline_edit(LATE_OFFER));
+  {
+    int failures = 0;
+    for (native = 0; native < 2; native++)
+      for (kind = BEFORE_ALT_A; kind <= INLINE_AUTO; kind++)
+        failures += local_review_release(kind, native);
+    CHECK(!failures);
+  }
   for (theme = SL_PROMPT_THEME_PLAIN; theme <= SL_PROMPT_THEME_DEFAULT; ++theme)
     CHECK(!without_watch(0, (sl_prompt_theme_t)theme, queue_styles[theme]) &&
           !without_watch(1, (sl_prompt_theme_t)theme, queue_styles[theme]));

@@ -171,6 +171,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     const get = document.getElementById;
     get('requests').append(get('request-list'), get('request-form'));
     const requestFooter = document.createElement('div');
+    requestFooter.className = 'request-footer';
     requestFooter.append(get('request-back'), get('request-actions'));
     get('request-form').append(get('request-message'), get('request-fields'), get('request-error'), requestFooter);
     get('requests').hidden = get('request-form').hidden = true;
@@ -461,6 +462,50 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     assert(panel.hidden && ui.prompt.value === 'unsent' &&
       ui.prompt.selectionStart === 1 && ui.prompt.selectionEnd === 3, 'draft or selection changed');
   });
+  async function checkCancellation(kind, shortcut) {
+    await check((shortcut.key === 'ç' ? 'Option+C' : 'Alt+C') + ' respects the host cancel action for ' + kind, async ui => {
+      const id = 'pending', panel = ui.get('request-form');
+      const answer = kind === 'question' || kind === 'preset';
+      const results = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
+      const cancel = (extra = {}) => panel.fire('keydown', {
+        ...shortcut, altKey: true, target: ui.document.activeElement, ...extra
+      });
+      await ui.type('unsent');
+      ui.event({ type: 'form_begin', id, source: 'Service' });
+      if (answer || kind === 'form')
+        ui.event({ type: 'form_field', id, field: 'name', kind: 'text', label: 'Name', required: '1' });
+      if (kind === 'preset')
+        ui.event({ type: 'form_option', id, field: 'name', option: 'a', label: 'Alpha' });
+      ui.event({ type: 'form_action', id, choice: 'cancel', label: 'Respond', kind: answer ? 'answer' : 'collect' });
+      if (kind !== 'no cancel')
+        ui.event({ type: 'form_action', id, choice: 'exit', label: 'Never mind', kind: 'cancel' });
+      ui.event({ type: 'form_end', id });
+      const open = () => ui.get('request-list').children[0].click();
+      open();
+      panel.fire('keydown', { key: 'Escape', target: ui.document.activeElement });
+      assert(panel.hidden && !results().length, 'Escape responded to the host');
+      open();
+      for (const extra of [{ repeat: true }, { ctrlKey: true }, { isComposing: true }, { altKey: false },
+                           { shiftKey: true }, { metaKey: true }, { key: 'ç', code: 'KeyQ' },
+                           { key: 'j', code: 'KeyC' }])
+        cancel(extra);
+      assert(!results().length, 'an unrelated key cancelled the form');
+      if (kind === 'no cancel') {
+        assert(!cancel().defaultPrevented && !results().length, 'cancel inferred from an action ID');
+        return;
+      }
+      assert(cancel().defaultPrevented, 'Alt+C was ignored');
+      cancel();
+      const sent = results();
+      assert(sent.length === 1 && sent[0].get('id') === id && sent[0].get('choice') === 'exit' &&
+        sent[0].get('f_name') === undefined && ui.prompt.value === 'unsent', 'wrong cancellation result');
+      assert(ui.get('request-actions').children[1]['aria-keyshortcuts'].includes('Alt+C'), 'cancel shortcut missing');
+    });
+  }
+  for (const kind of ['approval', 'form', 'question', 'preset', 'no cancel']) {
+    await checkCancellation(kind, { key: 'c', code: 'KeyI' });
+    await checkCancellation(kind, { key: 'ç', code: 'KeyC' });
+  }
   await check('a restored form is published only after replay finishes', ui => {
     const id = 'restored-form';
     const decisions = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
@@ -542,6 +587,164 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     ui.get('request-actions').children[1].click();
     assert(results()[1]?.get('choice') === 'exit' && results()[1].get('f_answer') === undefined, 'cancel sent field values');
   });
+  for (const [initial, expected] of [['', 'Beta'], ['Beta', 'Alpha'], ['custom', 'custom!'], ['', 'nhlp']]) {
+    await check('one Enter submits choice question ' + expected, ui => {
+      const id = 'choice', field = 'branch';
+      ui.event({ type: 'form_begin', id, source: 'Chat' });
+      ui.event({ type: 'form_field', id, field, label: 'Branch', initial, required: '1', kind: 'text' });
+      for (const [option, label] of [['a', 'Alpha'], ['b', 'Beta']])
+        ui.event({ type: 'form_option', id, field, option, label });
+      ui.event({ type: 'form_action', id, choice: 'reply', label: 'Answer', kind: 'answer' });
+      ui.event({ type: 'form_end', id });
+      const panel = ui.get('request-form'), open = () => ui.get('request-list').children[0].click();
+      const key = (key, ctrlKey = false) => panel.fire('keydown', { key, ctrlKey, target: ui.document.activeElement });
+      const results = () => ui.socket.sent.filter(frame => frame.get('action') === 'form_result');
+      open();
+      const [, first, second, other] = ui.get('request-fields').children[0].children;
+      const writeIn = other.querySelector('textarea');
+      assert(first.textContent === 'Alpha' && second.textContent === 'Beta' &&
+        !writeIn.hidden && writeIn.placeholder === 'Other…' && !other.textContent,
+        'each answer needs a separate row and Other must be a placeholder only');
+      if (expected === 'Beta') key('ArrowDown');
+      if (expected === 'Alpha') key('p');
+      if (expected === 'custom!') ui.document.activeElement.value += '!';
+      if (expected === 'nhlp') {
+        key('ArrowUp');
+        assert(ui.document.activeElement.tagName === 'TEXTAREA', 'Other did not accept typing immediately');
+        key('Enter');
+        assert(!results().length, 'empty required answer sent');
+        const error = ui.get('request-fields').children[0].querySelector('p');
+        assert(writeIn['aria-invalid'] === 'true' && error.textContent, 'required write-in error missing');
+        key('p', true);
+        const radio = ui.document.activeElement;
+        assert(writeIn['aria-invalid'] === 'false' && !error.textContent, 'preset retained the write-in error');
+        ui.event({ type: 'form_error', id, field, text: 'Choose a different answer.' });
+        assert(radio['aria-invalid'] === 'true' && error.textContent, 'preset error missing');
+        writeIn.focus();
+        assert(radio['aria-invalid'] === 'false' && !error.textContent, 'direct focus retained the preset error');
+        ui.document.activeElement.value = expected;
+        writeIn.setSelectionRange(1, 3);
+        key('p', true);
+        assert(ui.document.activeElement.checked, 'Ctrl+P did not select a preset');
+        assert(!writeIn.hidden && writeIn.value === expected, 'switching hid the custom answer');
+        ui.event({ type: 'form_begin', id: 'another', source: 'Chat' });
+        ui.event({ type: 'form_action', id: 'another', choice: 'yes', label: 'Yes', kind: 'collect' });
+        ui.event({ type: 'form_end', id: 'another' });
+        ui.document.fire('keydown', { key: 'a', altKey: true });
+        ui.document.fire('keydown', { key: 'a', altKey: true });
+        assert(ui.document.activeElement.checked, 'cycling forgot the selected preset');
+        key('Escape');
+        open();
+        key('n', true);
+        assert(ui.document.activeElement.value === expected, 'switching lost the write-in draft');
+        assert(ui.document.activeElement.selectionStart === 1 && ui.document.activeElement.selectionEnd === 3,
+          'leaving on a preset lost the write-in selection');
+      }
+      const selected = ui.document.activeElement;
+      key('Enter');
+      assert(results().length === 1 && results()[0].get('f_branch') === expected, 'wrong answer');
+      ui.event({ type: 'form_error', id, text: 'Choose another branch.' });
+      assert(ui.document.activeElement === selected, 'form rejection lost answer focus');
+      key(expected === 'Alpha' ? 'ArrowDown' : 'ArrowUp');
+      key('Enter');
+      assert(results().length === 2 && results()[1].get('f_branch') === (expected === 'Beta' ? 'Alpha' : 'Beta'),
+        'could not change and resubmit the rejected answer with the keyboard');
+      ui.prompt.focus();
+      ui.event({ type: 'form_error', id, text: 'Please retry.' });
+      assert(ui.document.activeElement === ui.prompt, 'late rejection stole chat focus');
+    });
+  }
+  for (const [initial, height] of [['Option 1', 40], ['Option 24', 48], ['Option 24', 300], ['custom', 64]]) {
+    await check('long question reveals ' + initial + ' at row height ' + height, ui => {
+      const id = 'long-choice', field = 'answer', panel = ui.get('request-form');
+      panel.rect = { top: 100, bottom: 300, height: 200 };
+      panel.clientHeight = 200;
+      panel.scrollHeight = 1600;
+      const create = ui.document.createElement;
+      ui.document.createElement = tag => {
+        const element = create(tag);
+        const bounds = element.getBoundingClientRect.bind(element);
+        element.getBoundingClientRect = () => {
+          if (!['answer-choice', 'request-field-error'].includes(element.className)) return bounds();
+          const top = 140 + (element.parent.children.indexOf(element) - 1) * 40 - panel.scrollTop;
+          const size = element.className === 'answer-choice' ? height : 32;
+          return { top, bottom: top + size, height: size };
+        };
+        return element;
+      };
+      ui.event({ type: 'form_begin', id, source: 'Chat' });
+      ui.event({ type: 'form_field', id, field, kind: 'text', label: 'Choose', initial });
+      for (let i = 1; i <= 24; ++i)
+        ui.event({ type: 'form_option', id, field, option: 'o' + i, label: 'Option ' + i });
+      ui.event({ type: 'form_action', id, choice: 'reply', label: 'Answer', kind: 'answer' });
+      ui.event({ type: 'form_end', id });
+      const open = () => ui.get('request-list').children[0].click();
+      const visible = () => {
+        const row = ui.document.activeElement.closest('.answer-choice').getBoundingClientRect();
+        assert(row.top >= panel.rect.top && row.top + Math.min(height, panel.clientHeight) <= panel.rect.bottom,
+          'selected answer is outside the visible panel');
+      };
+      open();
+      visible();
+      const selected = ui.document.activeElement;
+      panel.fire('keydown', { key: 'Enter', target: selected });
+      panel.scrollTop = initial === 'Option 1' ? 600 : 0;
+      ui.event({ type: 'form_error', id, field, text: 'Choose a different answer.' });
+      const rejected = () => {
+        const error = ui.get('request-fields').querySelector('p');
+        const bounds = error.getBoundingClientRect();
+        const row = ui.document.activeElement.closest('.answer-choice').getBoundingClientRect();
+        assert(error.textContent && bounds.top >= panel.rect.top && bounds.bottom <= panel.rect.bottom,
+          'rejection is outside the visible panel');
+        assert(row.top >= panel.rect.top && row.top + 24 <= panel.rect.bottom,
+          'rejection hid the selected input');
+      };
+      assert(ui.document.activeElement === selected, 'rejection moved focus away from the answer');
+      rejected();
+      panel.fire('keydown', { key: 'Escape', target: selected });
+      open();
+      rejected();
+      panel.fire('keydown', { key: initial === 'custom' ? 'ArrowUp' : 'ArrowDown', target: ui.document.activeElement });
+      panel.fire('keydown', { key: 'Escape', target: ui.document.activeElement });
+      open();
+      visible();
+      assert((ui.document.activeElement.tagName === 'TEXTAREA') === (initial === 'Option 24'), 'wrong answer restored');
+      panel.fire('keydown', { key: 'Enter', target: ui.document.activeElement });
+      const notice = ui.get('request-error'), feed = ui.get('feed');
+      const before = feed.scrollTop;
+      notice.getBoundingClientRect = () => {
+        const top = (notice.closest('fieldset')
+          ? 140 + (notice.parent.children.indexOf(notice) - 1) * 40 : 1300) - panel.scrollTop;
+        const height = initial === 'custom' ? 360 : 40;
+        return { top, bottom: top + height, height };
+      };
+      ui.event({ type: 'form_error', id, text: 'Request could not be completed.' });
+      const bounds = notice.getBoundingClientRect();
+      assert(notice.textContent && bounds.top >= panel.rect.top &&
+        bounds.top + Math.min(bounds.height, panel.clientHeight) <= panel.rect.bottom,
+        'request rejection is outside the visible panel');
+      assert(feed.scrollTop === before, 'request rejection scrolled the conversation');
+      panel.fire('keydown', { key: 'Escape', target: ui.document.activeElement });
+      ui.event({ type: 'form_error', id, text: 'Rejection while away' });
+      open();
+      const restored = notice.getBoundingClientRect();
+      assert(notice.textContent === 'Rejection while away' && restored.top >= panel.rect.top &&
+        restored.top + Math.min(restored.height, panel.clientHeight) <= panel.rect.bottom,
+        'restored request rejection is outside the visible panel');
+      const row = ui.document.activeElement.closest('.answer-choice').getBoundingClientRect();
+      if (restored.height + 40 < panel.clientHeight)
+        assert(row.top >= panel.rect.top && row.top + 24 <= panel.rect.bottom, 'restored rejection hid the answer');
+      panel.fire('keydown', { key: 'ArrowDown', target: ui.document.activeElement });
+      assert(!notice.textContent, 'request rejection remained beside the previous choice');
+      visible();
+      const other = ui.get('request-fields').querySelector('textarea');
+      other.focus();
+      ui.event({ type: 'form_error', id, text: 'Change the answer' });
+      other.value = 'Updated answer';
+      other.fire('input');
+      assert(!notice.textContent, 'edited write-in retained the rejection');
+    });
+  }
   await check('requests queue without stealing focus and Enter sends an answer', ui => {
     function show(id, answer = false) {
       ui.event({ type: 'form_begin', id, source: id });
