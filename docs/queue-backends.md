@@ -116,6 +116,7 @@ Duplicate outstanding STOP requests are refused without repeating the handoff.
 
 Native Alt-E requires both `BEGIN_EDIT` and `ABORT_EDIT` before it requests
 a hold. This lets Softline release a cancelled or superseded acquisition.
+If a targeted edit is refused, Softline discards the input reserved for it.
 Saving a nonempty edit requires `END_EDIT`.
 
 Typed `BEGIN_EDIT` acquisitions retire on acceptance without opening the native
@@ -196,6 +197,8 @@ preserves position and approval hold, compares revisions and enforces
 FIFO approval decisions. Results never recreate removed mirror entries.
 An accepted native acquisition whose exact owned hold is missing requests one
 fresh snapshot, including when acceptance follows a reconnect snapshot.
+An earlier synchronization can show the owned hold, but its absence
+cannot disprove an acquisition accepted after synchronization started.
 If synchronization fails, Softline discards the edit input and retains
 the acquisition for release if its hold arrives on the subscription.
 A confirmed missing hold or a different token ends the acquisition.
@@ -203,8 +206,9 @@ If the revision has advanced while the token still belongs to
 this attachment, Softline releases the hold with `ABORT_EDIT` at the current
 revision. It discards input buffered for the edit. This also applies
 when the subscription delivers both revisions before the acknowledgement.
-Disconnection returns input to chat. A recovered hold opens only once the
-editor is empty and any newer chat paste has finished.
+Disconnection returns input to chat. A recovered hold opens once the
+editor is empty, the current chat paste has finished and no newer edit
+owns input.
 
 Immediate Enter → Alt-E and Alt-Enter promotion preserve that intent while
 admission is pending. Input typed while the edit hold is being acquired stays

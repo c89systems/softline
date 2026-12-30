@@ -1268,7 +1268,7 @@ static int edit_without_abort(enum edit_start start) {
   b->unsupported = 1UL << SL_QUEUE_ABORT_EDIT;
   if (start == EDIT_FOCUSED)
     input.keys = "\033a\033e\033[200~addendum\033[201~\r";
-  else if (start == EDIT_INLINE)
+  else
     input.keys = "\033eaddendum\r";
   CHECK(!read_edit_shortcut(&input, slave, start, 1));
   sl = b->sl;
@@ -4380,6 +4380,74 @@ static int pump_until_idle(sl_t *sl) {
   return 0;
 }
 
+static int edit_during_recovery(int early_result) {
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_entry_t rows[2] = {{0}};
+  sl_queue_result_t older = {0}, newer = {0}, sync = {0};
+  sl_queue_change_t update = {0};
+  sl_t *sl;
+  int slave;
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  CHECK(!read_edit_shortcut(&input, slave, EDIT_QUEUED, 4));
+  sl = b->sl;
+  CHECK(b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  older.request_id = b->request.request_id;
+  older.item_id = rows[0].id = "item";
+  older.item_revision = rows[0].revision = "v2";
+  older.edit_token = rows[0].edit_token = "older-token";
+  rows[0].text = "older";
+  rows[0].edit_held = 1;
+  rows[1].id = "newer";
+  rows[1].revision = "v1";
+  rows[1].text = "newer";
+  update.kind = SL_QUEUE_DISCONNECTED;
+  CHECK(sl_queue_backend_update(sl, &update) == SL_OK);
+  CHECK(snapshot(sl, "q2", rows + 1, 1) == SL_OK);
+  CHECK(sl_queue_backend_result(sl, &older) == SL_OK);
+  CHECK(sl_output_stream_begin(sl) == SL_OK);
+  CHECK(!pump_until_idle(sl) && b->request.operation == SL_QUEUE_SYNCHRONIZE);
+  sync.request_id = b->request.request_id;
+
+  /* The recovery query predates this edit and its hold. */
+  CHECK(!read_target_burst(&input, "\033e-B\r"));
+  CHECK(b->calls == 3 && b->request.operation == SL_QUEUE_BEGIN_EDIT &&
+        !strcmp(b->id, "newer"));
+  newer.request_id = b->request.request_id;
+  newer.item_id = rows[1].id;
+  newer.item_revision = "v2";
+  newer.edit_token = "newer-token";
+  if (early_result)
+    CHECK(sl_queue_backend_result(sl, &newer) == SL_OK);
+  CHECK(snapshot(sl, "q3", rows, 2) == SL_OK);
+  CHECK(sl_queue_backend_result(sl, &sync) == SL_OK);
+  CHECK(!pump_until_idle(sl));
+
+  update.kind = SL_QUEUE_UPSERT;
+  update.previous_revision = "q3";
+  update.revision = "q4";
+  update.entries = rows + 1;
+  update.count = 1;
+  update.index = 1;
+  update.total_count = 2;
+  rows[1].revision = newer.item_revision;
+  rows[1].edit_token = newer.edit_token;
+  rows[1].edit_held = 1;
+  CHECK(sl_queue_backend_update(sl, &update) == SL_OK);
+  if (!early_result)
+    CHECK(sl_queue_backend_result(sl, &newer) == SL_OK);
+  CHECK(!sl_readline(sl, "> ") && !b->failed &&
+        sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+  CHECK(b->request.operation == SL_QUEUE_END_EDIT && !strcmp(b->id, "newer") &&
+        !strcmp(b->text, "newer-B"));
+  CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
+}
+
 enum acquisition_withdrawal {
   WITHDRAW_REJECTS_EDIT,
   WITHDRAW_ACCEPTS_EDIT,
@@ -5088,6 +5156,8 @@ int main(int argc, char **argv) {
     return native_edit(EDIT_BOUND);
   if (argc == 3 && !strcmp(argv[1], "edit-reconnect"))
     return reconnect_edit(atoi(argv[2]));
+  if (argc == 2 && !strcmp(argv[1], "concurrent-edits"))
+    return edit_during_recovery(0) + edit_during_recovery(1);
   if (argc == 2 && !strcmp(argv[1], "large-edit"))
     return delayed_edit(5);
   if (argc == 2 && !strcmp(argv[1], "paste")) {
