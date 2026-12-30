@@ -20,7 +20,7 @@ install(FILES mdf.h DESTINATION include/libmdf)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/libmdfConfig.cmake"
   "include(\"\${CMAKE_CURRENT_LIST_DIR}/libmdfTargets.cmake\")\n")
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/libmdfConfigVersion.cmake"
-  COMPATIBILITY SameMajorVersion)
+  COMPATIBILITY SameMinorVersion)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libmdfConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/libmdfConfigVersion.cmake" DESTINATION lib/cmake/libmdf)
 CMAKE
@@ -65,8 +65,8 @@ configure_consumer() {
     -DROOT="$root" -DARCHIVE="$work/sdk.tar.gz"
 }
 for generation in 1 2; do
-  # 0.23.1 is the consumer baseline. A newer compatible package must also link.
-  stage_sdk "$generation" "0.23.$generation"
+  # Exercise the consumer baseline and a later compatible patch.
+  stage_sdk "$generation" "0.24.$((generation - 1))"
   configure_consumer
   cmake --build "$work/consumer/build"
   actual=$("$work/consumer/build/consumer")
@@ -75,11 +75,11 @@ for generation in 1 2; do
     exit 1
   }
 done
-stage_sdk 3 0.23.0
+stage_sdk 3 0.23.1
 if configure_consumer > "$work/incompatible.log" 2>&1; then
   echo 'libmdf below the required baseline was accepted' >&2
   exit 1
 fi
-grep -Fq 'requested version "0.23.1"' "$work/incompatible.log"
-grep -Fq 'version: 0.23.0' "$work/incompatible.log"
+grep -Fq 'requested version "0.24.0"' "$work/incompatible.log"
+grep -Fq 'version: 0.23.1' "$work/incompatible.log"
 echo 'Compatible SDK replacement rebuilt and relinked the consumer; CMake rejected the older SDK.'

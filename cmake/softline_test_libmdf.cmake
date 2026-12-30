@@ -3,7 +3,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/softline_verified_archive.cmake")
 
 # libmdf is only for examples and integration tests. It must never be linked
 # by a Softline library target or appear in exported package metadata.
-set(SOFTLINE_TEST_LIBMDF_PIN_VERSION "0.23.1")
+set(SOFTLINE_TEST_LIBMDF_PIN_VERSION "0.24.0")
 
 function(softline_test_libmdf_supported output)
   if(SL_TARGET_ID MATCHES
@@ -18,19 +18,19 @@ function(softline_find_test_libmdf workspace)
   set(_softline_libmdf_name
     "libmdf-${SOFTLINE_TEST_LIBMDF_PIN_VERSION}-${SL_TARGET_ID}")
   if(SL_TARGET_ID STREQUAL "x86_64-linux-gnu")
-    set(_softline_libmdf_sha "5bab790bbe4cafdb3cdcac92fc9238c39acd95902549c6dd28d4df9e6129a3fc")
+    set(_softline_libmdf_sha "145def8e44726ea0cffd8ebd54acc7546619c089ae8670d191365f51663ad5f9")
   elseif(SL_TARGET_ID STREQUAL "x86_64-linux-musl")
-    set(_softline_libmdf_sha "fe0d5edb138a48d868d36f20ecc8c5a74b594be633cfdad11289eed64fff01e9")
+    set(_softline_libmdf_sha "97ae084501f80d8fbe48154dae7a7054c8df0ac998eddcbcb97feee438eee6a5")
   elseif(SL_TARGET_ID STREQUAL "aarch64-linux-gnu")
-    set(_softline_libmdf_sha "e599314ebf23f90808e17d256331532b7daddf21529e0b58e6b5e57684a2c32c")
+    set(_softline_libmdf_sha "d53800e227145ebdee5e8c867b9e84cf493fdee324553a2b3a79d0971199e864")
   elseif(SL_TARGET_ID STREQUAL "aarch64-linux-musl")
-    set(_softline_libmdf_sha "2d17d5b27d40b89679e400ca9ebb25e8c791c3b73a32dcacb094b8e7cae1717b")
+    set(_softline_libmdf_sha "ff09e0d870d7e1996fed78e44b36d236560d5d54cd34e8c04090ecc45e17b6da")
   elseif(SL_TARGET_ID STREQUAL "armhf-linux-gnu")
-    set(_softline_libmdf_sha "65b48e9b8ce4e6f0485c2a2540b6751a9f7c791adfcf18119b5491dd74fc9cc1")
+    set(_softline_libmdf_sha "bad30c14b2dd39d7980989a6039235c7cb03a4513f174c6649b7dfa846df15e1")
   elseif(SL_TARGET_ID STREQUAL "armhf-linux-musl")
-    set(_softline_libmdf_sha "4dd93d605a287f00287a4b636fdaf09b4dfd4ff86a6464ca069e26c180d00a7c")
+    set(_softline_libmdf_sha "6a012a66f71bfd3ff2ae36b8a2042ba5678a415b40ed8abeca3904a442d842f3")
   else()
-    set(_softline_libmdf_sha "5eca477a9d2cd5523407297fb86a0b900136339098319fad2d18a47c949082a1")
+    set(_softline_libmdf_sha "f181136c66b2352125a7ca8288716916efc059f19ca9be0c284df9181ceb6303")
   endif()
 
   softline_verified_archive(
@@ -88,8 +88,8 @@ function(softline_find_test_libmdf workspace)
     file(MAKE_DIRECTORY "${_softline_libmdf_contract_dir}")
     file(WRITE "${_softline_libmdf_contract}" "${_softline_libmdf_contract_value}")
   endif()
-  # The archive selects the build input. The consumer requests its API baseline.
-  find_package(libmdf 0.23.1 CONFIG REQUIRED
+  # libmdf accepts API baselines within its minor release line.
+  find_package(libmdf 0.24.0 CONFIG REQUIRED
     PATHS "${_softline_libmdf_root}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
   set(SOFTLINE_TEST_LIBMDF_RUNTIME_ROOT "${_softline_libmdf_root}" PARENT_SCOPE)
 endfunction()

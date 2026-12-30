@@ -652,7 +652,7 @@ renderer:close()
 ```
 
 `lua_libmdf_stream` tests this composition using the checksum-pinned libmdf
-0.23.1 Lua facade against the existing SDK. It feeds one-byte Markdown and chart
+0.24.0 Lua facade against the matching SDK. It feeds one-byte Markdown and chart
 fragments, verifies output before EOF and concurrent typing, and constructs both
 handles on a coroutine collected before later callbacks. The facade is built
 only under the local Lua test runtime; libsoftline and its installed Lua module

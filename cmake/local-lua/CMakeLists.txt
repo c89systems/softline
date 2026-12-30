@@ -76,7 +76,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # Lua interaction tests share the interpreter's prepared native configuration.
   # Test-only upstream facade; never installed or linked into libsoftline.
   include(../softline_test_libmdf.cmake)
-  set(mdf_lua_hash 3c8f3177c018f8a2e35812b8755cbc01d4892a588cbe9006e63c278867e8947b)
+  set(mdf_lua_hash 33bbe1de381c80e23b358ab4396c2eb57afc8e0e74b85810ca05bcf2c395debd)
   set(mdf_lua_name "libmdf-lua-${SOFTLINE_TEST_LIBMDF_PIN_VERSION}.tar.gz")
   softline_verified_archive("libmdf-lua"
     "https://github.com/c89systems/libmdf/releases/download/v${SOFTLINE_TEST_LIBMDF_PIN_VERSION}/${mdf_lua_name}"

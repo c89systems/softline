@@ -315,8 +315,8 @@ hashed. Repository-local extraction and runtime staging are disposable under
 `.cache/deps/x86_64-linux-gnu/terminal-tests`. No package manager installation
 or maintainer scripts run, and none of these tools enter the shipped libraries.
 
-The C examples, integration tests and local Lua tests use a checksum-pinned
-libmdf SDK. CMake requests the libmdf 0.23.1 API baseline and links the SDK's
+The C examples, integration tests and local Lua tests use the checksum-pinned
+libmdf 0.24.0 SDK. CMake requests the 0.24.0 API baseline and links the SDK's
 imported target. Installed Softline packages have no external libmdf requirement.
 
 The pinned native tools use a dated official Ubuntu archive snapshot, an explicit
