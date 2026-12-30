@@ -675,12 +675,17 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   }
   if (result->reason)
     (void)error(self, SL_OK, result->reason);
-  if (result->status == SL_QUEUE_REJECTED &&
-      pending->value.operation == SL_QUEUE_APPROVE) {
-    backend_entry_t *entry = find(backend, pending->value.item_id);
-    if (entry && entry->value.held &&
-        entry->approval.request_id == result->request_id)
-      entry->approval.failed = 1;
+  if (result->status == SL_QUEUE_REJECTED) {
+    /* A rejected edit cannot leave input queued for chat. The original
+     * text of a rejected proposal remains available for recovery. */
+    discard_edit_input(self, pending->edit_intent);
+    pending->edit_intent = BACKEND_EDIT_NONE;
+    if (pending->value.operation == SL_QUEUE_APPROVE) {
+      backend_entry_t *entry = find(backend, pending->value.item_id);
+      if (entry && entry->value.held &&
+          entry->approval.request_id == result->request_id)
+        entry->approval.failed = 1;
+    }
   }
   if (result->status == SL_QUEUE_ACCEPTED) {
     int history_status = SL_OK;

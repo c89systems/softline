@@ -4380,6 +4380,43 @@ static int pump_until_idle(sl_t *sl) {
   return 0;
 }
 
+static int rejected_edit_input(int paste) {
+  struct target_input input = {0};
+  struct bridge *b = &input.bridge;
+  struct winsize size = {24, 80, 0, 0};
+  sl_queue_request_t offer = {0};
+  sl_queue_result_t rejected = {0};
+  sl_t *sl;
+  int slave;
+  CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
+  CHECK(!read_edit_shortcut(&input, slave, paste ? EDIT_FOCUSED : EDIT_INLINE,
+                            2));
+  sl = b->sl;
+  CHECK(b->request.operation == SL_QUEUE_BEGIN_EDIT);
+  rejected.request_id = b->request.request_id;
+  rejected.status = SL_QUEUE_REJECTED;
+  offer.operation = SL_QUEUE_OFFER;
+  offer.text = "unrelated";
+  CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+  CHECK(sl_output_stream_begin(sl) == SL_OK);
+  CHECK(!read_target_burst(&input, paste ? "\033[200~addendum" : "addendum\r"));
+  CHECK(b->calls == 2 && !*sl_buffer(sl));
+
+  CHECK(sl_queue_backend_result(sl, &rejected) == SL_OK);
+  CHECK(!pump_until_idle(sl));
+  if (paste)
+    CHECK(!read_target_burst(&input, "tail\r\033[201~") && !*sl_buffer(sl));
+  CHECK(b->calls == 2);
+  CHECK(!read_target_burst(&input, "fresh\r"));
+  CHECK(b->calls == 3 && b->request.operation == SL_QUEUE_OFFER &&
+        !strcmp(b->text, "fresh"));
+  CHECK(sl_output_stream_end(sl) == SL_OK);
+  sl_destroy(sl);
+  close(b->master);
+  close(slave);
+  return 0;
+}
+
 static int edit_during_recovery(int early_result) {
   struct target_input input = {0};
   struct bridge *b = &input.bridge;
@@ -5136,6 +5173,7 @@ int main(int argc, char **argv) {
     failures += edit_without_abort(EDIT_INLINE);
     failures += edit_without_abort(EDIT_FOCUSED);
     for (kind = 0; kind <= 1; ++kind) {
+      failures += rejected_edit_input(kind);
       failures += cycle_while_acquiring(EDIT_INLINE, kind);
       failures += cycle_while_acquiring(EDIT_FOCUSED, kind);
       failures += withdraw_paste_while_acquiring(EDIT_INLINE, kind);

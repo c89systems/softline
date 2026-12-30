@@ -116,7 +116,8 @@ Duplicate outstanding STOP requests are refused without repeating the handoff.
 
 Native Alt-E requires both `BEGIN_EDIT` and `ABORT_EDIT` before it requests
 a hold. This lets Softline release a cancelled or superseded acquisition.
-If a targeted edit is refused, Softline discards the input reserved for it.
+If the bridge refuses a targeted edit or the backend rejects it, Softline
+discards the input reserved for that edit.
 Saving a nonempty edit requires `END_EDIT`.
 
 Typed `BEGIN_EDIT` acquisitions retire on acceptance without opening the native
