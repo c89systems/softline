@@ -1,6 +1,7 @@
 #include "softline_internal.h"
 
 #include <limits.h>
+#include <softline/transcript.h>
 
 enum { TOKEN_CAP = 128 };
 
@@ -362,6 +363,36 @@ static void update_withdrawal(backend_entry_t *entry,
     memcpy(entry->waiting_withdrawal_revision, revision, strlen(revision) + 1);
 }
 
+static void discard_acquisition_input(sl_impl_t *impl, sl_t *self,
+                                      const backend_pending_t *pending) {
+  if (pending->want_edit && !impl->form && !sl_transcript_visible(self))
+    sl_discard_review_input(impl);
+}
+
+/* Withdrawal results and ordered removal can arrive in either order. The
+ * retained edit and withdrawal requests carry the identity in both cases. */
+static size_t retire_withdrawn_acquisition(sl_t *self, size_t index) {
+  sl_impl_t *impl = editor(self);
+  sl_backend_t *backend = impl->backend;
+  const sl_queue_request_t *withdrawal = &backend->pending[index].value;
+  size_t edit;
+  for (edit = 0; edit < backend->pending_count; ++edit) {
+    backend_pending_t *pending = backend->pending + edit;
+    if (pending->value.operation != SL_QUEUE_BEGIN_EDIT || pending->pending ||
+        pending->status != SL_QUEUE_ACCEPTED ||
+        strcmp(pending->value.item_id, withdrawal->item_id))
+      continue;
+    if (strcmp(pending->result_revision, withdrawal->item_revision) &&
+        (!withdrawal->edit_token ||
+         strcmp(pending->result_token, withdrawal->edit_token)))
+      continue;
+    discard_acquisition_input(impl, self, pending);
+    request_remove(backend, edit);
+    return index - (edit < index);
+  }
+  return index;
+}
+
 static void track_approval(backend_entry_t *entry,
                            sl_queue_request_id_t request_id,
                            const char *waiting_revision) {
@@ -592,8 +623,13 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   pending->status = result->status;
   /* A result never recreates an evicted row or leaves a record outside
    * the bounded view. Duplicate effects are prevented by the backend. */
-  if (pending->value.operation == SL_QUEUE_WITHDRAW)
+  if (pending->value.operation == SL_QUEUE_WITHDRAW) {
     update_withdrawal(find(backend, pending->value.item_id), pending);
+    if (result->status == SL_QUEUE_ACCEPTED) {
+      index = retire_withdrawn_acquisition(self, index);
+      pending = backend->pending + index;
+    }
+  }
   if (awaiting_approval(pending) &&
       !strcmp(pending->observed_revision, pending->result_revision))
     pending->seen = 1;
@@ -1648,8 +1684,7 @@ pump:
     if (item_busy(backend, pending->value.item_id))
       continue;
     if (entry && entry->withdrawn) {
-      if (pending->want_edit)
-        sl_backend_discard_keys(impl);
+      discard_acquisition_input(impl, self, pending);
       request_remove(backend, index--);
       redraw = 1;
       continue;

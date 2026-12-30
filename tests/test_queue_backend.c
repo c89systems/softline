@@ -4336,7 +4336,14 @@ static int pump_until_idle(sl_t *sl) {
   return 0;
 }
 
-static int withdraw_after_acquisition(int accepted) {
+enum acquisition_withdrawal {
+  WITHDRAW_REJECTS_EDIT,
+  WITHDRAW_ACCEPTS_EDIT,
+  WITHDRAW_DURING_EDIT_PASTE,
+  WITHDRAW_REMOVES_EDIT_FIRST
+};
+
+static int withdraw_after_acquisition(enum acquisition_withdrawal order) {
   struct target_input input = {0};
   struct bridge *b = &input.bridge;
   struct winsize size = {24, 80, 0, 0};
@@ -4347,6 +4354,7 @@ static int withdraw_after_acquisition(int accepted) {
   sl_queue_backend_info_t info;
   sl_prompt_queue_entry_info_t draft;
   int slave;
+  int accepted = order != WITHDRAW_REJECTS_EDIT;
   sl_t *sl;
 
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
@@ -4369,8 +4377,23 @@ static int withdraw_after_acquisition(int accepted) {
   request.operation = SL_QUEUE_WITHDRAW;
   request.item_id = entry.id;
   CHECK(sl_queue_backend_request(sl, &request, &result.request_id) == SL_OK);
+  if (order >= WITHDRAW_DURING_EDIT_PASTE) {
+    b->stage = 0;
+    input.keys = order == WITHDRAW_DURING_EDIT_PASTE ? "\033[200~" : "D";
+  }
   CHECK(!pump_until_idle(sl));
   CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK && !draft.id);
+  if (order == WITHDRAW_REMOVES_EDIT_FIRST) {
+    change.kind = SL_QUEUE_REMOVE;
+    change.previous_revision = "q2";
+    change.revision = "q3";
+    change.request_id = result.request_id;
+    change.item_id = entry.id;
+    change.entries = NULL;
+    change.count = change.total_count = 0;
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    CHECK(!pump_until_idle(sl));
+  }
   result.status = accepted ? SL_QUEUE_ACCEPTED : SL_QUEUE_REJECTED;
   result.item_revision = "v2";
   result.edit_token = NULL;
@@ -4380,6 +4403,18 @@ static int withdraw_after_acquisition(int accepted) {
   CHECK(sl_prompt_queue_draft_info(sl, &draft) == SL_OK);
   CHECK(accepted ? !draft.id && !*sl_buffer(sl)
                  : draft.id && !strcmp(sl_buffer(sl), "original"));
+  if (order == WITHDRAW_DURING_EDIT_PASTE) {
+    b->stage = 0;
+    input.keys = "tail\r\033[201~";
+    CHECK(!pump_until_idle(sl));
+  }
+  if (order >= WITHDRAW_DURING_EDIT_PASTE) {
+    b->stage = 0;
+    input.keys = "Z";
+    CHECK(!sl_readline(sl, "> ") &&
+          sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
+    CHECK(!strcmp(sl_buffer(sl), "Z"));
+  }
   CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count);
   CHECK(b->calls == 2 && !b->aborts);
   sl_destroy(sl);
@@ -4917,9 +4952,11 @@ int main(int argc, char **argv) {
     return native_history();
   if (argc == 2 && !strcmp(argv[1], "stop-capacity")) {
     enum cleanup_case scenario;
+    enum acquisition_withdrawal withdrawal;
     int failures = stop_capacity();
-    failures += withdraw_after_acquisition(0);
-    failures += withdraw_after_acquisition(1);
+    for (withdrawal = WITHDRAW_REJECTS_EDIT;
+         withdrawal <= WITHDRAW_REMOVES_EDIT_FIRST; ++withdrawal)
+      failures += withdraw_after_acquisition(withdrawal);
     for (scenario = EVICT_AFTER_SYNC; scenario <= HOLD_RELEASED; ++scenario) {
       failures += cleanup_capacity(scenario, NO_EVICTION);
       if (scenario == REJECT_AFTER_DELTA || scenario == TOKEN_REPLACED ||

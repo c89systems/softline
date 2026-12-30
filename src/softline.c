@@ -8805,7 +8805,7 @@ static int sl_same_approval(const sl_impl_t *impl, sl_review_target_t review) {
 
 /* A change of review target invalidates all input reserved for the old
  * dialog. A paste may still have bytes in the terminal after replay. */
-static void sl_discard_review_input(sl_impl_t *impl) {
+void sl_discard_review_input(sl_impl_t *impl) {
   if (sl_backend_reading_paste(impl))
     impl->form_paste = SL_FORM_PASTE_DISCARD;
   if (impl->backend)

@@ -374,6 +374,7 @@ int sl_backend_action(sl_t *self, sl_prompt_id_t id,
 int sl_backend_cancel_edit(sl_t *self);
 int sl_backend_dismiss_review(sl_impl_t *impl);
 void sl_backend_discard_keys(sl_impl_t *impl);
+void sl_discard_review_input(sl_impl_t *impl);
 void sl_backend_cancel_waiting(sl_impl_t *impl);
 int sl_backend_unsupported(sl_t *self);
 sl_queue_request_id_t sl_backend_required_recovery(const sl_impl_t *impl);

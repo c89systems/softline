@@ -269,8 +269,9 @@ with `ABORT_EDIT`. If a metadata change advances the item's revision while
 its edit token stays the same, cancellation uses the current revision.
 Opening the editor still requires the acknowledged revision and token.
 An in-flight withdrawal delays opening the edit. Acceptance retires the
-acquisition and any deferred edit keys. Rejection lets the editor recheck
-the current revision and token.
+acquisition and any deferred edit keys, whether or not the row has already
+left the mirror. An unfinished edit paste is discarded through its closing
+delimiter. Rejection lets the editor recheck the current revision and token.
 A fresh snapshot without the hold ends cleanup. An ordered update that
 makes a partial window complete also proves removal if the item is absent,
 even when only the total count changes and synchronization failed.
