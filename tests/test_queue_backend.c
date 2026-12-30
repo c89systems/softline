@@ -1249,7 +1249,8 @@ static int read_edit_shortcut(struct target_input *input, int slave,
   entry.text = "original";
   entry.held = start != EDIT_QUEUED;
   CHECK(snapshot(sl, "q1", &entry, 1) == SL_OK);
-  input->keys = start == EDIT_FOCUSED ? "\033a\033e" : "\033e";
+  if (!input->keys)
+    input->keys = start == EDIT_FOCUSED ? "\033a\033e" : "\033e";
   CHECK(sl_set_idle_callback(sl, target_idle, input) == SL_OK);
   CHECK(!sl_readline(sl, "> ") && !b->failed &&
         sl_last_readline_status(sl) == SL_READLINE_SUSPENDED);
@@ -1265,6 +1266,10 @@ static int edit_without_abort(enum edit_start start) {
   int slave;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
   b->unsupported = 1UL << SL_QUEUE_ABORT_EDIT;
+  if (start == EDIT_FOCUSED)
+    input.keys = "\033a\033e\033[200~addendum\033[201~\r";
+  else if (start == EDIT_INLINE)
+    input.keys = "\033eaddendum\r";
   CHECK(!read_edit_shortcut(&input, slave, start, 1));
   sl = b->sl;
   CHECK(!b->calls && !*sl_buffer(sl));
@@ -4106,7 +4111,16 @@ static int reconnect_step(sl_t *sl, struct reconnect_edit *r) {
       CHECK(write(b->master, r->kind == 6 ? "\025" : "\r", 1) == 1);
       r->phase = 5;
     }
-  } else if (r->phase == 4) {
+  } else if (r->phase == 4 && (r->kind == 3 || r->kind == 4)) {
+    /* A failed query cannot settle a known acquisition. A new complete
+     * snapshot after the acknowledgement can prove the hold is gone. */
+    CHECK(sl_queue_backend_info(sl, &info) == SL_OK && info.pending_count == 1);
+    memset(&change, 0, sizeof(change));
+    change.kind = SL_QUEUE_DISCONNECTED;
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    CHECK(snapshot(sl, "confirmed-missing", NULL, 0) == SL_OK);
+    r->phase = 9;
+  } else if (r->phase == 4 || r->phase == 9) {
     if (r->kind == 1) {
       /* The fresh snapshot confirmed a new revision of our own hold. */
       sl_queue_result_t released = {0};
@@ -4465,6 +4479,7 @@ enum cleanup_case {
   CLEANUP_BUDGET,
   WITHDRAW_RELEASE,
   SUPERSEDED_INPUT,
+  LATE_HOLD_AFTER_SYNC_REFUSAL,
   TOKEN_REPLACED,
   HOLD_RELEASED
 };
@@ -4499,7 +4514,8 @@ static int cleanup_capacity(enum cleanup_case scenario,
   acquired.item_id = entry.id = "item";
   acquired.item_revision = entry.revision = "v2";
   acquired.edit_token = entry.edit_token = "owned";
-  if (scenario == SUPERSEDED_INPUT) {
+  if (scenario == SUPERSEDED_INPUT ||
+      scenario == LATE_HOLD_AFTER_SYNC_REFUSAL) {
     CHECK(sl_output_stream_begin(sl) == SL_OK);
     CHECK(!read_target_burst(&input, "tail\r"));
     CHECK(!pump_until_idle(sl) && b->calls == 1);
@@ -4508,8 +4524,20 @@ static int cleanup_capacity(enum cleanup_case scenario,
   entry.edit_held = entry.held = 1;
   change.entries = &entry;
   change.count = change.total_count = 1;
-  if (scenario == EVICT_AFTER_SYNC || scenario == EVICT_BEFORE_SYNC_ACK ||
-      completes) {
+  if (scenario == LATE_HOLD_AFTER_SYNC_REFUSAL) {
+    b->reject_sync = 1;
+    CHECK(sl_queue_backend_result(sl, &acquired) == SL_OK);
+    CHECK(!pump_until_idle(sl) && b->calls == 2 &&
+          b->request.operation == SL_QUEUE_SYNCHRONIZE);
+    CHECK(sl_queue_backend_info(sl, &info) == SL_OK && info.pending_count == 1);
+    change.kind = SL_QUEUE_UPSERT;
+    change.previous_revision = "q1";
+    change.revision = "q2";
+    CHECK(sl_queue_backend_update(sl, &change) == SL_OK);
+    CHECK(!pump_until_idle(sl) && b->calls == 3 && b->aborts == 1 &&
+          !strcmp(b->revision, "v2"));
+  } else if (scenario == EVICT_AFTER_SYNC ||
+             scenario == EVICT_BEFORE_SYNC_ACK || completes) {
     sl_queue_result_t stop = {0};
     CHECK(sl_set_idle_callback(sl, cancel_acquisition, NULL) == SL_OK);
     CHECK(!sl_readline(sl, "> ") && b->stops == 1);
@@ -4733,8 +4761,10 @@ acknowledge_abort:
     abort_result.item_revision = "released";
     CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
   }
-  if (scenario == SUPERSEDED_INPUT) {
-    CHECK(!pump_until_idle(sl) && b->calls == 2);
+  if (scenario == SUPERSEDED_INPUT ||
+      scenario == LATE_HOLD_AFTER_SYNC_REFUSAL) {
+    CHECK(!pump_until_idle(sl) &&
+          b->calls == (scenario == SUPERSEDED_INPUT ? 2 : 3));
     CHECK(sl_output_stream_end(sl) == SL_OK);
   }
   CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count);

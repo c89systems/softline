@@ -195,9 +195,11 @@ withdraws it. The backend
 preserves position and approval hold, compares revisions and enforces
 FIFO approval decisions. Results never recreate removed mirror entries.
 An accepted native acquisition whose exact owned hold is missing requests one
-fresh snapshot, including when acceptance follows a reconnect snapshot. A
-missing hold or a different token retires the intent without altering
-backend work. If the revision has advanced while the token still belongs to
+fresh snapshot, including when acceptance follows a reconnect snapshot.
+If synchronization fails, Softline discards the edit input and retains
+the acquisition for release if its hold arrives on the subscription.
+A confirmed missing hold or a different token ends the acquisition.
+If the revision has advanced while the token still belongs to
 this attachment, Softline releases the hold with `ABORT_EDIT` at the current
 revision. It discards input buffered for the edit. This also applies
 when the subscription delivers both revisions before the acknowledgement.

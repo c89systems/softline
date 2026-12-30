@@ -9483,9 +9483,11 @@ static char *sl_readline_impl(sl_t *self, const char *prompt,
                    ? sl_prompt_queue_approve(self, id)
                    : sl_prompt_queue_reject(self, id);
           if (rc != SL_OK) {
-            if (impl->backend)
+            if (impl->backend) {
+              if (approval_edit)
+                sl_discard_review_input(impl);
               sl_prompt_queue_bell(impl);
-            else {
+            } else {
               failed = 1;
               done = 1;
             }

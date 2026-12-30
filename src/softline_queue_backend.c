@@ -382,6 +382,12 @@ static void discard_edit_input(sl_t *self, const backend_pending_t *pending) {
     sl_discard_review_input(impl);
 }
 
+static void abandon_edit(sl_t *self, backend_pending_t *pending) {
+  discard_edit_input(self, pending);
+  pending->abandoned = 1;
+  pending->edit_intent = BACKEND_EDIT_NONE;
+}
+
 /* A confirmed withdrawal ends the matching edit hold even when its row
  * has left the mirror. Both requests retain the identity for reconciliation. */
 static size_t retire_withdrawn_edits(sl_t *self, size_t index) {
@@ -1724,8 +1730,9 @@ pump:
         if (!pending->sync_requested)
           (void)wait_for_snapshot(self, pending);
       } else if (!wait_for_snapshot(self, pending)) {
-        discard_edit_input(self, pending);
-        request_remove(backend, index--);
+        /* Stop waiting for the editor, but retain the acknowledged hold
+         * until the subscription proves removal or lets us release it. */
+        abandon_edit(self, pending);
         redraw = 1;
       }
       continue;
@@ -1752,9 +1759,7 @@ pump:
         continue;
       (void)error(self, SL_ERROR_CONFLICT,
                   "backend item changed before editing could open");
-      discard_edit_input(self, pending);
-      pending->abandoned = 1;
-      pending->edit_intent = BACKEND_EDIT_NONE;
+      abandon_edit(self, pending);
       redraw = 1;
     }
     if (pending->abandoned) {
