@@ -687,10 +687,19 @@ if(TARGET softline_shared AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(softline_export_reconfigure PROPERTIES
     LABELS "integration;abi" TIMEOUT 90)
 elseif(TARGET softline_shared AND APPLE)
+  set(_sl_darwin_otool "${CMAKE_OTOOL}")
+  if(NOT CMAKE_CROSSCOMPILING AND NOT _sl_darwin_otool)
+    execute_process(COMMAND xcrun --sdk macosx --find otool
+      OUTPUT_VARIABLE _sl_darwin_otool OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+  endif()
+  if(NOT _sl_darwin_otool)
+    message(FATAL_ERROR "The Darwin ABI upgrade test requires the target otool")
+  endif()
   add_test(NAME softline_darwin_abi_upgrade COMMAND bash
     "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle/darwin-abi-upgrade.sh"
     "${PROJECT_SOURCE_DIR}" "${CMAKE_COMMAND}" "${CMAKE_C_COMPILER}"
-    "${CMAKE_OTOOL}" "${SOFTLINE_ABI_VERSION}" "${CMAKE_TOOLCHAIN_FILE}")
+    "${_sl_darwin_otool}" "${SOFTLINE_ABI_VERSION}" "${CMAKE_TOOLCHAIN_FILE}")
   set_tests_properties(softline_darwin_abi_upgrade PROPERTIES
     LABELS "integration;abi" TIMEOUT 90)
 endif()
