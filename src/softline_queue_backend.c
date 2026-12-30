@@ -369,26 +369,31 @@ static void discard_acquisition_input(sl_impl_t *impl, sl_t *self,
     sl_discard_review_input(impl);
 }
 
-/* Withdrawal results and ordered removal can arrive in either order. The
- * retained edit and withdrawal requests carry the identity in both cases. */
-static size_t retire_withdrawn_acquisition(sl_t *self, size_t index) {
+/* A confirmed withdrawal ends the matching edit hold even when its row
+ * has left the mirror. Both requests retain the identity for reconciliation. */
+static size_t retire_withdrawn_edits(sl_t *self, size_t index) {
   sl_impl_t *impl = editor(self);
   sl_backend_t *backend = impl->backend;
-  const sl_queue_request_t *withdrawal = &backend->pending[index].value;
+  const sl_queue_request_t withdrawal = backend->pending[index].value;
   size_t edit;
-  for (edit = 0; edit < backend->pending_count; ++edit) {
-    backend_pending_t *pending = backend->pending + edit;
-    if (pending->value.operation != SL_QUEUE_BEGIN_EDIT || pending->pending ||
-        pending->status != SL_QUEUE_ACCEPTED ||
-        strcmp(pending->value.item_id, withdrawal->item_id))
+  for (edit = backend->pending_count; edit-- > 0;) {
+    const backend_pending_t *pending = backend->pending + edit;
+    int release = rejected_release(pending);
+    const char *revision, *token;
+    if (!release && (pending->value.operation != SL_QUEUE_BEGIN_EDIT ||
+                     pending->pending || pending->status != SL_QUEUE_ACCEPTED))
       continue;
-    if (strcmp(pending->result_revision, withdrawal->item_revision) &&
-        (!withdrawal->edit_token ||
-         strcmp(pending->result_token, withdrawal->edit_token)))
+    if (strcmp(pending->value.item_id, withdrawal.item_id))
+      continue;
+    revision =
+        release ? pending->value.item_revision : pending->result_revision;
+    token = release ? pending->value.edit_token : pending->result_token;
+    if (strcmp(revision, withdrawal.item_revision) &&
+        (!withdrawal.edit_token || strcmp(token, withdrawal.edit_token)))
       continue;
     discard_acquisition_input(impl, self, pending);
     request_remove(backend, edit);
-    return index - (edit < index);
+    index -= edit < index;
   }
   return index;
 }
@@ -626,7 +631,7 @@ int sl_queue_backend_result_impl(sl_t *self, const sl_queue_result_t *result) {
   if (pending->value.operation == SL_QUEUE_WITHDRAW) {
     update_withdrawal(find(backend, pending->value.item_id), pending);
     if (result->status == SL_QUEUE_ACCEPTED) {
-      index = retire_withdrawn_acquisition(self, index);
+      index = retire_withdrawn_edits(self, index);
       pending = backend->pending + index;
     }
   }
@@ -1694,6 +1699,7 @@ pump:
         if (!pending->abandoned)
           (void)error(self, SL_ERROR_CONFLICT,
                       "backend item changed before editing could open");
+        discard_acquisition_input(impl, self, pending);
         request_remove(backend, index--);
         redraw = 1;
       } else if (pending->abandoned) {
@@ -1701,8 +1707,11 @@ pump:
          * cannot disprove a hold still in flight on the subscription. */
         if (!pending->sync_requested)
           (void)wait_for_snapshot(self, pending);
-      } else if (!wait_for_snapshot(self, pending))
+      } else if (!wait_for_snapshot(self, pending)) {
+        discard_acquisition_input(impl, self, pending);
         request_remove(backend, index--);
+        redraw = 1;
+      }
       continue;
     }
     if (retry) {
@@ -1727,6 +1736,7 @@ pump:
         continue;
       (void)error(self, SL_ERROR_CONFLICT,
                   "backend item changed before editing could open");
+      discard_acquisition_input(impl, self, pending);
       pending->abandoned = 1;
       pending->want_edit = 0;
       redraw = 1;

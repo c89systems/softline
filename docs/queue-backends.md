@@ -199,7 +199,7 @@ fresh snapshot, including when acceptance follows a reconnect snapshot. A
 missing hold or a different token retires the intent without altering
 backend work. If the revision has advanced while the token still belongs to
 this attachment, Softline releases the hold with `ABORT_EDIT` at the current
-revision. It never opens the changed item for editing. This also applies
+revision. It discards input buffered for the edit. This also applies
 when the subscription delivers both revisions before the acknowledgement.
 If typing during disconnection created a newer draft, it remains
 editable and submittable; the recovered hold opens only once the editor is empty.
@@ -288,6 +288,7 @@ without occupying a mutation slot. Only a snapshot requested after the
 rejection can settle a missing item in a partial view. An ordered update
 showing the hold was released or replaced ends cleanup once the result is
 known, even if the item leaves the visible window before the editor runs.
+A confirmed withdrawal of the same hold also ends cleanup after eviction.
 An unknown outcome still requires resolution of the original request.
 
 Custom control bindings still run while a hold is pending, so a host can

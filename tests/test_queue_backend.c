@@ -4433,6 +4433,8 @@ enum cleanup_case {
   REJECT_SYNC,
   RELEASE_OLDER_SNAPSHOT,
   CLEANUP_BUDGET,
+  WITHDRAW_RELEASE,
+  SUPERSEDED_INPUT,
   TOKEN_REPLACED,
   HOLD_RELEASED
 };
@@ -4457,7 +4459,7 @@ static int cleanup_capacity(enum cleanup_case scenario,
                   scenario == COMPLETE_AFTER_REJECTION;
   int slave;
   sl_t *sl;
-  if (scenario == CLEANUP_BUDGET)
+  if (scenario == CLEANUP_BUDGET || scenario == WITHDRAW_RELEASE)
     b->mirror_limit = 1;
   CHECK(!openpty(&b->master, &slave, NULL, NULL, &size));
   CHECK(!read_edit_shortcut(&input, slave, EDIT_INLINE, 1));
@@ -4467,6 +4469,11 @@ static int cleanup_capacity(enum cleanup_case scenario,
   acquired.item_id = entry.id = "item";
   acquired.item_revision = entry.revision = "v2";
   acquired.edit_token = entry.edit_token = "owned";
+  if (scenario == SUPERSEDED_INPUT) {
+    CHECK(sl_output_stream_begin(sl) == SL_OK);
+    CHECK(!read_target_burst(&input, "tail\r"));
+    CHECK(!pump_until_idle(sl) && b->calls == 1);
+  }
   entry.text = "original";
   entry.edit_held = entry.held = 1;
   change.entries = &entry;
@@ -4548,6 +4555,8 @@ static int cleanup_capacity(enum cleanup_case scenario,
     }
     CHECK(!pump_until_idle(sl) && b->aborts == 1 && !strcmp(b->revision, "v3"));
     abort_result.request_id = b->abort_id;
+    if (scenario == SUPERSEDED_INPUT)
+      goto acknowledge_abort;
     abort_result.status = SL_QUEUE_REJECTED;
     if (scenario == RELEASE_OLDER_SNAPSHOT) {
       sl_queue_change_t older = {0};
@@ -4566,9 +4575,18 @@ static int cleanup_capacity(enum cleanup_case scenario,
             b->request.operation == SL_QUEUE_SYNCHRONIZE &&
             b->request.request_id != sync.request_id);
     }
-    if (scenario == CLEANUP_BUDGET) {
+    if (scenario == CLEANUP_BUDGET || scenario == WITHDRAW_RELEASE) {
       sl_queue_change_t window = {0};
+      sl_queue_result_t withdrawn = {0};
       CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
+      if (scenario == WITHDRAW_RELEASE) {
+        sl_queue_request_t request = {0};
+        request.operation = SL_QUEUE_WITHDRAW;
+        request.item_id = entry.id;
+        CHECK(sl_queue_backend_request(sl, &request, &withdrawn.request_id) ==
+              SL_OK);
+        window.request_id = withdrawn.request_id;
+      }
       window.kind = SL_QUEUE_REMOVE;
       window.previous_revision = "q3";
       window.revision = "q4";
@@ -4576,7 +4594,12 @@ static int cleanup_capacity(enum cleanup_case scenario,
       window.total_count = 2;
       CHECK(sl_queue_backend_update(sl, &window) == SL_OK);
       b->reject_sync = 1;
-      CHECK(!pump_until_idle(sl));
+      if (scenario == WITHDRAW_RELEASE) {
+        withdrawn.item_id = entry.id;
+        withdrawn.item_revision = entry.revision;
+        CHECK(sl_queue_backend_result(sl, &withdrawn) == SL_OK);
+      } else
+        CHECK(!pump_until_idle(sl));
       window.kind = SL_QUEUE_UPSERT;
       window.previous_revision = "q4";
       window.revision = "q5";
@@ -4585,14 +4608,21 @@ static int cleanup_capacity(enum cleanup_case scenario,
       entry.edit_token = NULL;
       window.entries = &entry;
       window.count = 1;
+      window.request_id = 0;
       CHECK(sl_queue_backend_update(sl, &window) == SL_OK);
       b->stage = 0;
-      CHECK(!pump_until_idle(sl) && b->calls == 3);
-      CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
-            info.pending_count == 1);
-      offer.operation = SL_QUEUE_OFFER;
-      offer.text = "unrelated";
-      CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+      CHECK(!pump_until_idle(sl));
+      if (scenario == WITHDRAW_RELEASE)
+        CHECK(b->calls == 4 && b->request.operation == SL_QUEUE_BEGIN_EDIT &&
+              !strcmp(b->id, "second"));
+      else {
+        CHECK(b->calls == 3);
+        CHECK(sl_queue_backend_info(sl, &info) == SL_OK &&
+              info.pending_count == 1);
+        offer.operation = SL_QUEUE_OFFER;
+        offer.text = "unrelated";
+        CHECK(sl_queue_backend_request(sl, &offer, NULL) == SL_OK);
+      }
       sl_destroy(sl);
       close(b->master);
       close(slave);
@@ -4664,6 +4694,7 @@ static int cleanup_capacity(enum cleanup_case scenario,
       CHECK(b->aborts == 2 && b->abort_id != abort_result.request_id &&
             !strcmp(b->revision, "v4"));
   }
+acknowledge_abort:
   if (!completes && scenario != TOKEN_REPLACED && scenario != HOLD_RELEASED) {
     CHECK(!strcmp(b->token, "owned") && !strcmp(b->id, "item"));
     abort_result.status = SL_QUEUE_ACCEPTED;
@@ -4671,6 +4702,10 @@ static int cleanup_capacity(enum cleanup_case scenario,
     abort_result.item_id = entry.id;
     abort_result.item_revision = "released";
     CHECK(sl_queue_backend_result(sl, &abort_result) == SL_OK);
+  }
+  if (scenario == SUPERSEDED_INPUT) {
+    CHECK(!pump_until_idle(sl) && b->calls == 2);
+    CHECK(sl_output_stream_end(sl) == SL_OK);
   }
   CHECK(sl_queue_backend_info(sl, &info) == SL_OK && !info.pending_count);
   offer.operation = SL_QUEUE_OFFER;
