@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.25.0
+
+- Hosts can check whether pending conversational questions have unsubmitted
+  answers. The TUI exposes the current state on its owner thread. The WebUI
+  provides an ordered snapshot for each connection. Answer text stays local.
+- Operators can save a highlighted preset with `x` and clear it by pressing
+  `x` again. The WebUI also exposes a save control. Browsing leaves the draft
+  state unchanged, and Enter still sends the selected or typed answer.
+- Shared-library ABI 9 replaces ABI 8. Rebuild C and Lua consumers against
+  the matching headers and library. The form receiver gains `draft_state`.
+
 ## 0.24.0
 
 - Hosts can focus pending terminal forms, questions, and confirmations while

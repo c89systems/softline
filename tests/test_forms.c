@@ -78,6 +78,7 @@ static const sl_form_request_t preset_question = {
 typedef struct {
   int begin, text, fields, options, actions, end, fail_after, frames;
   int saw_approve, saw_dismiss, saw_error;
+  int saw_draft_check;
 } wire_t;
 
 static int wire_write(void *context, const void *data, size_t length) {
@@ -98,6 +99,9 @@ static int wire_write(void *context, const void *data, size_t length) {
   wire->saw_approve += strstr(text, "\"label\":\"Approve\"") != NULL;
   wire->saw_dismiss += strstr(text, "\"type\":\"form_dismiss\"") != NULL;
   wire->saw_error += strstr(text, "\"type\":\"form_error\"") != NULL;
+  wire->saw_draft_check += strstr(text, "\"type\":\"form_draft_check\"") &&
+                           strstr(text, "\"id\":\"request-3\"") &&
+                           strstr(text, "\"check\":\"retire-1\"");
   free(text);
   return SL_OK;
 }
@@ -107,12 +111,20 @@ typedef struct {
   const sl_form_request_t *expected;
   const char *choice;
   size_t count;
+  sl_form_draft_state_t draft;
 } browser_t;
 
 static int browser_action(void *context, const sl_www_request_t *r) {
   browser_t *browser = context;
   sl_form_result_t result;
-  int status = sl_www_form_result(r, browser->expected, &result);
+  const char *action = sl_www_field(r, "action");
+  int status;
+  if (action && !strcmp(action, "form_draft")) {
+    if (r->peer != context)
+      return SL_ERROR_INVALID;
+    return sl_www_form_draft_state(r, question.id, "retire-1", &browser->draft);
+  }
+  status = sl_www_form_result(r, browser->expected, &result);
   if (status != SL_OK)
     return status;
   if (r->peer != context || strcmp(result.id, browser->expected->id) ||
@@ -139,7 +151,7 @@ static int web_forms(void) {
   char *long_message;
   sl_form_request_t long_request = request;
   char *prompt = NULL;
-  browser_t browser = {0, &request, "send", 4};
+  browser_t browser = {.expected = &request, .choice = "send", .count = 4};
   wire_t wire = {0};
   wire.fail_after = -1;
   CHECK(sl_www_show_form(wire_write, &wire, &request) == SL_OK);
@@ -179,6 +191,11 @@ static int web_forms(void) {
   CHECK(sl_www_form_error(wire_write, &wire, request.id, "answer",
                           "Use trunk") == SL_OK &&
         wire.saw_error == 1);
+  CHECK(sl_www_check_form_draft(wire_write, &wire, question.id, "retire-1") ==
+            SL_OK &&
+        wire.saw_draft_check == 1);
+  CHECK(sl_www_check_form_draft(wire_write, &wire, question.id, "bad token") ==
+        SL_ERROR_INVALID);
   long_message = malloc(16001);
   CHECK(long_message);
   memset(long_message, 'x', 16000);
@@ -205,6 +222,27 @@ static int web_forms(void) {
   config.context = &browser;
   web = sl_www_create(&config);
   CHECK(web);
+  CHECK(
+      web_action(web, &browser, &wire,
+                 "action=form_draft&id=request-3&check=retire-1&state=draft") ==
+          SL_OK &&
+      browser.draft == SL_FORM_DRAFT_PRESENT);
+  CHECK(
+      web_action(web, &browser, &wire,
+                 "action=form_draft&id=request-3&check=old&state=untouched") ==
+          SL_ERROR_INVALID &&
+      browser.draft == SL_FORM_DRAFT_PRESENT);
+  CHECK(web_action(
+            web, &browser, &wire,
+            "action=form_draft&id=retired&check=retire-1&state=untouched") ==
+            SL_ERROR_INVALID &&
+        browser.draft == SL_FORM_DRAFT_PRESENT);
+  CHECK(
+      web_action(
+          web, &browser, &wire,
+          "action=form_draft&id=request-3&check=retire-1&state=unavailable") ==
+          SL_OK &&
+      browser.draft == SL_FORM_DRAFT_UNAVAILABLE);
   CHECK(web_action(
             web, &browser, &wire,
             "action=form_result&id=request-1&choice=send&view=tab"
@@ -1782,6 +1820,103 @@ static int buffered_focus_after_suspend(void) {
   return 0;
 }
 
+static void check_draft_state(sl_t *editor, void *context) {
+  static const struct {
+    sl_form_draft_state_t state;
+    const char *keys;
+  } steps[] = {
+      {SL_FORM_DRAFT_UNTOUCHED, "\033a\033[B"},
+      {SL_FORM_DRAFT_UNTOUCHED, ""},
+      {SL_FORM_DRAFT_UNTOUCHED, "x\033a"},
+      {SL_FORM_DRAFT_PRESENT, "\033"},
+      {SL_FORM_DRAFT_PRESENT, "\033ax"},
+      {SL_FORM_DRAFT_UNTOUCHED, "\033[B\033[200~ac\033[201~\033[D\033a"},
+      {SL_FORM_DRAFT_PRESENT, "\033a\025"},
+      {SL_FORM_DRAFT_UNTOUCHED, "\033[200~ac\033[201~\033[D\033a"},
+      {SL_FORM_DRAFT_PRESENT, ""},
+      {SL_FORM_DRAFT_PRESENT, "\033ab\r"},
+  };
+  native_t *host = context;
+  struct winsize size = {22, 76, 0, 0};
+  sl_form_draft_state_t state;
+  size_t phase = (size_t)host->phase++;
+  const char *keys;
+
+  if (phase >= sizeof(steps) / sizeof(*steps) || host->calls ||
+      host->form->draft_state(host->form, &state) != SL_OK ||
+      state != steps[phase].state ||
+      (host->question &&
+       (sl_form_draft_state(host->question, &state) != SL_OK ||
+        state != SL_FORM_DRAFT_UNTOUCHED)))
+    goto failed;
+  if (phase == 0 && (sl_set_buffer(editor, "unsent") != SL_OK ||
+                     sl_set_cursor(editor, 2) != SL_OK))
+    goto failed;
+  if (phase == 1) {
+    struct form_screen screen = {host->master, vterm_new(24, 48)};
+    int bad;
+    if (!screen.terminal)
+      goto failed;
+    vterm_set_utf8(screen.terminal, 1);
+    bad = expect_frame(&screen, "Enter send · Alt+D decline · Alt+C cancel",
+                       NULL);
+    vterm_free(screen.terminal);
+    if (bad || ioctl(host->master, TIOCSWINSZ, &size))
+      goto failed;
+  }
+  if (phase == 8) {
+    sl_form_close(host->question);
+    host->question = NULL;
+  }
+  keys = steps[phase].keys;
+  if (!*keys ||
+      write(host->master, keys, strlen(keys)) == (ssize_t)strlen(keys))
+    return;
+failed:
+  fprintf(stderr, "form draft state phase %zu failed\n", phase);
+  host->failed = 1;
+  (void)sl_cancel(editor);
+}
+
+static int native_draft_state(void) {
+  static const sl_form_action_t choices[] = {
+      {"reply", "Send answer", SL_FORM_ANSWER},
+      {"skip", "Skip", SL_FORM_DECLINE},
+      {"stop", "Cancel", SL_FORM_CANCEL}};
+  native_t host = {.expected_answer = "abc"};
+  struct winsize size = {24, 48, 0, 0};
+  sl_config_t config;
+  sl_form_field_t field = preset_field;
+  sl_form_request_t preset = preset_question;
+  sl_form_draft_state_t state;
+  char *line;
+  int slave;
+  CHECK(!openpty(&host.master, &slave, NULL, NULL, &size));
+  sl_config_init(&config);
+  config.input_fd = config.output_fd = slave;
+  host.editor = sl_create_with_config(&config);
+  CHECK(host.editor);
+  field.initial = "Alpha";
+  preset.fields = &field;
+  preset.actions = choices;
+  preset.action_count = sizeof(choices) / sizeof(*choices);
+  CHECK(sl_form_open(host.editor, &preset, native_action, NULL, &host,
+                     &host.form) == SL_OK);
+  CHECK(sl_form_open(host.editor, &question, native_action, NULL, &host,
+                     &host.question) == SL_OK);
+  CHECK(sl_set_idle_callback(host.editor, check_draft_state, &host) == SL_OK);
+  line = sl_readline(host.editor, "> ");
+  CHECK(!host.failed && host.calls == 1 && line && !strcmp(line, "unsent"));
+  CHECK(sl_form_draft_state(host.form, &state) == SL_OK &&
+        state == SL_FORM_DRAFT_UNAVAILABLE);
+  sl_free_string(host.editor, line);
+  sl_form_close(host.form);
+  sl_destroy(host.editor);
+  close(host.master);
+  close(slave);
+  return 0;
+}
+
 int main(void) {
   int failures = form_input_boundary(WITHDRAW_IDLE);
   failures += search_paste_focus();
@@ -1813,6 +1948,6 @@ int main(void) {
   failures += form_input_boundary(WITHDRAW_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_BETWEEN_READS);
   failures += form_input_boundary(WITHDRAW_PASTE_TIMEOUT);
-  return failures || web_forms() || native_forms(0) || native_forms(1) ||
-         host_form_focus(1) || host_form_focus(0);
+  return failures || web_forms() || native_draft_state() || native_forms(0) ||
+         native_forms(1) || host_form_focus(1) || host_form_focus(0);
 }

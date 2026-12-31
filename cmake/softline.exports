@@ -23,8 +23,11 @@ sl_www_show_form
 sl_www_dismiss_form
 sl_www_form_error
 sl_www_form_result
+sl_www_check_form_draft
+sl_www_form_draft_state
 sl_form_open
 sl_form_focus
+sl_form_draft_state
 sl_form_close
 sl_form_set_error
 sl_format_answer_prompt

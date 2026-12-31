@@ -71,6 +71,13 @@ export class FormPanel {
         return;
       }
       const field = this.active?.fields.values().next().value;
+      if (field?.saveButton && event.key === 'x' && !event.altKey && !event.ctrlKey &&
+          !event.metaKey && !event.shiftKey && (event.target === field.saveButton ||
+            (event.target === field.input && field.input.tagName !== 'TEXTAREA'))) {
+        event.preventDefault();
+        if (!event.repeat) field.saveButton.click();
+        return;
+      }
       if (field?.move && event.target === field.input && !event.altKey && !event.metaKey && !event.shiftKey) {
         const key = event.ctrlKey ? 'Ctrl+' + event.key.toLowerCase() : event.key;
         const editing = field.input.tagName === 'TEXTAREA';
@@ -115,7 +122,10 @@ export class FormPanel {
         const entries = [...form.fields];
         if (form.pending || (!form.restoredDraft && !entries.some(([, field]) => field.read))) continue;
         const fields = entries.map(([id, field]) => [id, field.initial, field.selection, field.writeIn]);
-        this.drafts.set(form.id, { signature: form.signature, fields });
+        this.drafts.set(form.id, {
+          signature: form.signature, fields, answerEdited: form.answerEdited,
+          savedPreset: form.savedPreset
+        });
       }
     }
     this.staging = null;
@@ -173,6 +183,18 @@ export class FormPanel {
 
   receive(event) {
     if (!validId(event.id)) return;
+    if (event.type === 'form_draft_check') {
+      if (!validId(event.check) || !this.isReady()) return;
+      const form = this.requests.get(event.id);
+      let state = 'unavailable';
+      if (form?.kind === 'Question' && !form.pending) {
+        const field = form.fields.values().next().value;
+        const text = form === this.active ? field?.textarea?.value : field?.writeIn?.text ?? field?.initial;
+        state = form.savedPreset != null || (form.answerEdited && text) ? 'draft' : 'untouched';
+      }
+      this.send('form_draft', { id: event.id, check: event.check, state });
+      return;
+    }
     if (event.type === 'form_begin') {
       if (typeof event.source !== 'string' || !event.source) return;
       this.staging = { id: event.id, source: event.source, message: '', bytes: 0, fields: new Map(), actions: [] };
@@ -246,6 +268,8 @@ export class FormPanel {
           if (draft && draft.signature === form.signature) {
             for (const [id, initial, selection, writeIn] of draft.fields)
               Object.assign(form.fields.get(id), { initial, selection, writeIn });
+            form.answerEdited = draft.answerEdited;
+            form.savedPreset = draft.savedPreset;
             form.restoredDraft = true;
           } else this.drafts.delete(form.id);
           this.requests.set(form.id, form);
@@ -337,6 +361,7 @@ export class FormPanel {
   }
 
   renderAnswerChoices(field, element, error) {
+    const form = this.active;
     const labels = field.options.map(option => option.label);
     const other = labels.length;
     const text = this.document.createElement('textarea');
@@ -348,7 +373,11 @@ export class FormPanel {
     const initial = field.initial ? labels.indexOf(field.initial) : 0;
     let index = field.writeIn?.index ?? (initial < 0 ? other : initial);
     text.value = field.writeIn?.text ?? (initial < 0 ? field.initial : '');
-    const buttons = [...labels, null].map((label, i) => {
+    const save = this.document.createElement('button');
+    save.type = 'button';
+    save.className = 'preset-draft';
+    save.setAttribute('aria-keyshortcuts', 'x');
+    const choices = [...labels, null].map((label, i) => {
       const row = this.document.createElement(i === other ? 'div' : 'label');
       row.className = 'answer-choice';
       const radio = this.document.createElement('input');
@@ -362,8 +391,9 @@ export class FormPanel {
         row.append(text);
       } else row.append(this.document.createTextNode(label));
       element.append(row);
-      return radio;
+      return { radio, row };
     });
+    element.append(save);
     const changed = () => {
       this.error.textContent = '';
       this.fieldError(field, '');
@@ -371,18 +401,45 @@ export class FormPanel {
     const select = (i, focus = true) => {
       if (index !== i) changed();
       index = i;
-      buttons.forEach((radio, at) => { radio.checked = at === i; });
+      choices.forEach(({ radio }, at) => { radio.checked = at === i; });
       text.tabIndex = i === other ? 0 : -1;
-      buttons[other].tabIndex = i === other ? -1 : 0;
-      field.input = i === other ? text : buttons[i];
-      if (focus) this.focusRequest(this.active);
+      choices[other].radio.tabIndex = i === other ? -1 : 0;
+      field.input = i === other ? text : choices[i].radio;
+      updateSaved();
+      if (focus) this.focusRequest(form);
     };
+    const updateSaved = () => {
+      choices.forEach(({ row, radio }, at) => {
+        const saved = at === form.savedPreset;
+        row.classList.toggle('answer-saved', saved);
+        if (saved) radio.setAttribute('aria-description', 'Saved draft');
+        else radio.removeAttribute('aria-description');
+      });
+      save.hidden = index === other;
+      save.textContent = form.savedPreset === index ? 'Clear saved preset' : 'Save preset draft';
+    };
+    field.saveButton = save;
+    save.addEventListener('click', () => {
+      if (form !== this.active || form.pending || index === other) return;
+      form.savedPreset = form.savedPreset === index ? undefined : index;
+      updateSaved();
+      this.focusRequest(form);
+    });
     text.addEventListener('focus', () => { if (index !== other) select(other, false); });
-    text.addEventListener('input', changed);
-    field.move = step => select((index + step + buttons.length) % buttons.length);
+    this.trackAnswerEdits(text, form, changed);
+    field.move = step => select((index + step + choices.length) % choices.length);
     field.read = () => index === other ? text.value : labels[index];
     field.capture = () => ({ index, text: text.value });
     select(index, false);
+  }
+
+  trackAnswerEdits(input, form, changed) {
+    let previous = input.value;
+    input.addEventListener('input', () => {
+      if (input.value !== previous) form.answerEdited = true;
+      previous = input.value;
+      changed();
+    });
   }
 
   renderField(field) {
@@ -436,7 +493,9 @@ export class FormPanel {
         input.rows = this.active.kind === 'Question' ? 2 : 3;
       }
       input.value = field.initial || '';
-      input.addEventListener('input', () => this.fieldError(field, ''));
+      const changed = () => this.fieldError(field, '');
+      if (this.active.kind === 'Question') this.trackAnswerEdits(input, this.active, changed);
+      else input.addEventListener('input', changed);
       element.append(label, input);
       field.input = input;
       field.read = () => input.value;

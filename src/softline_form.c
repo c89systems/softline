@@ -129,6 +129,18 @@ int sl_form_focus(sl_form_t *self) {
   return SL_OK;
 }
 
+int sl_form_draft_state(sl_form_t *self, sl_form_draft_state_t *out) {
+  const sl_form_live_t *form = self ? self->impl : NULL;
+  if (!form || !out)
+    return SL_ERROR_INVALID;
+  *out = SL_FORM_DRAFT_UNAVAILABLE;
+  if (form->editor && form->answer)
+    *out = form->saved_preset || (form->answer_edited && *form->values[0])
+               ? SL_FORM_DRAFT_PRESENT
+               : SL_FORM_DRAFT_UNTOUCHED;
+  return SL_OK;
+}
+
 void sl_form_prepare_question(sl_form_live_t *form, int width) {
   question_text_t text = {0};
   int status;
@@ -177,6 +189,8 @@ static int sl_form_replace(sl_form_live_t *form, size_t field, size_t start,
       sl_utf8_clamp_cluster_boundary(value, new_length, start + length);
   if (form->cursor < start + length)
     form->cursor += sl_utf8_next_cluster_len(value, new_length, form->cursor);
+  if (form->answer && strcmp(old, value))
+    form->answer_edited = 1;
   free(form->values[field]);
   form->values[field] = value;
   if (start != end || length)
@@ -301,6 +315,11 @@ int sl_form_key(sl_t *self, int key, char *bytes, size_t length) {
     int next = key == SL_KEY_TAB || key == SL_KEY_DOWN ||
                key == SL_KEY_CTRL_N ||
                (preset && (key == SL_KEY_RIGHT || key == 'l' || key == 'n'));
+    if (preset && key == 'x') {
+      size_t selected = form->option + 1;
+      form->saved_preset = form->saved_preset == selected ? 0 : selected;
+      return SL_OK;
+    }
     /* Only host-supplied declines need buttons. Moving between those
      * buttons and the answers must not reset the write-in caret. */
     if (count && (key == SL_KEY_ALT_D || key == SL_KEY_ALT_BASE + 'D')) {
@@ -721,13 +740,15 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
   self->close = close_form;
   self->set_error = set_error;
   self->focus = sl_form_focus;
+  self->draft_state = sl_form_draft_state;
   form->request = request;
+  form->answer = sl_form_answer_action(request);
   form->callback = callback;
   form->render_question = render_question;
   form->context = context;
   /* Key routing and rendering share one list of reachable buttons.
    * Preset questions use Enter for Answer and Alt+C for Cancel. */
-  presets = sl_form_answer_action(request) && request->fields[0].option_count;
+  presets = form->answer && request->fields[0].option_count;
   actions = sl_form_actions(request, &count);
   for (i = 0; i < count; ++i) {
     if (actions[i].kind == SL_FORM_CANCEL)

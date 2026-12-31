@@ -46,7 +46,7 @@ abi=$(sed -n 's/^set(SOFTLINE_ABI_VERSION "\([0-9][0-9]*\)")$/\1/p' "$root/CMake
 [[ $abi =~ ^[0-9]+$ ]]
 member=sdk/lib/libsoftline.so.$abi
 build -shared -fPIC "-Wl,-soname,libsoftline.so.$abi"; verify
-build -shared -fPIC -Wl,-soname,libsoftline.so.9; verify 'incorrect softline SONAME'
+build -shared -fPIC "-Wl,-soname,libsoftline.so.$((abi + 1))"; verify 'incorrect softline SONAME'
 member=sdk/bin/no-extension
 build -shared -fPIC -Wl,-soname,/opt/private/libfoo.so; verify 'forbidden ELF dependency/SONAME'
 build "-Wl,-rpath,$CPKT_SYSROOT/lib"; verify 'forbidden local/cache path'

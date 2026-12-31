@@ -212,8 +212,10 @@ editor with an **Other…** placeholder that disappears as you type.
 On short terminals the selected answer takes priority over the shortcuts.
 Use ↑/↓ or Ctrl+P/Ctrl+N to move. On a preset, p/n also move.
 In the TUI, Tab and Shift+Tab cycle only through answers, including the
-write-in. Enter sends the selected label or typed text directly. If the
-host supplies Decline actions, Alt+D reveals them in the prompt. Use h/l
+write-in. Press `x` on a highlighted preset to save or clear it as a draft.
+The WebUI also offers **Save preset draft**. Enter sends the selected label
+or typed text directly. If the host supplies Decline actions, Alt+D reveals
+them in the prompt. Use h/l
 or Left/Right to move, `x` to choose and Tab to return to the answer.
 Moving away and back keeps the draft and caret, even if the host rejects
 a preset in between. Choosing a different answer or editing the write-in
@@ -226,6 +228,13 @@ each decision to its pending request and authorized peer and owns any resulting
 side effect. The WebUI labels pending questions, forms, and approvals above
 the composer. Click a request or press Alt+A to open it. Both frontends keep
 confirmation previews literal and let the host report field validation errors.
+
+Call `sl_form_draft_state()` on the terminal editor's owner thread to check
+whether the operator has started an answer. For the WebUI, call
+`sl_www_check_form_draft()` on each relevant connection and match the reply
+with `sl_www_form_draft_state()`. A nonempty edited write-in or a deliberately
+saved preset counts as a draft. Default answers and browsing leave the
+question untouched. The query leaves answer text and caret in the frontend.
 See the [form event contract](docs/web-frontend.md#host-forms).
 
 The web demos schedule automatic samples after the first completed response.
@@ -364,9 +373,9 @@ of representative implementation files and installed headers.
 for installed C declarations. Lua usage and callback contracts are documented in
 [lua/README.md](lua/README.md) and the facade's source comments.
 
-Shared builds use `SOFTLINE_ABI_VERSION=8` for SONAME/SOVERSION. Host-controlled
-form focus extends the public form receiver and the startup banner extends
-`sl_config_t`. Rebuild C and Lua consumers against the matching header and
+Shared builds use `SOFTLINE_ABI_VERSION=9` for SONAME/SOVERSION. The form
+receiver exposes a query for unsubmitted conversational answers.
+Rebuild C and Lua consumers against the matching header and
 library. The source fixes the ABI independently of the release version.
 Reconfiguring an existing
 build discards any obsolete cached ABI value before generating library names

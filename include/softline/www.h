@@ -230,6 +230,22 @@ int sl_www_show_form(sl_www_write_t write, void *target,
  * calls this after accepting an action or when the request expires. */
 int sl_www_dismiss_form(sl_www_write_t write, void *target, const char *id);
 
+/* Ask one connected browser for an ordered snapshot of a question's draft.
+ * Send after synchronization, separately from replay. Use a fresh check ID
+ * with the same syntax as the form ID. The writer selects the peer. SL_OK
+ * means the check was sent, not that the browser has replied. */
+int sl_www_check_form_draft(sl_www_write_t write, void *target, const char *id,
+                            const char *check);
+
+/* Decode a form_draft response to the exact form and check IDs. First match
+ * request->peer to the checked connection and verify the host request is
+ * still pending. The response reflects the browser when the check arrived
+ * and contains no answer text. An unavailable or missing response never
+ * establishes that the question is untouched. Returns SL_OK after writing
+ * the state, or SL_ERROR_INVALID for a malformed or mismatched response. */
+int sl_www_form_draft_state(const sl_www_request_t *request, const char *id,
+                            const char *check, sl_form_draft_state_t *out);
+
 /* Show a rejection and let the operator retry with their values intact.
  * Pass NULL field for a form-wide error. Text is limited to 1024 UTF-8 bytes.
  */

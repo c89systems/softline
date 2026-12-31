@@ -3460,7 +3460,7 @@ typedef struct {
   size_t remaining;
   int question;
   const sl_form_field_t *presets;
-  size_t option, offset, selected;
+  size_t option, offset, selected, saved;
   char heading_style[48], text_style[48];
 } sl_dialog_text_t;
 
@@ -3469,11 +3469,12 @@ static int sl_dialog_text_init(sl_impl_t *impl, sl_dialog_text_t *body,
   sl_form_live_t *form = impl->form;
   memset(body, 0, sizeof(*body));
   if (form) {
-    body->question = sl_form_answer_action(form->request) != NULL;
+    body->question = form->answer != NULL;
     if (body->question) {
       sl_form_prepare_question(form, width > 4 ? width - 4 : width);
       if (form->request->fields[0].option_count) {
         body->presets = form->request->fields;
+        body->saved = form->saved_preset;
         body->selected =
             form->focus == 1 ? form->option : body->presets->option_count;
       }
@@ -3538,6 +3539,7 @@ static int sl_dialog_preset_row(sl_dialog_text_t *body, sl_row_t *row,
   const char *label = body->presets->options[body->option].label;
   const char *text = label + body->offset;
   int active = !scrollback && body->option == body->selected;
+  int saved = !scrollback && body->option + 1 == body->saved;
   int indent = width >= 10 ? 6 : width > 2 ? 2 : 0;
   size_t used = 0;
   if (sl_dialog_row_style(row, active ? body->heading_style : body->text_style,
@@ -3545,8 +3547,12 @@ static int sl_dialog_preset_row(sl_dialog_text_t *body, sl_row_t *row,
     return -1;
   if (indent) {
     const char *prefix = body->offset  ? (indent == 6 ? "      " : "  ")
-                         : indent == 6 ? (active ? "  (●) " : "  ( ) ")
-                                       : (active ? "● " : "○ ");
+                         : indent == 6 ? (saved    ? "  (✓) "
+                                          : active ? "  (●) "
+                                                   : "  ( ) ")
+                                       : (saved    ? "✓ "
+                                          : active ? "● "
+                                                   : "○ ");
     if (sl_row_append_cells(row, prefix, strlen(prefix), indent))
       return -1;
   }
@@ -3611,13 +3617,18 @@ static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *controls,
   const char *navigation = "Alt+A next · ";
   const char *back = " · Esc chat";
   const char *move = presets ? "↑/↓ or Ctrl+P/N move · " : "";
+  const char *draft =
+      presets && !sl_form_editing(form)
+          ? (form->saved_preset == form->option + 1 ? " · x clear saved"
+                                                    : " · x save")
+          : "";
   int key_width;
   int left;
   char style[48];
-  /* Drop redundant navigation hints before hiding an available action. */
+  /* Keep the answer, decline, and cancel hints ahead of optional controls. */
   for (;;) {
-    (void)snprintf(keys, sizeof(keys), "%s%s%s%s%s%s", navigation, move,
-                   controls, decline ? " · Alt+D decline" : "",
+    (void)snprintf(keys, sizeof(keys), "%s%s%s%s%s%s%s", navigation, move,
+                   controls, draft, decline ? " · Alt+D decline" : "",
                    cancel ? " · Alt+C cancel" : "", back);
     key_width = sl_text_width(keys, strlen(keys));
     if (key_width <= width - 2)
@@ -3631,6 +3642,8 @@ static int sl_dialog_keys(sl_impl_t *impl, sl_row_t *row, const char *controls,
       back = "";
     else if (*move)
       move = "";
+    else if (*draft)
+      draft = "";
     else {
       const char *compact = cancel    ? "Alt+C cancel"
                             : decline ? "Alt+D decline"

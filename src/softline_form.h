@@ -8,6 +8,7 @@ typedef struct sl_form_live {
   unsigned long serial;
   sl_t *editor;
   const sl_form_request_t *request;
+  const sl_form_action_t *answer;
   const sl_form_action_t *cancel;
   const sl_form_action_t *buttons[SL_FORM_ACTIONS_MAX];
   size_t button_count;
@@ -20,6 +21,8 @@ typedef struct sl_form_live {
   char *question_text;
   int question_width;
   size_t focus, field, option, cursor;
+  size_t saved_preset; /* One-based, zero means none. */
+  int answer_edited;
   int overflow, overflow_written, editor_view_first;
   int callback_active;
 } sl_form_live_t;

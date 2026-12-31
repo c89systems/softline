@@ -301,7 +301,18 @@ When Alt-A wraps from the last form to the first, appending
 a form during that read keeps the first form as the destination.
 If the host closes the destination, Softline discards Alt-A and its buffered
 input, even if the host reuses the same request ID.
-In the dialog, use h/l or Left/Right to select Approve or
+
+A conversational question keeps its write-in, caret, and saved preset while
+the operator cycles or returns to chat. A default and ordinary browsing
+leave the question untouched. On a preset, `x` toggles its saved state and
+Enter sends the highlighted answer. Clearing both the write-in and any
+saved preset returns the question to untouched. Use `sl_form_draft_state()`
+on the editor owner thread before deciding whether to close a pending form.
+It returns the status of that form handle without changing the editor or
+exposing any answer text. The host can check several handles before retiring
+a group of questions. `sl_form_close()` discards any draft on the closed form.
+
+In the queue review dialog, use h/l or Left/Right to select Approve or
 Reject and `x` to activate it. Alt-Y approves and Alt-N rejects directly.
 Enter neither answers nor submits the draft. Escape restores the draft.
 Alt-E edits the reviewed item only when chat is empty. With a preserved

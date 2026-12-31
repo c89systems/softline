@@ -159,6 +159,9 @@
 #request-fields fieldset:has(.answer-choice) { min-width: 0; }
 #request-fields fieldset .answer-choice { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 #request-fields .answer-choice:has(:checked) { color: var(--accent); }
+#request-fields .answer-saved::after { content: '✓'; color: var(--accent); }
+#request-fields .preset-draft { margin-top: 6px; padding: 4px 8px; border-radius: 6px; background: var(--hover); color: var(--text); }
+#request-fields .preset-draft:focus-visible { outline: 2px solid var(--accent); }
 #request-fields input[type=radio] { accent-color: var(--accent); flex: none; margin-top: 0.4em; }
 #request-fields .answer-choice textarea { min-width: 0; field-sizing: content; min-height: 2.5em; max-height: 24dvh; }
 #request-fields input:not([type=checkbox]):not([type=radio]), #request-fields select, #request-fields textarea {

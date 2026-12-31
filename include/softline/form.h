@@ -142,6 +142,17 @@ typedef struct sl_form_result {
 /* Native form handle. A form may outlive the editor that displayed it. */
 typedef struct sl_form sl_form_t;
 
+/* Local state of a conversational answer, without the answer text. */
+typedef enum sl_form_draft_state {
+  /* The request is missing, retired, lacks an answer, or awaits a WebUI
+   * response acknowledgment. */
+  SL_FORM_DRAFT_UNAVAILABLE = 0,
+  /* A pending question with no operator-entered or saved answer. */
+  SL_FORM_DRAFT_UNTOUCHED,
+  /* A pending question with an unsubmitted write-in or saved preset. */
+  SL_FORM_DRAFT_PRESENT
+} sl_form_draft_state_t;
+
 /* Run on the editor owner thread with a borrowed result. SL_OK dismisses
  * the form. An error keeps the entered values and lets the user retry. The
  * host may call set_error during the callback. Do not call close, destroy
@@ -177,6 +188,8 @@ struct sl_form {
   void *impl;
   /* Focus this pending form on the next redraw. See sl_form_focus(). */
   int (*focus)(sl_form_t *self);
+  /* Inspect the local answer without changing it. See sl_form_draft_state(). */
+  int (*draft_state)(sl_form_t *self, sl_form_draft_state_t *out);
 };
 
 /* Queue a pending review in the TTY editor, including from a watch callback.
@@ -204,6 +217,16 @@ int sl_form_open(sl_t *editor, const sl_form_request_t *request,
  * if the form has completed, its editor has been destroyed, or switching
  * would interrupt a form callback. */
 int sl_form_focus(sl_form_t *self);
+
+/* Read this handle's current answer state on the editor owner thread.
+ * Defaults and navigation do not count as drafts. On a highlighted preset,
+ * x saves it without submitting and x again clears that saved choice. A
+ * write-in counts once edited and stays a draft until cleared or retired.
+ * The query changes neither form input nor the chat draft. Returns SL_OK
+ * and writes SL_FORM_DRAFT_UNAVAILABLE after completion or editor destruction
+ * and for forms without an answer action. A NULL argument returns
+ * SL_ERROR_INVALID. */
+int sl_form_draft_state(sl_form_t *self, sl_form_draft_state_t *out);
 
 /* Dismiss a native form without an operator decision and free the handle.
  * Withdrawing the visible form discards its buffered input, including

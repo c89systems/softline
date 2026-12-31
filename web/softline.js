@@ -900,7 +900,7 @@ function receive(event, after) {
     case 'simulate_begin': case 'simulate_text': case 'simulate_end': case 'simulate_cancel':
       simulationEvent(e); break;
     case 'form_begin': case 'form_text': case 'form_field': case 'form_option':
-    case 'form_action': case 'form_end': case 'form_error': case 'form_dismiss':
+    case 'form_action': case 'form_end': case 'form_error': case 'form_dismiss': case 'form_draft_check':
       if (formPanel.receive(e) && isReady()) leaveWelcome();
       break;
     case 'terminal_state': {

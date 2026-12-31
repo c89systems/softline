@@ -357,6 +357,9 @@ Focus outside the panel stays where the operator moved it. Selecting
 another answer or editing the write-in clears the previous rejection.
 Cycling to another request preserves the write-in
 text and caret even when a preset is selected.
+Press `x` on the highlighted preset or use **Save preset draft** to keep
+that choice as a draft. Activate the same control again to clear the saved
+preset. Arrow navigation leaves saved answers unchanged.
 Enter sends the selected label or typed answer as the field text.
 Shift+Enter inserts a newline in the text area.
 Click an approval action, or use h/l or the arrow keys to reach it and `x`
@@ -376,6 +379,30 @@ responses before performing a side effect. A disconnect hides the local form.
 When the same host session re-announces the same request, the browser restores
 unsent field values. A completed replay drops drafts for requests the host no
 longer lists. The operator opens the form again to review or submit its values.
+
+For a retirement decision, call `sl_www_check_form_draft()` on each
+authorized, synchronized connection that can answer the pending question.
+This sends a transient `form_draft_check` with `id` and a fresh `check` ID.
+The browser reads its current local editor and sends a `form_draft` action
+with the same IDs and a `state` of `untouched`, `draft`, or `unavailable`.
+The action carries the normal browser `view`. Identify the connection from
+the transport's `sl_www_request_t.peer`.
+
+Match each reply to the pending connection, form ID, and check ID before
+calling `sl_www_form_draft_state()`. Keep the request if any matching
+reply reports `draft`. A missing reply or `unavailable` result leaves the
+state unknown to the host. A browser reports `unavailable` for a missing
+question or one awaiting acknowledgment of a response. The snapshot
+includes edits processed before the check reached the browser. Editing
+can continue after the check. The host can combine checks for several
+forms and owns the retirement decision.
+
+An edited nonempty write-in or an explicitly saved preset counts as a
+draft. Defaults, focus, and browsing leave untouched questions untouched.
+Clearing the write-in and any saved preset returns the question to
+`untouched`. The check carries no answer text and changes no editor state.
+Explicit dismissal still discards the question's draft. Use fresh form IDs
+for new requests and ignore delayed replies once the request is retired.
 
 ### Completion and prompt actions
 

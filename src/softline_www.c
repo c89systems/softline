@@ -225,6 +225,16 @@ int sl_www_dismiss_form(sl_www_write_t write, void *target, const char *id) {
   return sl_www_emit(write, target, "form_dismiss", NULL, &field, 1);
 }
 
+int sl_www_check_form_draft(sl_www_write_t write, void *target, const char *id,
+                            const char *check) {
+  sl_www_field_t fields[] = {{"id", NULL, 0}, {"check", NULL, 0}};
+  if (!sl_form_id_valid(id) || !sl_form_id_valid(check))
+    return SL_ERROR_INVALID;
+  fields[0].value = id;
+  fields[1].value = check;
+  return sl_www_emit(write, target, "form_draft_check", NULL, fields, 2);
+}
+
 int sl_www_form_error(sl_www_write_t write, void *target, const char *id,
                       const char *field, const char *message) {
   sl_www_field_t fields[] = {
@@ -331,6 +341,27 @@ const char *sl_www_field(const sl_www_request_t *request, const char *name) {
     if (!strcmp(request->fields[i].name, name))
       return request->fields[i].value;
   return NULL;
+}
+
+int sl_www_form_draft_state(const sl_www_request_t *request, const char *id,
+                            const char *check, sl_form_draft_state_t *out) {
+  const char *action = sl_www_field(request, "action");
+  const char *form_id = sl_www_field(request, "id");
+  const char *check_id = sl_www_field(request, "check");
+  const char *state = sl_www_field(request, "state");
+  if (!out || !action || strcmp(action, "form_draft") || !state ||
+      !sl_form_id_valid(id) || !form_id || strcmp(id, form_id) ||
+      !sl_form_id_valid(check) || !check_id || strcmp(check, check_id))
+    return SL_ERROR_INVALID;
+  if (!strcmp(state, "untouched"))
+    *out = SL_FORM_DRAFT_UNTOUCHED;
+  else if (!strcmp(state, "draft"))
+    *out = SL_FORM_DRAFT_PRESENT;
+  else if (!strcmp(state, "unavailable"))
+    *out = SL_FORM_DRAFT_UNAVAILABLE;
+  else
+    return SL_ERROR_INVALID;
+  return SL_OK;
 }
 
 int sl_www_form_result(const sl_www_request_t *request,

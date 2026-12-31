@@ -745,6 +745,89 @@ export async function runWebCompletionTests(source, completionSource, promptSour
       assert(!notice.textContent, 'edited write-in retained the rejection');
     });
   }
+  await check('ordered form draft checks read the current view without disclosing answers', async ui => {
+    function question(id, initial, presets = false) {
+      ui.event({ type: 'form_begin', id, source: 'Chat' });
+      ui.event({ type: 'form_field', id, field: 'answer', label: 'Answer', kind: 'text', initial });
+      if (presets) {
+        ui.event({ type: 'form_option', id, field: 'answer', option: 'a', label: 'Alpha' });
+        ui.event({ type: 'form_option', id, field: 'answer', option: 'b', label: 'Beta' });
+      }
+      ui.event({ type: 'form_action', id, choice: 'reply', label: 'Answer', kind: 'answer' });
+      ui.event({ type: 'form_end', id });
+    }
+    let serial = 0;
+    let view;
+    function snapshot(id, state) {
+      const request = `check-${++serial}`;
+      ui.event({ type: 'form_draft_check', id, check: request });
+      const response = ui.socket.sent.at(-1);
+      assert(response?.get('action') === 'form_draft' && response.get('id') === id &&
+        response.get('check') === request && response.get('state') === state,
+        `expected ${state} for ${id}`);
+      view ??= response.get('view');
+      assert(view && response.get('view') === view &&
+        response.get('f_answer') === undefined && response.get('text') === undefined,
+        'draft reply lost its view or disclosed an answer');
+    }
+    const panel = ui.get('request-form'), list = ui.get('request-list');
+    const key = name => panel.fire('keydown', { key: name, target: ui.document.activeElement });
+    const text = () => ui.get('request-fields').querySelector('textarea');
+    const edit = (value, inputType) => {
+      text().value = value;
+      text().fire('input', { inputType });
+    };
+    await ui.type('keep this chat draft');
+    question('presets', 'Alpha', true);
+    question('other', 'default');
+    snapshot('presets', 'untouched');
+    list.children[0].click();
+    key('ArrowDown');
+    snapshot('presets', 'untouched');
+    key('x');
+    snapshot('presets', 'draft');
+    key('Escape');
+    snapshot('presets', 'draft');
+    list.children[0].click();
+    const save = ui.get('request-fields').querySelector('button');
+    save.focus();
+    for (const extra of [{ repeat: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }])
+      panel.fire('keydown', { key: 'x', target: save, ...extra });
+    snapshot('presets', 'draft');
+    assert(key('x').defaultPrevented && ui.document.activeElement.checked,
+      'the focused save button ignored its shortcut or lost the answer focus');
+    snapshot('presets', 'untouched');
+    ui.prompt.focus();
+    save.click();
+    assert(ui.document.activeElement.checked, 'an unfocused pointer activation lost the answer focus');
+    snapshot('presets', 'draft');
+    key('x');
+    snapshot('presets', 'untouched');
+
+    key('ArrowDown');
+    edit('private answer', 'insertFromPaste');
+    text().setSelectionRange(2, 5);
+    snapshot('presets', 'draft');
+    list.children[1].click();
+    snapshot('other', 'untouched');
+    snapshot('presets', 'draft');
+    key('Escape');
+    list.children[0].click();
+    assert(text().value === 'private answer' && text().selectionStart === 2 &&
+      text().selectionEnd === 5, 'the probe or form switch moved the write-in caret');
+    edit('', 'deleteContentBackward');
+    snapshot('presets', 'untouched');
+    edit('discard on interruption', 'insertText');
+    ui.event({ type: 'form_dismiss', id: 'presets' });
+    list.children[0].click();
+    ui.event({ type: 'form_error', id: 'presets', text: 'Late rejection' });
+    snapshot('presets', 'unavailable');
+    snapshot('other', 'untouched');
+    assert(text().value === 'default' && !ui.get('request-error').textContent &&
+      ui.prompt.value === 'keep this chat draft' &&
+      !ui.socket.sent.some(frame => frame.get('action') === 'form_result'),
+      'checking or withdrawing a draft affected another answer or the chat');
+  });
   await check('requests queue without stealing focus and Enter sends an answer', ui => {
     function show(id, answer = false) {
       ui.event({ type: 'form_begin', id, source: id });
@@ -2176,6 +2259,7 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     question('Which branch?');
     const original = open();
     original.value = 'partially typed answer';
+    original.fire('input', { inputType: 'insertText' });
     original.setSelectionRange(2, 9);
     if (mode === 'submitted') ui.get('request-actions').children[0].click();
     const socket = ui.socket;
@@ -2216,6 +2300,10 @@ export async function runWebCompletionTests(source, completionSource, promptSour
     if (keep) assert(restored.selectionStart === 2 && restored.selectionEnd === 9,
       'the recovered form lost its answer selection');
     assert(!ui.socket.sent.length, 'recovery sent a form result');
+    ui.event({ type: 'form_draft_check', id, check: 'reconnect-check' });
+    const snapshot = ui.socket.sent.at(-1);
+    assert(snapshot?.get('action') === 'form_draft' &&
+      snapshot.get('state') === (keep ? 'draft' : 'untouched'), 'recovery restored the wrong draft state');
   }, { delayTranscript: true });
   await check('A host reset or removal supersedes cold transcript overflow', async ui => {
     const socket = ui.socket;
